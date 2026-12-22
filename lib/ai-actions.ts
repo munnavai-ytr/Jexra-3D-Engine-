@@ -1,4 +1,23 @@
 import { SceneObject, SceneObjectType, Vec3Tuple } from '@/types/scene';
+import {
+  AnimationPresetId,
+  AnimationTargetKind,
+  CameraPresetId,
+  EasingType,
+  ObjectKeyframe,
+  SceneAnimation,
+} from '@/types/animation';
+import {
+  applyPresetToAnimation,
+  buildCameraPresetKeyframes,
+  clampDuration,
+  clampTime,
+  cloneAnimation,
+  getRestTransformForTarget,
+  isValidEasing,
+  pruneAnimationForObjects,
+  setAnimationDuration,
+} from '@/lib/animation-engine';
 import { createId, roundVec3 } from '@/lib/scene-helpers';
 
 export const ALLOWED_SHAPE_TYPES: readonly SceneObjectType[] = [
@@ -9,7 +28,19 @@ export const ALLOWED_SHAPE_TYPES: readonly SceneObjectType[] = [
   'plane',
 ] as const;
 
+const ALLOWED_PRESETS: readonly AnimationPresetId[] = [
+  'spin',
+  'bounce',
+  'float',
+  'slideIn',
+  'popIn',
+  'drive',
+] as const;
+
+const ALLOWED_CAMERA_PRESETS: readonly CameraPresetId[] = ['orbit', 'zoomIn'] as const;
+
 export const MAX_ACTIONS_PER_REQUEST = 60;
+const MAX_KEYFRAMES_PER_TRACK = 30;
 const MIN_SCALE = 0.05;
 const MAX_SCALE = 20;
 const MAX_COORD_XZ = 50;
@@ -176,9 +207,12 @@ export interface ApplyResult {
   ok: true;
   reply: string;
   nextObjects: SceneObject[];
+  nextAnimation?: SceneAnimation;
   added: number;
   updated: number;
   deleted: number;
+  animated: number;
+  cameraAnimated: boolean;
 }
 
 export interface ApplyFailure {
@@ -192,6 +226,17 @@ function isShapeType(value: unknown): value is SceneObjectType {
   return (
     typeof value === 'string' &&
     (ALLOWED_SHAPE_TYPES as readonly string[]).includes(value)
+  );
+}
+
+function isPresetId(value: unknown): value is AnimationPresetId {
+  return typeof value === 'string' && (ALLOWED_PRESETS as readonly string[]).includes(value);
+}
+
+function isCameraPresetId(value: unknown): value is CameraPresetId {
+  return (
+    typeof value === 'string' &&
+    (ALLOWED_CAMERA_PRESETS as readonly string[]).includes(value)
   );
 }
 
@@ -266,14 +311,16 @@ function sanitizeGroupId(value: unknown): string | undefined {
 }
 
 /**
- * Validates the full Gemini JSON response ({ reply, add[], update[], delete[] }).
+ * Validates the full Gemini JSON response ({ reply, add[], update[], delete[], animate[], setDuration?, cameraPreset? }).
  * Never fills missing fields with defaults for new objects in add[].
  * Atomic: if any item is incomplete or invalid, the whole batch is rejected so
- * the caller can retry once or leave the scene unchanged.
+ * the caller can retry once or leave the scene and animation unchanged.
  */
 export function validateAndApplyAiResponse(
   currentObjects: SceneObject[],
   raw: unknown,
+  currentAnimation?: SceneAnimation,
+  currentCameraPose?: { position: Vec3Tuple; target: Vec3Tuple },
 ): ApplyResult | ApplyFailure {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {
@@ -294,6 +341,10 @@ export function validateAndApplyAiResponse(
   if (!Array.isArray(record.update)) issues.push('Missing top-level "update" array');
   if (!Array.isArray(record.delete)) issues.push('Missing top-level "delete" array');
 
+  if (record.animate !== undefined && !Array.isArray(record.animate)) {
+    issues.push('"animate" must be an array when provided');
+  }
+
   if (issues.length > 0) {
     return {
       ok: false,
@@ -306,6 +357,7 @@ export function validateAndApplyAiResponse(
   const addList = record.add as unknown[];
   const updateList = record.update as unknown[];
   const deleteList = record.delete as unknown[];
+  const animateList = Array.isArray(record.animate) ? (record.animate as unknown[]) : [];
 
   const totalOps = addList.length + updateList.length + deleteList.length;
   if (totalOps > MAX_ACTIONS_PER_REQUEST) {
@@ -486,6 +538,215 @@ export function validateAndApplyAiResponse(
     deleted++;
   }
 
+  const nextObjects = Array.from(workingMap.values());
+  const nextGroupIds = new Set(
+    nextObjects.map((o) => o.groupId).filter(Boolean) as string[],
+  );
+
+  // Validate animation updates atomically
+  let nextAnim = currentAnimation ? cloneAnimation(currentAnimation) : undefined;
+  let animChanged = false;
+  let animated = 0;
+  let cameraAnimated = false;
+
+  if (record.setDuration !== undefined && record.setDuration !== null) {
+    if (typeof record.setDuration !== 'number' || !Number.isFinite(record.setDuration)) {
+      issues.push('setDuration must be a number between 3 and 30');
+    } else if (nextAnim) {
+      const clamped = clampDuration(record.setDuration);
+      if (clamped !== nextAnim.duration) {
+        nextAnim = setAnimationDuration(nextAnim, clamped);
+        animChanged = true;
+      }
+    }
+  }
+
+  if (animateList.length > 0 && nextAnim) {
+    if (animateList.length > 20) {
+      issues.push('Too many animation tracks in one request (max 20)');
+    } else {
+      for (let i = 0; i < animateList.length; i++) {
+        const rawTrack = animateList[i];
+        const label = `animate[${i}]`;
+        if (!rawTrack || typeof rawTrack !== 'object' || Array.isArray(rawTrack)) {
+          issues.push(`${label} must be an object`);
+          continue;
+        }
+        const tr = rawTrack as Record<string, unknown>;
+        const targetKind: AnimationTargetKind =
+          tr.targetKind === 'group' ? 'group' : tr.targetKind === 'object' ? 'object' : 'object';
+        if (tr.targetKind !== 'group' && tr.targetKind !== 'object') {
+          issues.push(`${label}: targetKind must be "object" or "group"`);
+          continue;
+        }
+
+        const rawTargetId = typeof tr.targetId === 'string' ? tr.targetId.trim() : '';
+        if (!rawTargetId) {
+          issues.push(`${label}: missing targetId`);
+          continue;
+        }
+        const targetExists =
+          targetKind === 'group' ? nextGroupIds.has(rawTargetId) : workingMap.has(rawTargetId);
+        if (!targetExists) {
+          issues.push(`${label}: unknown ${targetKind} targetId "${rawTargetId}"`);
+          continue;
+        }
+
+        const hasPreset =
+          tr.preset !== undefined && tr.preset !== null && tr.preset !== '' && tr.preset !== 'none';
+        const rawKfs = Array.isArray(tr.keyframes) ? tr.keyframes : [];
+
+        if (!hasPreset && rawKfs.length === 0) {
+          issues.push(`${label}: provide either a valid "preset" or non-empty "keyframes"`);
+          continue;
+        }
+
+        if (hasPreset) {
+          if (!isPresetId(tr.preset)) {
+            issues.push(`${label}: unknown preset "${String(tr.preset)}"`);
+            continue;
+          }
+          nextAnim = applyPresetToAnimation(
+            nextAnim,
+            tr.preset,
+            nextObjects,
+            targetKind,
+            rawTargetId,
+          );
+          if (typeof tr.wheelSpin === 'boolean') {
+            const addedTrack = nextAnim.tracks.find(
+              (t) => t.targetKind === targetKind && t.targetId === rawTargetId,
+            );
+            if (addedTrack) addedTrack.wheelSpin = tr.wheelSpin;
+          }
+          animated++;
+          animChanged = true;
+          continue;
+        }
+
+        if (rawKfs.length > MAX_KEYFRAMES_PER_TRACK) {
+          issues.push(`${label}: too many keyframes (max ${MAX_KEYFRAMES_PER_TRACK})`);
+          continue;
+        }
+
+        const rest = getRestTransformForTarget(nextObjects, targetKind, rawTargetId);
+        const validatedKfs: ObjectKeyframe[] = [];
+        let trackInvalid = false;
+
+        for (let k = 0; k < rawKfs.length; k++) {
+          const kfRaw = rawKfs[k];
+          const kLabel = `${label}.keyframes[${k}]`;
+          if (!kfRaw || typeof kfRaw !== 'object' || Array.isArray(kfRaw)) {
+            issues.push(`${kLabel} must be an object`);
+            trackInvalid = true;
+            break;
+          }
+          const kfRec = kfRaw as Record<string, unknown>;
+          if (typeof kfRec.time !== 'number' || !Number.isFinite(kfRec.time)) {
+            issues.push(`${kLabel}: time must be a finite number`);
+            trackInvalid = true;
+            break;
+          }
+          if (kfRec.time < -0.01 || kfRec.time > nextAnim.duration + 0.01) {
+            issues.push(
+              `${kLabel}: time ${kfRec.time} is outside duration 0..${nextAnim.duration}s`,
+            );
+            trackInvalid = true;
+            break;
+          }
+
+          let pos: Vec3Tuple = [...rest.position] as Vec3Tuple;
+          if (kfRec.position !== undefined) {
+            const res = validatePosition(kfRec.position, kLabel);
+            if (typeof res === 'string') {
+              issues.push(res);
+              trackInvalid = true;
+              break;
+            }
+            pos = res;
+          }
+
+          let rot: Vec3Tuple = [...rest.rotation] as Vec3Tuple;
+          if (kfRec.rotation !== undefined) {
+            const res = validateRotation(kfRec.rotation, kLabel);
+            if (typeof res === 'string') {
+              issues.push(res);
+              trackInvalid = true;
+              break;
+            }
+            rot = res;
+          }
+
+          let sc: Vec3Tuple = [...rest.scale] as Vec3Tuple;
+          if (kfRec.scale !== undefined) {
+            const res = validateScale(kfRec.scale, kLabel);
+            if (typeof res === 'string') {
+              issues.push(res);
+              trackInvalid = true;
+              break;
+            }
+            sc = res;
+          }
+
+          const easing: EasingType = isValidEasing(kfRec.easing)
+            ? kfRec.easing
+            : 'easeInOut';
+
+          validatedKfs.push({
+            id: createId('kf'),
+            time: clampTime(kfRec.time, nextAnim.duration),
+            position: pos,
+            rotation: rot,
+            scale: sc,
+            easing,
+          });
+        }
+
+        if (trackInvalid || validatedKfs.length === 0) continue;
+
+        validatedKfs.sort((a, b) => a.time - b.time);
+        const wheelSpin = tr.wheelSpin === true;
+        const existingIdx = nextAnim.tracks.findIndex(
+          (t) => t.targetKind === targetKind && t.targetId === rawTargetId,
+        );
+        const newTrack = {
+          id: existingIdx >= 0 ? nextAnim.tracks[existingIdx].id : createId('trk'),
+          targetKind,
+          targetId: rawTargetId,
+          keyframes: validatedKfs,
+          ...(wheelSpin ? { wheelSpin: true } : {}),
+        };
+        if (existingIdx >= 0) nextAnim.tracks[existingIdx] = newTrack;
+        else nextAnim.tracks.push(newTrack);
+        animated++;
+        animChanged = true;
+      }
+    }
+  }
+
+  if (
+    record.cameraPreset !== undefined &&
+    record.cameraPreset !== null &&
+    record.cameraPreset !== '' &&
+    record.cameraPreset !== 'none' &&
+    nextAnim
+  ) {
+    if (!isCameraPresetId(record.cameraPreset)) {
+      issues.push(`cameraPreset must be "orbit", "zoomIn", or "none"`);
+    } else {
+      const camPos: Vec3Tuple = currentCameraPose?.position ?? [6.2, 5.2, 7.2];
+      const camTarget: Vec3Tuple = currentCameraPose?.target ?? [0, 0.5, 0];
+      nextAnim.cameraKeyframes = buildCameraPresetKeyframes(
+        record.cameraPreset,
+        camPos,
+        camTarget,
+        nextAnim.duration,
+      );
+      cameraAnimated = true;
+      animChanged = true;
+    }
+  }
+
   if (issues.length > 0) {
     const preview = issues.slice(0, 3).join('; ');
     const more = issues.length > 3 ? ` (+${issues.length - 3} more)` : '';
@@ -497,12 +758,23 @@ export function validateAndApplyAiResponse(
     };
   }
 
+  if (nextAnim) {
+    const pruned = pruneAnimationForObjects(nextAnim, nextObjects);
+    if (pruned !== nextAnim) {
+      nextAnim = pruned;
+      animChanged = true;
+    }
+  }
+
   return {
     ok: true,
     reply: reply as string,
-    nextObjects: Array.from(workingMap.values()),
+    nextObjects,
+    ...(animChanged && nextAnim ? { nextAnimation: nextAnim } : {}),
     added,
     updated,
     deleted,
+    animated,
+    cameraAnimated,
   };
 }

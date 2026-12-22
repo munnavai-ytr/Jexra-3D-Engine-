@@ -13,6 +13,14 @@ import {
   TransformMode,
   Vec3Tuple,
 } from '@/types/scene';
+import { SceneAnimation } from '@/types/animation';
+import {
+  computeGroupRestCentroid,
+  evaluateCameraAtTime,
+  evaluateTrackAtTime,
+  inferDriveAxis,
+  isWheelObject,
+} from '@/lib/animation-engine';
 import { getAsset } from '@/lib/db';
 import { hasBanglaText, isPrimitiveType, roundVec3 } from '@/lib/scene-helpers';
 import {
@@ -37,6 +45,12 @@ export interface SceneCanvasHandle {
   captureThumbnail: () => string | null;
   exportPng: (fileName: string) => void;
   exportGlb: (fileName: string) => Promise<void>;
+  getCameraPose: () => { position: Vec3Tuple; target: Vec3Tuple };
+  setCameraPose: (position: Vec3Tuple, target: Vec3Tuple) => void;
+  applyPreviewTime: (timeSeconds: number, applyCamera: boolean) => void;
+  prepareVideoExport: (width: number, height: number) => void;
+  renderVideoFrame: (timeSeconds: number, width: number, height: number) => HTMLCanvasElement | null;
+  finishVideoExport: () => void;
 }
 
 interface SceneCanvasProps {
@@ -44,6 +58,10 @@ interface SceneCanvasProps {
   selectedIds: string[];
   transformMode: TransformMode | null;
   settings: StudioSettings;
+  animateMode?: boolean;
+  animation?: SceneAnimation | null;
+  playheadTime?: number;
+  isPlaying?: boolean;
   onSelectObject: (id: string | null) => void;
   onTransformCommit: (updates: TransformUpdateItem[]) => void;
 }
@@ -51,10 +69,16 @@ interface SceneCanvasProps {
 const DEFAULT_CAM_POS = new THREE.Vector3(6.2, 5.2, 7.2);
 const DEFAULT_CAM_TARGET = new THREE.Vector3(0, 0.5, 0);
 const _tmpVec = new THREE.Vector3();
+const _tmpVec2 = new THREE.Vector3();
 const _tmpBox = new THREE.Box3();
 const _tmpSize = new THREE.Vector3();
 const _tmpCenter = new THREE.Vector3();
 const _tmpUnion = new THREE.Box3();
+const _tmpEuler = new THREE.Euler(0, 0, 0, 'XYZ');
+const _tmpQuatGroup = new THREE.Quaternion();
+const _tmpQuatMember = new THREE.Quaternion();
+const _tmpQuatWheel = new THREE.Quaternion();
+const _wheelLocalAxis = new THREE.Vector3(0, 1, 0);
 
 function createGeometryForPrimitive(type: PrimitiveShapeType): THREE.BufferGeometry {
   switch (type) {
@@ -138,7 +162,18 @@ function triggerBlobDownload(blob: Blob, filename: string) {
 
 export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
   function SceneCanvas(
-    { objects, selectedIds, transformMode, settings, onSelectObject, onTransformCommit },
+    {
+      objects,
+      selectedIds,
+      transformMode,
+      settings,
+      animateMode = false,
+      animation = null,
+      playheadTime = 0,
+      isPlaying = false,
+      onSelectObject,
+      onTransformCommit,
+    },
     ref,
   ) {
     const containerRef = useRef<HTMLDivElement>(null);
@@ -150,6 +185,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     const selectedIdsRef = useRef(selectedIds);
     const transformModeRef = useRef(transformMode);
     const settingsRef = useRef(settings);
+    const animateModeRef = useRef(animateMode);
+    const animationRef = useRef(animation);
+    const playheadTimeRef = useRef(playheadTime);
+    const isPlayingRef = useRef(isPlaying);
 
     onSelectRef.current = onSelectObject;
     onCommitRef.current = onTransformCommit;
@@ -157,6 +196,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     selectedIdsRef.current = selectedIds;
     transformModeRef.current = transformMode;
     settingsRef.current = settings;
+    animateModeRef.current = animateMode;
+    animationRef.current = animation;
+    playheadTimeRef.current = playheadTime;
+    isPlayingRef.current = isPlaying;
 
     const apiRef = useRef<{
       syncObjects: () => void;
@@ -166,6 +209,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       captureThumbnail: () => string | null;
       exportPng: (fileName: string) => void;
       exportGlb: (fileName: string) => Promise<void>;
+      getCameraPose: () => { position: Vec3Tuple; target: Vec3Tuple };
+      setCameraPose: (position: Vec3Tuple, target: Vec3Tuple) => void;
+      applyPreviewTime: (timeSeconds: number, applyCamera: boolean) => void;
+      prepareVideoExport: (width: number, height: number) => void;
+      renderVideoFrame: (timeSeconds: number, width: number, height: number) => HTMLCanvasElement | null;
+      finishVideoExport: () => void;
     } | null>(null);
 
     useImperativeHandle(ref, () => ({
@@ -175,6 +224,20 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       exportGlb: async (fileName: string) => {
         if (apiRef.current) await apiRef.current.exportGlb(fileName);
       },
+      getCameraPose: () =>
+        apiRef.current?.getCameraPose() ?? {
+          position: [DEFAULT_CAM_POS.x, DEFAULT_CAM_POS.y, DEFAULT_CAM_POS.z],
+          target: [DEFAULT_CAM_TARGET.x, DEFAULT_CAM_TARGET.y, DEFAULT_CAM_TARGET.z],
+        },
+      setCameraPose: (position: Vec3Tuple, target: Vec3Tuple) =>
+        apiRef.current?.setCameraPose(position, target),
+      applyPreviewTime: (timeSeconds: number, applyCamera: boolean) =>
+        apiRef.current?.applyPreviewTime(timeSeconds, applyCamera),
+      prepareVideoExport: (width: number, height: number) =>
+        apiRef.current?.prepareVideoExport(width, height),
+      renderVideoFrame: (timeSeconds: number, width: number, height: number) =>
+        apiRef.current?.renderVideoFrame(timeSeconds, width, height) ?? null,
+      finishVideoExport: () => apiRef.current?.finishVideoExport(),
     }));
 
     useEffect(() => {
@@ -542,6 +605,122 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
       }
 
+      function applyAnimationPose(timeSec: number, applyCamera: boolean, forcePose = false) {
+        const anim = animationRef.current;
+        const list = objectsRef.current;
+
+        if (!forcePose && (!animateModeRef.current || !anim)) {
+          // Restore clean rest transforms in Build mode
+          for (const item of list) {
+            const liveObj = objectMap.get(item.id);
+            if (!liveObj || (isGizmoDragging && selectedIdsRef.current.includes(item.id))) {
+              continue;
+            }
+            liveObj.position.set(item.position[0], item.position[1], item.position[2]);
+            liveObj.rotation.set(item.rotation[0], item.rotation[1], item.rotation[2]);
+            liveObj.scale.set(item.scale[0], item.scale[1], item.scale[2]);
+          }
+          return;
+        }
+
+        if (!anim) return;
+
+        // First set every object to rest pose so untracked objects stay grounded cleanly
+        for (const item of list) {
+          const liveObj = objectMap.get(item.id);
+          if (!liveObj || (isGizmoDragging && selectedIdsRef.current.includes(item.id))) {
+            continue;
+          }
+          liveObj.position.set(item.position[0], item.position[1], item.position[2]);
+          liveObj.rotation.set(item.rotation[0], item.rotation[1], item.rotation[2]);
+          liveObj.scale.set(item.scale[0], item.scale[1], item.scale[2]);
+        }
+
+        // Apply object tracks first
+        for (const track of anim.tracks) {
+          if (track.targetKind !== 'object') continue;
+          const pose = evaluateTrackAtTime(track, timeSec);
+          if (!pose) continue;
+          const liveObj = objectMap.get(track.targetId);
+          if (!liveObj || (isGizmoDragging && selectedIdsRef.current.includes(track.targetId))) {
+            continue;
+          }
+          liveObj.position.set(pose.position[0], pose.position[1], pose.position[2]);
+          liveObj.rotation.set(pose.rotation[0], pose.rotation[1], pose.rotation[2]);
+          liveObj.scale.set(pose.scale[0], pose.scale[1], pose.scale[2]);
+        }
+
+        // Apply group tracks rigidly around each group's rest centroid (+ optional wheel spin)
+        for (const track of anim.tracks) {
+          if (track.targetKind !== 'group') continue;
+          const pose = evaluateTrackAtTime(track, timeSec);
+          if (!pose) continue;
+          const members = list.filter((o) => o.groupId === track.targetId);
+          if (members.length === 0) continue;
+
+          const centroid = computeGroupRestCentroid(members);
+          const driveAxis = track.wheelSpin ? inferDriveAxis(members) : 'x';
+          const startPose = track.wheelSpin ? evaluateTrackAtTime(track, 0) : null;
+          const travelDist =
+            track.wheelSpin && startPose
+              ? driveAxis === 'x'
+                ? pose.position[0] - startPose.position[0]
+                : pose.position[2] - startPose.position[2]
+              : 0;
+
+          _tmpEuler.set(pose.rotation[0], pose.rotation[1], pose.rotation[2], 'XYZ');
+          _tmpQuatGroup.setFromEuler(_tmpEuler);
+
+          for (const m of members) {
+            const liveObj = objectMap.get(m.id);
+            if (!liveObj || (isGizmoDragging && selectedIdsRef.current.includes(m.id))) {
+              continue;
+            }
+
+            _tmpVec.set(
+              (m.position[0] - centroid[0]) * pose.scale[0],
+              (m.position[1] - centroid[1]) * pose.scale[1],
+              (m.position[2] - centroid[2]) * pose.scale[2],
+            );
+            _tmpVec.applyQuaternion(_tmpQuatGroup);
+
+            liveObj.position.set(
+              centroid[0] + pose.position[0] + _tmpVec.x,
+              centroid[1] + pose.position[1] + _tmpVec.y,
+              centroid[2] + pose.position[2] + _tmpVec.z,
+            );
+
+            _tmpEuler.set(m.rotation[0], m.rotation[1], m.rotation[2], 'XYZ');
+            _tmpQuatMember.setFromEuler(_tmpEuler);
+
+            if (track.wheelSpin && isWheelObject(m) && Math.abs(travelDist) > 0.0001) {
+              const wheelRadius = Math.max(m.scale[0], m.scale[2], 0.16) * 0.5;
+              const angle = travelDist / wheelRadius;
+              // Local cylinder axis is Y; spin direction rolls forward cleanly
+              const sign = driveAxis === 'x' ? -1 : 1;
+              _tmpQuatWheel.setFromAxisAngle(_wheelLocalAxis, sign * angle);
+              _tmpQuatMember.multiply(_tmpQuatWheel);
+            }
+
+            liveObj.quaternion.copy(_tmpQuatGroup).multiply(_tmpQuatMember);
+            liveObj.scale.set(
+              Math.max(0.05, m.scale[0] * pose.scale[0]),
+              Math.max(0.05, m.scale[1] * pose.scale[1]),
+              Math.max(0.05, m.scale[2] * pose.scale[2]),
+            );
+          }
+        }
+
+        if (applyCamera && anim.cameraKeyframes.length > 0) {
+          const camPose = evaluateCameraAtTime(anim.cameraKeyframes, timeSec);
+          if (camPose) {
+            camera.position.set(camPose.position[0], camPose.position[1], camPose.position[2]);
+            orbitControls.target.set(camPose.target[0], camPose.target[1], camPose.target[2]);
+            orbitControls.update();
+          }
+        }
+      }
+
       function syncObjects() {
         if (!isGizmoDragging) {
           releaseGroupPivotToScene();
@@ -582,7 +761,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           const liveObj = objectMap.get(item.id);
           if (!liveObj) continue;
 
-          if (!isGizmoDragging || !activeSet.has(item.id)) {
+          if (!animateModeRef.current && (!isGizmoDragging || !activeSet.has(item.id))) {
             liveObj.position.set(item.position[0], item.position[1], item.position[2]);
             liveObj.rotation.set(item.rotation[0], item.rotation[1], item.rotation[2]);
             liveObj.scale.set(item.scale[0], item.scale[1], item.scale[2]);
@@ -605,6 +784,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             signatureMap.delete(id);
             loadingSignatureMap.delete(id);
           }
+        }
+
+        if (animateModeRef.current) {
+          applyAnimationPose(playheadTimeRef.current, isPlayingRef.current);
         }
 
         syncSelection();
@@ -633,7 +816,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         updateSelectionBounds();
 
-        if (!mode) {
+        if (!mode || isPlayingRef.current) {
           transformControls.detach();
           transformHelper.visible = false;
           requestRender();
@@ -797,6 +980,145 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         });
       }
 
+      let videoExportBackup: {
+        width: number;
+        height: number;
+        pixelRatio: number;
+        aspect: number;
+        camPos: THREE.Vector3;
+        camTarget: THREE.Vector3;
+        gridVis: boolean;
+        originVis: boolean;
+        floorVis: boolean;
+        boxVis: boolean;
+        gizmoVis: boolean;
+        bg: THREE.Scene['background'];
+        fog: THREE.Scene['fog'];
+      } | null = null;
+
+      function getCameraPose(): { position: Vec3Tuple; target: Vec3Tuple } {
+        return {
+          position: roundVec3([camera.position.x, camera.position.y, camera.position.z], 3),
+          target: roundVec3(
+            [orbitControls.target.x, orbitControls.target.y, orbitControls.target.z],
+            3,
+          ),
+        };
+      }
+
+      function setCameraPose(position: Vec3Tuple, target: Vec3Tuple) {
+        resettingCamera = false;
+        camera.position.set(position[0], position[1], position[2]);
+        orbitControls.target.set(target[0], target[1], target[2]);
+        orbitControls.update();
+        requestRender();
+      }
+
+      function applyPreviewTime(timeSeconds: number, applyCamera: boolean) {
+        if (!isGizmoDragging) {
+          releaseGroupPivotToScene();
+        }
+        applyAnimationPose(timeSeconds, applyCamera, true);
+        if (selectionBox.visible) {
+          updateSelectionBounds();
+        }
+        if (
+          transformHelper.visible &&
+          selectedIdsRef.current.length > 1 &&
+          transformControls.object === groupPivot &&
+          !isGizmoDragging
+        ) {
+          _tmpUnion.makeEmpty();
+          for (const id of selectedIdsRef.current) {
+            const o = objectMap.get(id);
+            if (!o) continue;
+            o.updateMatrixWorld(true);
+            _tmpBox.setFromObject(o);
+            if (!_tmpBox.isEmpty()) _tmpUnion.union(_tmpBox);
+          }
+          if (!_tmpUnion.isEmpty()) {
+            _tmpUnion.getCenter(_tmpVec2);
+            groupPivot.position.copy(_tmpVec2);
+            groupPivot.rotation.set(0, 0, 0);
+            groupPivot.scale.set(1, 1, 1);
+          }
+        }
+        requestRender();
+      }
+
+      function prepareVideoExport(targetWidth: number, targetHeight: number) {
+        releaseGroupPivotToScene();
+        const curSize = new THREE.Vector2();
+        renderer.getSize(curSize);
+        videoExportBackup = {
+          width: curSize.x || container?.clientWidth || window.innerWidth,
+          height: curSize.y || container?.clientHeight || window.innerHeight,
+          pixelRatio: renderer.getPixelRatio(),
+          aspect: camera.aspect,
+          camPos: camera.position.clone(),
+          camTarget: orbitControls.target.clone(),
+          gridVis: gridHelper.visible,
+          originVis: originGroup.visible,
+          floorVis: floorMesh.visible,
+          boxVis: selectionBox.visible,
+          gizmoVis: transformHelper.visible,
+          bg: scene.background,
+          fog: scene.fog,
+        };
+
+        selectionBox.visible = false;
+        transformHelper.visible = false;
+        gridHelper.visible = false;
+        originGroup.visible = false;
+        floorMesh.visible = false;
+        scene.background = new THREE.Color('#f8fafc');
+        scene.fog = null;
+
+        renderer.setPixelRatio(1);
+        renderer.setSize(targetWidth, targetHeight, false);
+        camera.aspect = targetWidth / targetHeight;
+        camera.updateProjectionMatrix();
+      }
+
+      function renderVideoFrame(
+        timeSeconds: number,
+        targetWidth: number,
+        targetHeight: number,
+      ): HTMLCanvasElement {
+        if (!videoExportBackup) {
+          prepareVideoExport(targetWidth, targetHeight);
+        }
+        applyAnimationPose(timeSeconds, true, true);
+        renderer.render(scene, camera);
+        return renderer.domElement;
+      }
+
+      function finishVideoExport() {
+        if (!videoExportBackup) return;
+        const b = videoExportBackup;
+        videoExportBackup = null;
+
+        gridHelper.visible = b.gridVis;
+        originGroup.visible = b.originVis;
+        floorMesh.visible = b.floorVis;
+        selectionBox.visible = b.boxVis;
+        transformHelper.visible = b.gizmoVis;
+        scene.background = b.bg;
+        scene.fog = b.fog;
+
+        renderer.setPixelRatio(b.pixelRatio);
+        renderer.setSize(b.width, b.height, false);
+        camera.aspect = b.aspect;
+        camera.position.copy(b.camPos);
+        orbitControls.target.copy(b.camTarget);
+        camera.updateProjectionMatrix();
+        orbitControls.update();
+
+        applyAnimationPose(playheadTimeRef.current, false);
+        syncSelection();
+        requestRender();
+      }
+
       apiRef.current = {
         syncObjects,
         syncSelection,
@@ -805,6 +1127,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         captureThumbnail,
         exportPng,
         exportGlb,
+        getCameraPose,
+        setCameraPose,
+        applyPreviewTime,
+        prepareVideoExport,
+        renderVideoFrame,
+        finishVideoExport,
       };
 
       const handleOrbitChange = () => requestRender();
@@ -1049,11 +1377,19 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
     useEffect(() => {
       apiRef.current?.syncSelection();
-    }, [selectedIds, transformMode]);
+    }, [selectedIds, transformMode, isPlaying]);
 
     useEffect(() => {
       apiRef.current?.syncSettings();
     }, [settings]);
+
+    useEffect(() => {
+      if (animateMode) {
+        apiRef.current?.applyPreviewTime(playheadTime, isPlaying);
+      } else {
+        apiRef.current?.syncObjects();
+      }
+    }, [animateMode, animation, playheadTime, isPlaying]);
 
     return (
       <div className="relative h-full w-full overflow-hidden bg-[#f4f6f9]">

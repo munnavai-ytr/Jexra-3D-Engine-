@@ -1,3 +1,5 @@
+import type { SceneAnimation } from '@/types/animation';
+
 export type PrimitiveShapeType = 'cube' | 'sphere' | 'cylinder' | 'cone' | 'plane';
 
 export type CustomObjectType = 'text' | 'svg' | 'image' | 'glb';
@@ -47,6 +49,7 @@ export interface SceneProject {
   updatedAt: number;
   objects: SceneObject[];
   thumbnail?: string;
+  animation?: SceneAnimation;
 }
 
 export interface StudioSettings {

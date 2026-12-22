@@ -16,9 +16,9 @@ export interface AiChatMessage {
 
 const EXAMPLE_PROMPTS = [
   'Build a wooden table with 4 chairs',
-  'একটি সবুজ গাছ এবং একটি ছোট ঘর বানাও',
-  'Make the selected object bigger and red',
   'লাল রঙের একটি গাড়ি তৈরি করো',
+  'গাড়িটা বাম থেকে ডানে চালাও',
+  'Make the selected object spin smoothly',
 ];
 
 interface AiAskSheetProps {

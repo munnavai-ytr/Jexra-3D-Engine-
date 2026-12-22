@@ -232,7 +232,7 @@ Multi-part modeling rules (VERY IMPORTANT):
 - If the user asks for TWO or more things (for example a house and a tree), build ALL of them side by side with clear spacing on X/Z so they do not overlap.
 
 Strict output rules:
-- Return JSON ONLY with keys: "reply", "add", "update", "delete" (always include all 4 keys; use [] for empty arrays).
+- Return JSON ONLY with keys: "reply", "add", "update", "delete", "animate" (always include all 5 keys; use [] for empty arrays).
 - Every item in "add" MUST include ALL 7 required fields:
   "type", "position", "rotation", "scale", "color", "name", "groupId".
 - Every "color" MUST be an exact #RRGGBB hex string with a leading # and 6 hex digits (for example "#8B5A2B", "#2563EB", "#EF4444"). Never use color names, #RGB, or #RRGGBBAA.
@@ -241,6 +241,16 @@ Strict output rules:
 - "delete" is an array of exact existing object id strings.
 - Do not modify or delete unrelated objects unless asked.
 - Return at most ${MAX_ACTIONS_PER_REQUEST} total items across add, update, and delete.
+
+Animation rules (use "animate" ONLY when the user asks to animate, move over time, spin, bounce, float, slide, pop, drive, orbit, or zoom):
+- Each item in "animate" needs "targetKind" ("object" or "group") and "targetId" (exact existing object id or groupId, or a groupId you just created in "add").
+- Prefer grouping real-world objects (like a car) and animating the whole group with "targetKind": "group".
+- Option A — preset: set "preset" to one of "spin", "bounce", "float", "slideIn", "popIn", "drive".
+  * For a car driving ("গাড়িটা বাম থেকে ডানে চালাও" or "drive the car"), use "preset": "drive" with "wheelSpin": true (or explicit keyframes moving X from left negative to right positive with "wheelSpin": true).
+- Option B — keyframes: provide "keyframes" array (each has "time" in seconds between 0 and duration, optional "position", "rotation", "scale", "easing" in ["linear","easeInOut","easeOut","easeIn","bounce"]).
+  * For a "group" track, keyframe "position" is an OFFSET [dx, dy, dz] from the group's rest center (e.g. [-4, 0, 0] to [4, 0, 0]), "rotation" is a delta [rx, ry, rz], and "scale" is a multiplier [sx, sy, sz] (default [1,1,1]).
+  * For an "object" track, keyframe "position", "rotation", "scale" are absolute values.
+- Optionally set "setDuration" (number 3..30) or "cameraPreset" ("orbit", "zoomIn", or "none").
 
 Complete example JSON for "Build a wooden table":
 {
@@ -253,7 +263,8 @@ Complete example JSON for "Build a wooden table":
     { "type": "cube", "position": [0.95, 0.35, 0.45], "rotation": [0, 0, 0], "scale": [0.12, 0.7, 0.12], "color": "#5C3A21", "name": "Table leg 4", "groupId": "table_1" }
   ],
   "update": [],
-  "delete": []
+  "delete": [],
+  "animate": []
 }`;
 
 const RESPONSE_SCHEMA = {
@@ -360,8 +371,75 @@ const RESPONSE_SCHEMA = {
         type: 'STRING',
       },
     },
+    animate: {
+      type: 'ARRAY',
+      description: 'Animation tracks to add or replace for existing objects/groups (or groups created in add).',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          targetKind: {
+            type: 'STRING',
+            enum: ['object', 'group'],
+          },
+          targetId: {
+            type: 'STRING',
+            description: 'Exact object id (for object) or groupId (for group).',
+          },
+          preset: {
+            type: 'STRING',
+            enum: ['spin', 'bounce', 'float', 'slideIn', 'popIn', 'drive', 'none'],
+          },
+          wheelSpin: {
+            type: 'BOOLEAN',
+            description: 'Set true for cars/vehicles so wheel parts spin while driving.',
+          },
+          keyframes: {
+            type: 'ARRAY',
+            items: {
+              type: 'OBJECT',
+              properties: {
+                time: { type: 'NUMBER' },
+                position: {
+                  type: 'ARRAY',
+                  items: { type: 'NUMBER' },
+                  minItems: 3,
+                  maxItems: 3,
+                },
+                rotation: {
+                  type: 'ARRAY',
+                  items: { type: 'NUMBER' },
+                  minItems: 3,
+                  maxItems: 3,
+                },
+                scale: {
+                  type: 'ARRAY',
+                  items: { type: 'NUMBER' },
+                  minItems: 3,
+                  maxItems: 3,
+                },
+                easing: {
+                  type: 'STRING',
+                  enum: ['linear', 'easeInOut', 'easeOut', 'easeIn', 'bounce'],
+                },
+              },
+              required: ['time'],
+            },
+          },
+        },
+        required: ['targetKind', 'targetId'],
+      },
+    },
+    setDuration: {
+      type: 'NUMBER',
+      description: 'Optional timeline duration in seconds (3 to 30).',
+    },
+    cameraPreset: {
+      type: 'STRING',
+      enum: ['orbit', 'zoomIn', 'none'],
+      description: 'Optional camera animation preset.',
+    },
   },
-  required: ['reply', 'add', 'update', 'delete'],
+  required: ['reply', 'add', 'update', 'delete', 'animate'],
 };
 
 export interface AskGeminiParams {
@@ -370,6 +448,7 @@ export interface AskGeminiParams {
   userMessage: string;
   objects: SceneObject[];
   selectedId: string | null;
+  animationSummary?: unknown;
   retryFeedback?: string;
 }
 
@@ -383,6 +462,7 @@ export async function askGeminiForSceneActions({
   userMessage,
   objects,
   selectedId,
+  animationSummary,
   retryFeedback,
 }: AskGeminiParams): Promise<unknown> {
   const cleanKey = apiKey.trim();
@@ -406,6 +486,9 @@ export async function askGeminiForSceneActions({
     `Selected object id: ${selectedId ?? 'none'}`,
     `Current scene objects JSON:\n${JSON.stringify(objects)}`,
   ];
+  if (animationSummary) {
+    parts.push(`Current animation JSON:\n${JSON.stringify(animationSummary)}`);
+  }
   if (retryFeedback) {
     parts.push(
       `Your previous JSON response had these missing or invalid fields. Fix ALL of them and return complete JSON only:\n${retryFeedback}`,

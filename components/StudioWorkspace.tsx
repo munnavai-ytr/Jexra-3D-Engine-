@@ -7,6 +7,7 @@ import {
   ArrowLeft,
   Download,
   FileBox,
+  Film,
   Image as ImageIcon,
   Layers,
   RotateCcw,
@@ -18,7 +19,36 @@ import {
   SceneProject,
   StudioSettings,
   TransformMode,
+  Vec3Tuple,
 } from '@/types/scene';
+import {
+  AnimationPresetId,
+  AnimationTargetKind,
+  CameraKeyframe,
+  CameraPresetId,
+  EasingType,
+  SceneAnimation,
+} from '@/types/animation';
+import {
+  buildCameraPresetKeyframes,
+  cloneAnimation,
+  computeGroupRestCentroid,
+  createEmptyAnimation,
+  deleteCameraKeyframe,
+  deleteObjectKeyframe,
+  evaluateTrackAtTime,
+  looksLikeCarGroup,
+  moveCameraKeyframe,
+  moveObjectKeyframe,
+  pruneAnimationForObjects,
+  serializeAnimationForAi,
+  setAnimationDuration,
+  updateCameraKeyframeEasing,
+  updateKeyframeEasing,
+  upsertCameraKeyframe,
+  upsertKeyframe,
+  applyPresetToAnimation,
+} from '@/lib/animation-engine';
 import {
   MAX_GLB_BYTES,
   MAX_IMAGE_BYTES,
@@ -36,6 +66,7 @@ import {
   findNextSpawnPosition,
   getObjectDisplayName,
   isPrimitiveType,
+  roundVec3,
   serializeForAi,
 } from '@/lib/scene-helpers';
 import { DEFAULT_AI_CONFIG, StoredAiConfig, loadAiConfig } from '@/lib/ai-storage';
@@ -52,12 +83,19 @@ import { ObjectsSheet } from '@/components/ObjectsSheet';
 import { AiAskSheet, AiChatMessage } from '@/components/AiAskSheet';
 import { AddTextOptions, AddTextSheet } from '@/components/AddTextSheet';
 import { DepthSheet } from '@/components/DepthSheet';
+import { AnimatePanel, SelectedKeyframeRef } from '@/components/AnimatePanel';
+import { ExportVideoSheet } from '@/components/ExportVideoSheet';
 
 interface StudioWorkspaceProps {
   projectId: string;
 }
 
 const MAX_HISTORY = 50;
+
+interface SceneSnapshot {
+  objects: SceneObject[];
+  animation: SceneAnimation;
+}
 
 export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const router = useRouter();
@@ -79,8 +117,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const [nameDraft, setNameDraft] = useState('');
 
   const [objects, setObjects] = useState<SceneObject[]>([]);
-  const [past, setPast] = useState<SceneObject[][]>([]);
-  const [future, setFuture] = useState<SceneObject[][]>([]);
+  const [animation, setAnimation] = useState<SceneAnimation>(() => createEmptyAnimation());
+  const [past, setPast] = useState<SceneSnapshot[]>([]);
+  const [future, setFuture] = useState<SceneSnapshot[]>([]);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editPartMode, setEditPartMode] = useState(false);
@@ -89,6 +128,12 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const [objectsOpen, setObjectsOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportingGlb, setExportingGlb] = useState(false);
+  const [videoExportOpen, setVideoExportOpen] = useState(false);
+
+  const [animateMode, setAnimateMode] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playheadTime, setPlayheadTime] = useState(0);
+  const [selectedKeyframe, setSelectedKeyframe] = useState<SelectedKeyframeRef>(null);
 
   const [textSheetOpen, setTextSheetOpen] = useState(false);
   const [depthTarget, setDepthTarget] = useState<
@@ -111,10 +156,20 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const savedTimerRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const objectsRef = useRef<SceneObject[]>(objects);
+  const animationRef = useRef<SceneAnimation>(animation);
+  const playheadRef = useRef<number>(playheadTime);
 
   useEffect(() => {
     objectsRef.current = objects;
   }, [objects]);
+
+  useEffect(() => {
+    animationRef.current = animation;
+  }, [animation]);
+
+  useEffect(() => {
+    playheadRef.current = playheadTime;
+  }, [playheadTime]);
 
   const showNotice = useCallback((type: 'error' | 'info', text: string) => {
     setNotice({ type, text });
@@ -194,7 +249,12 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           createdAt: found.createdAt,
         });
         setNameDraft(found.name);
-        setObjects(cloneSceneObjects(found.objects));
+        const loadedObjects = cloneSceneObjects(found.objects);
+        const loadedAnim = cloneAnimation(found.animation);
+        setObjects(loadedObjects);
+        setAnimation(loadedAnim);
+        objectsRef.current = loadedObjects;
+        animationRef.current = loadedAnim;
         setPast([]);
         setFuture([]);
         setIsDirty(false);
@@ -221,20 +281,69 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     };
   }, []);
 
-  const commitObjects = useCallback((nextObjects: SceneObject[]) => {
-    const prevSnapshot = cloneSceneObjects(objectsRef.current);
-    setPast((h) => {
-      const updated = [...h, prevSnapshot];
-      return updated.length > MAX_HISTORY
-        ? updated.slice(updated.length - MAX_HISTORY)
-        : updated;
-    });
-    objectsRef.current = nextObjects;
-    setObjects(nextObjects);
-    setFuture([]);
-    setIsDirty(true);
-    setSaveStatus('idle');
-  }, []);
+  // Playback loop for Animate mode
+  useEffect(() => {
+    if (!animateMode || !isPlaying) return;
+    let rafId = 0;
+    let lastTs = performance.now();
+
+    const step = (now: number) => {
+      const dt = Math.min((now - lastTs) / 1000, 0.1);
+      lastTs = now;
+      const dur = animationRef.current.duration;
+      let nextTime = playheadRef.current + dt;
+      if (nextTime >= dur) {
+        nextTime = 0;
+      }
+      playheadRef.current = nextTime;
+      setPlayheadTime(nextTime);
+      rafId = requestAnimationFrame(step);
+    };
+
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, [animateMode, isPlaying]);
+
+  const commitSceneState = useCallback(
+    (nextObjects: SceneObject[], nextAnimation?: SceneAnimation) => {
+      const prevSnapshot: SceneSnapshot = {
+        objects: cloneSceneObjects(objectsRef.current),
+        animation: cloneAnimation(animationRef.current),
+      };
+      setPast((h) => {
+        const updated = [...h, prevSnapshot];
+        return updated.length > MAX_HISTORY
+          ? updated.slice(updated.length - MAX_HISTORY)
+          : updated;
+      });
+      const resolvedAnim = pruneAnimationForObjects(
+        cloneAnimation(nextAnimation ?? animationRef.current),
+        nextObjects,
+      );
+      objectsRef.current = nextObjects;
+      animationRef.current = resolvedAnim;
+      setObjects(nextObjects);
+      setAnimation(resolvedAnim);
+      setFuture([]);
+      setIsDirty(true);
+      setSaveStatus('idle');
+    },
+    [],
+  );
+
+  const commitObjects = useCallback(
+    (nextObjects: SceneObject[]) => {
+      commitSceneState(nextObjects, animationRef.current);
+    },
+    [commitSceneState],
+  );
+
+  const commitAnimation = useCallback(
+    (nextAnimation: SceneAnimation) => {
+      commitSceneState(objectsRef.current, nextAnimation);
+    },
+    [commitSceneState],
+  );
 
   const handleAddShape = useCallback(
     (type: PrimitiveShapeType) => {
@@ -500,9 +609,110 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     setActivePopover(null);
   }, []);
 
+  const activeAnimTarget = useMemo((): {
+    kind: AnimationTargetKind;
+    id: string;
+    label: string;
+    isCar: boolean;
+  } | null => {
+    if (!selectionInfo.primary) return null;
+    if (selectionInfo.selectedGroupId && selectionInfo.selectedIds.length > 1) {
+      const members = objects.filter((o) => o.groupId === selectionInfo.selectedGroupId);
+      return {
+        kind: 'group',
+        id: selectionInfo.selectedGroupId,
+        label: `Group ${selectionInfo.selectedGroupId}`,
+        isCar: looksLikeCarGroup(members, selectionInfo.selectedGroupId),
+      };
+    }
+    const members = [selectionInfo.primary];
+    return {
+      kind: 'object',
+      id: selectionInfo.primary.id,
+      label: getObjectDisplayName(objects, selectionInfo.primary.id),
+      isCar: looksLikeCarGroup(members, selectionInfo.primary.groupId),
+    };
+  }, [objects, selectionInfo]);
+
   const handleTransformCommit = useCallback(
     (updates: TransformUpdateItem[]) => {
       if (updates.length === 0) return;
+
+      // In Animate mode, dragging an object or group saves a keyframe at the playhead
+      if (animateMode && activeAnimTarget) {
+        if (activeAnimTarget.kind === 'group') {
+          const members = objectsRef.current.filter(
+            (o) => o.groupId === activeAnimTarget.id,
+          );
+          if (members.length === 0) return;
+          const restCentroid = computeGroupRestCentroid(members);
+          const updateMap = new Map(updates.map((u) => [u.id, u]));
+
+          let cx = 0;
+          let cy = 0;
+          let cz = 0;
+          let count = 0;
+          let dRotX = 0;
+          let dRotY = 0;
+          let dRotZ = 0;
+          let scaleRatioSum = 0;
+
+          for (const m of members) {
+            const patch = updateMap.get(m.id);
+            if (!patch) continue;
+            cx += patch.position[0];
+            cy += patch.position[1];
+            cz += patch.position[2];
+            dRotX += patch.rotation[0] - m.rotation[0];
+            dRotY += patch.rotation[1] - m.rotation[1];
+            dRotZ += patch.rotation[2] - m.rotation[2];
+            scaleRatioSum +=
+              (patch.scale[0] / Math.max(m.scale[0], 0.05) +
+                patch.scale[1] / Math.max(m.scale[1], 0.05) +
+                patch.scale[2] / Math.max(m.scale[2], 0.05)) /
+              3;
+            count++;
+          }
+          if (count === 0) return;
+          const avgScale = Math.max(0.05, scaleRatioSum / count);
+          const deltaTransform = {
+            position: roundVec3([
+              cx / count - restCentroid[0],
+              cy / count - restCentroid[1],
+              cz / count - restCentroid[2],
+            ]) as Vec3Tuple,
+            rotation: roundVec3([dRotX / count, dRotY / count, dRotZ / count], 4) as Vec3Tuple,
+            scale: roundVec3([avgScale, avgScale, avgScale]) as Vec3Tuple,
+          };
+          const nextAnim = upsertKeyframe(
+            animationRef.current,
+            'group',
+            activeAnimTarget.id,
+            playheadRef.current,
+            deltaTransform,
+          );
+          commitAnimation(nextAnim);
+          return;
+        }
+
+        const singlePatch = updates.find((u) => u.id === activeAnimTarget.id);
+        if (singlePatch) {
+          const nextAnim = upsertKeyframe(
+            animationRef.current,
+            'object',
+            activeAnimTarget.id,
+            playheadRef.current,
+            {
+              position: singlePatch.position,
+              rotation: singlePatch.rotation,
+              scale: singlePatch.scale,
+            },
+          );
+          commitAnimation(nextAnim);
+        }
+        return;
+      }
+
       const updateMap = new Map(updates.map((u) => [u.id, u]));
       const list = objectsRef.current;
       let changed = false;
@@ -534,7 +744,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         commitObjects(next);
       }
     },
-    [commitObjects],
+    [animateMode, activeAnimTarget, commitAnimation, commitObjects],
   );
 
   const handleChangeColor = useCallback(
@@ -619,12 +829,23 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     if (past.length === 0) return;
     const previous = past[past.length - 1];
     setPast(past.slice(0, -1));
-    setFuture((prevFuture) => [cloneSceneObjects(objectsRef.current), ...prevFuture]);
-    objectsRef.current = cloneSceneObjects(previous);
-    setObjects(objectsRef.current);
+    setFuture((prevFuture) => [
+      {
+        objects: cloneSceneObjects(objectsRef.current),
+        animation: cloneAnimation(animationRef.current),
+      },
+      ...prevFuture,
+    ]);
+    const restoredObjs = cloneSceneObjects(previous.objects);
+    const restoredAnim = cloneAnimation(previous.animation);
+    objectsRef.current = restoredObjs;
+    animationRef.current = restoredAnim;
+    setObjects(restoredObjs);
+    setAnimation(restoredAnim);
     setSelectedId((curr) =>
-      curr && previous.some((o) => o.id === curr) ? curr : null,
+      curr && restoredObjs.some((o) => o.id === curr) ? curr : null,
     );
+    setSelectedKeyframe(null);
     setIsDirty(true);
     setSaveStatus('idle');
   }, [past]);
@@ -633,12 +854,23 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     if (future.length === 0) return;
     const nextState = future[0];
     setFuture(future.slice(1));
-    setPast((prevPast) => [...prevPast, cloneSceneObjects(objectsRef.current)]);
-    objectsRef.current = cloneSceneObjects(nextState);
-    setObjects(objectsRef.current);
+    setPast((prevPast) => [
+      ...prevPast,
+      {
+        objects: cloneSceneObjects(objectsRef.current),
+        animation: cloneAnimation(animationRef.current),
+      },
+    ]);
+    const restoredObjs = cloneSceneObjects(nextState.objects);
+    const restoredAnim = cloneAnimation(nextState.animation);
+    objectsRef.current = restoredObjs;
+    animationRef.current = restoredAnim;
+    setObjects(restoredObjs);
+    setAnimation(restoredAnim);
     setSelectedId((curr) =>
-      curr && nextState.some((o) => o.id === curr) ? curr : null,
+      curr && restoredObjs.some((o) => o.id === curr) ? curr : null,
     );
+    setSelectedKeyframe(null);
     setIsDirty(true);
     setSaveStatus('idle');
   }, [future]);
@@ -655,6 +887,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         createdAt: projectMeta.createdAt,
         updatedAt: Date.now(),
         objects: cloneSceneObjects(objectsRef.current),
+        animation: cloneAnimation(animationRef.current),
         thumbnail,
       };
       await saveProject(record);
@@ -669,6 +902,193 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       setSaveStatus('error');
     }
   }, [projectMeta, nameDraft]);
+
+  // Animation timeline actions
+  const handleToggleAnimateMode = useCallback(() => {
+    setActivePopover(null);
+    setExportOpen(false);
+    setIsPlaying(false);
+    setSelectedKeyframe(null);
+    setAnimateMode((prev) => !prev);
+  }, []);
+
+  const handleScrub = useCallback((time: number) => {
+    setIsPlaying(false);
+    const clamped = Math.max(0, Math.min(animationRef.current.duration, time));
+    playheadRef.current = clamped;
+    setPlayheadTime(clamped);
+  }, []);
+
+  const handleTogglePlay = useCallback(() => {
+    setIsPlaying((prev) => {
+      if (!prev && playheadRef.current >= animationRef.current.duration - 0.02) {
+        playheadRef.current = 0;
+        setPlayheadTime(0);
+      }
+      return !prev;
+    });
+  }, []);
+
+  const handleRewind = useCallback(() => {
+    setIsPlaying(false);
+    playheadRef.current = 0;
+    setPlayheadTime(0);
+  }, []);
+
+  const handleDurationChange = useCallback(
+    (newDur: number) => {
+      const nextAnim = setAnimationDuration(animationRef.current, newDur);
+      commitAnimation(nextAnim);
+      if (playheadRef.current > nextAnim.duration) {
+        playheadRef.current = nextAnim.duration;
+        setPlayheadTime(nextAnim.duration);
+      }
+    },
+    [commitAnimation],
+  );
+
+  const handleAddKeyframeAtPlayhead = useCallback(() => {
+    if (!activeAnimTarget) return;
+    const t = playheadRef.current;
+    const existingTrack = animationRef.current.tracks.find(
+      (tr) => tr.targetKind === activeAnimTarget.kind && tr.targetId === activeAnimTarget.id,
+    );
+    const evaluated = existingTrack ? evaluateTrackAtTime(existingTrack, t) : null;
+    const restTransform =
+      activeAnimTarget.kind === 'group'
+        ? {
+            position: [0, 0, 0] as Vec3Tuple,
+            rotation: [0, 0, 0] as Vec3Tuple,
+            scale: [1, 1, 1] as Vec3Tuple,
+          }
+        : (() => {
+            const obj = objectsRef.current.find((o) => o.id === activeAnimTarget.id);
+            return obj
+              ? {
+                  position: [...obj.position] as Vec3Tuple,
+                  rotation: [...obj.rotation] as Vec3Tuple,
+                  scale: [...obj.scale] as Vec3Tuple,
+                }
+              : {
+                  position: [0, 0.5, 0] as Vec3Tuple,
+                  rotation: [0, 0, 0] as Vec3Tuple,
+                  scale: [1, 1, 1] as Vec3Tuple,
+                };
+          })();
+
+    const nextAnim = upsertKeyframe(
+      animationRef.current,
+      activeAnimTarget.kind,
+      activeAnimTarget.id,
+      t,
+      evaluated ?? restTransform,
+    );
+    commitAnimation(nextAnim);
+    showNotice('info', `Keyframe added at ${t.toFixed(1)}s.`);
+  }, [activeAnimTarget, commitAnimation, showNotice]);
+
+  const handleAddCameraKeyframe = useCallback(() => {
+    const pose = canvasRef.current?.getCameraPose();
+    if (!pose) return;
+    const nextAnim = upsertCameraKeyframe(
+      animationRef.current,
+      playheadRef.current,
+      pose.position,
+      pose.target,
+    );
+    commitAnimation(nextAnim);
+    showNotice('info', `Camera keyframe saved at ${playheadRef.current.toFixed(1)}s.`);
+  }, [commitAnimation, showNotice]);
+
+  const handleMoveObjectKf = useCallback(
+    (trackId: string, keyframeId: string, nextTime: number) => {
+      const next = moveObjectKeyframe(animationRef.current, trackId, keyframeId, nextTime);
+      animationRef.current = next;
+      setAnimation(next);
+      setIsDirty(true);
+      setSaveStatus('idle');
+    },
+    [],
+  );
+
+  const handleMoveCameraKf = useCallback((keyframeId: string, nextTime: number) => {
+    const next = moveCameraKeyframe(animationRef.current, keyframeId, nextTime);
+    animationRef.current = next;
+    setAnimation(next);
+    setIsDirty(true);
+    setSaveStatus('idle');
+  }, []);
+
+  const handleChangeKeyframeEasing = useCallback(
+    (ref: NonNullable<SelectedKeyframeRef>, easing: EasingType) => {
+      const next =
+        ref.kind === 'camera'
+          ? updateCameraKeyframeEasing(animationRef.current, ref.keyframeId, easing)
+          : updateKeyframeEasing(
+              animationRef.current,
+              ref.trackId,
+              ref.keyframeId,
+              easing,
+            );
+      commitAnimation(next);
+    },
+    [commitAnimation],
+  );
+
+  const handleDeleteKeyframe = useCallback(
+    (ref: NonNullable<SelectedKeyframeRef>) => {
+      const next =
+        ref.kind === 'camera'
+          ? deleteCameraKeyframe(animationRef.current, ref.keyframeId)
+          : deleteObjectKeyframe(animationRef.current, ref.trackId, ref.keyframeId);
+      commitAnimation(next);
+      setSelectedKeyframe(null);
+    },
+    [commitAnimation],
+  );
+
+  const handleApplyPreset = useCallback(
+    (preset: AnimationPresetId) => {
+      if (!activeAnimTarget) return;
+      const next = applyPresetToAnimation(
+        animationRef.current,
+        preset,
+        objectsRef.current,
+        activeAnimTarget.kind,
+        activeAnimTarget.id,
+      );
+      commitAnimation(next);
+      setSelectedKeyframe(null);
+      playheadRef.current = 0;
+      setPlayheadTime(0);
+      setIsPlaying(true);
+    },
+    [activeAnimTarget, commitAnimation],
+  );
+
+  const handleApplyCameraPreset = useCallback(
+    (preset: CameraPresetId) => {
+      const pose = canvasRef.current?.getCameraPose();
+      if (!pose) return;
+      const next = cloneAnimation(animationRef.current);
+      next.cameraKeyframes = buildCameraPresetKeyframes(
+        preset,
+        pose.position,
+        pose.target,
+        next.duration,
+      );
+      commitAnimation(next);
+      setSelectedKeyframe(null);
+      playheadRef.current = 0;
+      setPlayheadTime(0);
+      setIsPlaying(true);
+    },
+    [commitAnimation],
+  );
+
+  const handleJumpToCameraKeyframe = useCallback((kf: CameraKeyframe) => {
+    canvasRef.current?.setCameraPose(kf.position, kf.target);
+  }, []);
 
   const handleExportPng = useCallback(() => {
     setExportOpen(false);
@@ -768,6 +1188,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         let retryFeedback: string | undefined;
         let finalResult: ReturnType<typeof validateAndApplyAiResponse> | null = null;
         const aiSceneSnapshot = serializeForAi(objectsRef.current) as SceneObject[];
+        const animSummary = serializeAnimationForAi(animationRef.current);
+        const camPose = canvasRef.current?.getCameraPose();
 
         for (let validationAttempt = 0; validationAttempt < 2; validationAttempt++) {
           const rawResponse = await askGeminiForSceneActions({
@@ -776,10 +1198,16 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
             userMessage: userText,
             objects: aiSceneSnapshot,
             selectedId,
+            animationSummary: animSummary,
             retryFeedback,
           });
 
-          const checked = validateAndApplyAiResponse(objectsRef.current, rawResponse);
+          const checked = validateAndApplyAiResponse(
+            objectsRef.current,
+            rawResponse,
+            animationRef.current,
+            camPose,
+          );
           finalResult = checked;
 
           if (checked.ok) break;
@@ -804,14 +1232,26 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         }
 
         const totalChanges =
-          finalResult.added + finalResult.updated + finalResult.deleted;
-        if (totalChanges > 0) {
-          commitObjects(finalResult.nextObjects);
+          finalResult.added +
+          finalResult.updated +
+          finalResult.deleted +
+          finalResult.animated +
+          (finalResult.cameraAnimated ? 1 : 0);
+
+        if (totalChanges > 0 || finalResult.nextAnimation) {
+          commitSceneState(finalResult.nextObjects, finalResult.nextAnimation);
           setSelectedId((curr) =>
             curr && finalResult.nextObjects.some((o) => o.id === curr)
               ? curr
               : null,
           );
+        }
+
+        if (finalResult.animated > 0 || finalResult.cameraAnimated) {
+          setAnimateMode(true);
+          playheadRef.current = 0;
+          setPlayheadTime(0);
+          setIsPlaying(true);
         }
 
         const summaryParts: string[] = [];
@@ -829,6 +1269,14 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           summaryParts.push(
             `Deleted ${finalResult.deleted} ${finalResult.deleted === 1 ? 'part' : 'parts'}`,
           );
+        }
+        if (finalResult.animated > 0) {
+          summaryParts.push(
+            `Animated ${finalResult.animated} ${finalResult.animated === 1 ? 'track' : 'tracks'}`,
+          );
+        }
+        if (finalResult.cameraAnimated) {
+          summaryParts.push('Camera animated');
         }
 
         setAiMessages((prev) => [
@@ -861,7 +1309,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setAiLoading(false);
       }
     },
-    [selectedId, commitObjects],
+    [selectedId, commitSceneState],
   );
 
   const handleSendAi = useCallback(
@@ -981,6 +1429,10 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         selectedIds={selectionInfo.selectedIds}
         transformMode={selectionInfo.selectedIds.length > 0 ? transformMode : null}
         settings={settings}
+        animateMode={animateMode}
+        animation={animation}
+        playheadTime={playheadTime}
+        isPlaying={isPlaying}
         onSelectObject={handleSelectObject}
         onTransformCommit={handleTransformCommit}
       />
@@ -1031,6 +1483,21 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         <div className="pointer-events-auto relative flex items-center gap-1 rounded-2xl border border-slate-200 bg-white p-1 shadow-sm shadow-slate-900/5">
           <button
             type="button"
+            onClick={handleToggleAnimateMode}
+            aria-label={animateMode ? 'Exit Animate mode' : 'Open Animate mode'}
+            title="Animate"
+            className={`inline-flex h-11 items-center gap-1.5 rounded-xl px-2.5 text-sm font-semibold whitespace-nowrap transition-colors sm:px-3 cursor-pointer ${
+              animateMode
+                ? 'bg-blue-600 text-white hover:bg-blue-700'
+                : 'text-slate-800 hover:bg-blue-50 hover:text-blue-700'
+            }`}
+          >
+            <Film className={`h-4 w-4 ${animateMode ? 'text-white' : 'text-blue-600'}`} />
+            <span className="hidden sm:inline">Animate</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => canvasRef.current?.resetCamera()}
             aria-label="Reset camera view"
             title="Reset view"
@@ -1070,7 +1537,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           </button>
 
           {exportOpen && (
-            <div className="absolute top-14 right-0 w-48 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lg shadow-slate-900/10">
+            <div className="absolute top-14 right-0 w-52 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lg shadow-slate-900/10">
               <button
                 type="button"
                 onClick={handleExportPng}
@@ -1086,6 +1553,18 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               >
                 <FileBox className="h-4 w-4 text-blue-600" />
                 <span>Export GLB</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExportOpen(false);
+                  setIsPlaying(false);
+                  setVideoExportOpen(true);
+                }}
+                className="flex h-11 w-full items-center gap-2.5 rounded-xl px-3 text-sm font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+              >
+                <Film className="h-4 w-4 text-blue-600" />
+                <span>Export MP4 Video</span>
               </button>
             </div>
           )}
@@ -1169,37 +1648,79 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         </div>
       )}
 
-      {/* Bottom Toolbar */}
-      <StudioToolbar
-        activePopover={activePopover}
-        onTogglePopover={handleTogglePopover}
-        onClosePopover={() => setActivePopover(null)}
-        transformMode={selectionInfo.selectedIds.length > 0 ? transformMode : null}
-        onSetTransformMode={handleSetTransformMode}
-        hasSelection={selectionInfo.selectedIds.length > 0}
-        canColorSelection={canColorSelection}
-        selectedColor={selectionInfo.primary?.color ?? null}
-        onAddShape={handleAddShape}
-        onOpenAddText={() => {
-          setActivePopover(null);
-          setTextSheetOpen(true);
-        }}
-        onPickSvg={() => svgInputRef.current?.click()}
-        onPickImage={() => imageInputRef.current?.click()}
-        onPickGlb={() => glbInputRef.current?.click()}
-        onOpenAi={handleOpenAi}
-        aiOpen={aiOpen}
-        onChangeColor={handleChangeColor}
-        onDuplicate={handleDuplicate}
-        onDelete={handleDeleteSelected}
-        onUndo={handleUndo}
-        onRedo={handleRedo}
-        onSave={handleSave}
-        canUndo={past.length > 0}
-        canRedo={future.length > 0}
-        saveStatus={saveStatus}
-        isDirty={isDirty}
-      />
+      {/* Bottom Toolbar OR Animate Timeline Panel */}
+      {animateMode ? (
+        <AnimatePanel
+          animation={animation}
+          playheadTime={playheadTime}
+          isPlaying={isPlaying}
+          selectedTarget={
+            activeAnimTarget
+              ? {
+                  kind: activeAnimTarget.kind,
+                  id: activeAnimTarget.id,
+                  label: activeAnimTarget.label,
+                }
+              : null
+          }
+          targetIsCar={activeAnimTarget?.isCar ?? false}
+          selectedKeyframe={selectedKeyframe}
+          onSelectKeyframe={setSelectedKeyframe}
+          onTogglePlay={handleTogglePlay}
+          onRewind={handleRewind}
+          onScrub={handleScrub}
+          onDurationChange={handleDurationChange}
+          onAddKeyframe={handleAddKeyframeAtPlayhead}
+          onAddCameraKeyframe={handleAddCameraKeyframe}
+          onMoveObjectKeyframe={handleMoveObjectKf}
+          onMoveCameraKeyframe={handleMoveCameraKf}
+          onChangeKeyframeEasing={handleChangeKeyframeEasing}
+          onDeleteKeyframe={handleDeleteKeyframe}
+          onApplyPreset={handleApplyPreset}
+          onApplyCameraPreset={handleApplyCameraPreset}
+          onJumpToCameraKeyframe={handleJumpToCameraKeyframe}
+          onOpenVideoExport={() => {
+            setIsPlaying(false);
+            setVideoExportOpen(true);
+          }}
+          onCloseAnimate={() => {
+            setIsPlaying(false);
+            setSelectedKeyframe(null);
+            setAnimateMode(false);
+          }}
+        />
+      ) : (
+        <StudioToolbar
+          activePopover={activePopover}
+          onTogglePopover={handleTogglePopover}
+          onClosePopover={() => setActivePopover(null)}
+          transformMode={selectionInfo.selectedIds.length > 0 ? transformMode : null}
+          onSetTransformMode={handleSetTransformMode}
+          hasSelection={selectionInfo.selectedIds.length > 0}
+          canColorSelection={canColorSelection}
+          selectedColor={selectionInfo.primary?.color ?? null}
+          onAddShape={handleAddShape}
+          onOpenAddText={() => {
+            setActivePopover(null);
+            setTextSheetOpen(true);
+          }}
+          onPickSvg={() => svgInputRef.current?.click()}
+          onPickImage={() => imageInputRef.current?.click()}
+          onPickGlb={() => glbInputRef.current?.click()}
+          onOpenAi={handleOpenAi}
+          aiOpen={aiOpen}
+          onChangeColor={handleChangeColor}
+          onDuplicate={handleDuplicate}
+          onDelete={handleDeleteSelected}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onSave={handleSave}
+          canUndo={past.length > 0}
+          canRedo={future.length > 0}
+          saveStatus={saveStatus}
+          isDirty={isDirty}
+        />
+      )}
 
       {/* Slide-up Object List & Scene JSON Panel */}
       <ObjectsSheet
@@ -1266,6 +1787,21 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         }
         onClose={() => setDepthTarget(null)}
         onConfirm={handleUpdateDepth}
+      />
+
+      {/* Export MP4 Video Sheet */}
+      <ExportVideoSheet
+        open={videoExportOpen}
+        duration={animation.duration}
+        projectName={projectMeta?.name ?? 'shapebox'}
+        onClose={() => setVideoExportOpen(false)}
+        onPrepareExport={(width, height) =>
+          canvasRef.current?.prepareVideoExport(width, height)
+        }
+        onRenderFrame={(timeSeconds, width, height) =>
+          canvasRef.current?.renderVideoFrame(timeSeconds, width, height) ?? null
+        }
+        onFinishExport={() => canvasRef.current?.finishVideoExport()}
       />
     </div>
   );
