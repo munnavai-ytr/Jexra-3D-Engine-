@@ -354,51 +354,82 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       setAiLoading(true);
 
       try {
-        const rawResponse = await askGeminiForSceneActions({
-          apiKey: freshConfig.apiKey,
-          model: freshConfig.selectedModel,
-          userMessage: userText,
-          objects: objectsRef.current,
-          selectedId,
-        });
+        let retryFeedback: string | undefined;
+        let finalResult: ReturnType<typeof validateAndApplyAiResponse> | null = null;
 
-        const result = validateAndApplyAiResponse(objectsRef.current, rawResponse);
-        if (!result.ok) {
+        for (let validationAttempt = 0; validationAttempt < 2; validationAttempt++) {
+          const rawResponse = await askGeminiForSceneActions({
+            apiKey: freshConfig.apiKey,
+            model: freshConfig.selectedModel,
+            userMessage: userText,
+            objects: objectsRef.current,
+            selectedId,
+            retryFeedback,
+          });
+
+          const checked = validateAndApplyAiResponse(objectsRef.current, rawResponse);
+          finalResult = checked;
+
+          if (checked.ok) break;
+          if (!checked.incomplete || validationAttempt === 1) break;
+
+          retryFeedback = checked.issues.join('\n');
+        }
+
+        if (!finalResult || !finalResult.ok) {
           setAiMessages((prev) => [
             ...prev,
             {
               id: createId('err'),
               role: 'error',
-              text: result.error,
+              text:
+                finalResult && !finalResult.ok
+                  ? finalResult.error
+                  : 'AI returned incomplete scene data. Scene unchanged.',
             },
           ]);
           return;
         }
 
-        const totalChanges = result.added + result.updated + result.deleted;
+        const totalChanges =
+          finalResult.added + finalResult.updated + finalResult.deleted;
         if (totalChanges > 0) {
           // Single atomic commit -> single Undo step
-          commitObjects(result.nextObjects);
+          commitObjects(finalResult.nextObjects);
           setSelectedId((curr) =>
-            curr && result.nextObjects.some((o) => o.id === curr) ? curr : null,
+            curr && finalResult.nextObjects.some((o) => o.id === curr)
+              ? curr
+              : null,
           );
         }
 
         const summaryParts: string[] = [];
-        if (result.added > 0) summaryParts.push(`Added ${result.added}`);
-        if (result.updated > 0) summaryParts.push(`Updated ${result.updated}`);
-        if (result.deleted > 0) summaryParts.push(`Deleted ${result.deleted}`);
+        if (finalResult.added > 0) {
+          summaryParts.push(
+            `Added ${finalResult.added} ${finalResult.added === 1 ? 'part' : 'parts'}`,
+          );
+        }
+        if (finalResult.updated > 0) {
+          summaryParts.push(
+            `Updated ${finalResult.updated} ${finalResult.updated === 1 ? 'part' : 'parts'}`,
+          );
+        }
+        if (finalResult.deleted > 0) {
+          summaryParts.push(
+            `Deleted ${finalResult.deleted} ${finalResult.deleted === 1 ? 'part' : 'parts'}`,
+          );
+        }
 
         setAiMessages((prev) => [
           ...prev,
           {
             id: createId('ai'),
             role: 'assistant',
-            text: result.reply,
+            text: finalResult.reply,
             summary:
               summaryParts.length > 0
                 ? summaryParts.join(' · ')
-                : 'No scene changes',
+                : '0 parts added',
           },
         ]);
       } catch (err) {

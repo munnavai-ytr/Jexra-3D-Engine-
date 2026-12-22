@@ -16,7 +16,6 @@ const MAX_COORD_XZ = 50;
 const MIN_COORD_Y = -5;
 const MAX_COORD_Y = 50;
 const MAX_ROT_ABS = Math.PI * 16;
-const DEFAULT_ADD_COLOR = '#2563EB';
 const HEX6_RE = /^[0-9a-fA-F]{6}$/;
 const HEX8_RE = /^[0-9a-fA-F]{8}$/;
 const HEX3_RE = /^[0-9a-fA-F]{3}$/;
@@ -173,23 +172,6 @@ export function normalizeColor(value: unknown): string | null {
   return COLOR_NAME_MAP[normalizedName] ?? null;
 }
 
-export interface AiActionPayload {
-  action: 'add' | 'update' | 'delete';
-  id?: string;
-  type?: string;
-  position?: unknown;
-  rotation?: unknown;
-  scale?: unknown;
-  color?: string;
-  name?: string;
-  groupId?: string;
-}
-
-export interface AiSceneResponse {
-  reply: string;
-  actions: AiActionPayload[];
-}
-
 export interface ApplyResult {
   ok: true;
   reply: string;
@@ -202,6 +184,8 @@ export interface ApplyResult {
 export interface ApplyFailure {
   ok: false;
   error: string;
+  issues: string[];
+  incomplete: boolean;
 }
 
 function isShapeType(value: unknown): value is SceneObjectType {
@@ -225,32 +209,35 @@ function isFiniteVec3(value: unknown): value is Vec3Tuple {
 }
 
 function validatePosition(value: unknown, label: string): Vec3Tuple | string {
-  if (!isFiniteVec3(value)) return `${label}: position must be 3 finite numbers.`;
+  if (value === undefined || value === null) return `${label} is missing position`;
+  if (!isFiniteVec3(value)) return `${label} position must be 3 finite numbers`;
   if (
     Math.abs(value[0]) > MAX_COORD_XZ ||
     value[1] < MIN_COORD_Y ||
     value[1] > MAX_COORD_Y ||
     Math.abs(value[2]) > MAX_COORD_XZ
   ) {
-    return `${label}: position is outside the allowed scene limits.`;
+    return `${label} position is outside scene limits`;
   }
   return roundVec3(value, 3);
 }
 
 function validateRotation(value: unknown, label: string): Vec3Tuple | string {
-  if (!isFiniteVec3(value)) return `${label}: rotation must be 3 finite numbers.`;
+  if (value === undefined || value === null) return `${label} is missing rotation`;
+  if (!isFiniteVec3(value)) return `${label} rotation must be 3 finite numbers`;
   if (
     Math.abs(value[0]) > MAX_ROT_ABS ||
     Math.abs(value[1]) > MAX_ROT_ABS ||
     Math.abs(value[2]) > MAX_ROT_ABS
   ) {
-    return `${label}: rotation value is out of range.`;
+    return `${label} rotation is out of range`;
   }
   return roundVec3(value, 4);
 }
 
 function validateScale(value: unknown, label: string): Vec3Tuple | string {
-  if (!isFiniteVec3(value)) return `${label}: scale must be 3 finite numbers.`;
+  if (value === undefined || value === null) return `${label} is missing scale`;
+  if (!isFiniteVec3(value)) return `${label} scale must be 3 finite numbers`;
   if (
     value[0] < MIN_SCALE ||
     value[0] > MAX_SCALE ||
@@ -259,7 +246,7 @@ function validateScale(value: unknown, label: string): Vec3Tuple | string {
     value[2] < MIN_SCALE ||
     value[2] > MAX_SCALE
   ) {
-    return `${label}: scale must be between ${MIN_SCALE} and ${MAX_SCALE}.`;
+    return `${label} scale must be between ${MIN_SCALE} and ${MAX_SCALE}`;
   }
   return roundVec3(value, 3);
 }
@@ -279,32 +266,54 @@ function sanitizeGroupId(value: unknown): string | undefined {
 }
 
 /**
- * Validates the full Gemini JSON response and computes the next scene state.
- * Atomic: if any structural action fails validation, the whole batch is rejected
- * so the scene stays unchanged. Colors are normalized with safe defaults.
+ * Validates the full Gemini JSON response ({ reply, add[], update[], delete[] }).
+ * Never fills missing fields with defaults for new objects in add[].
+ * Atomic: if any item is incomplete or invalid, the whole batch is rejected so
+ * the caller can retry once or leave the scene unchanged.
  */
 export function validateAndApplyAiResponse(
   currentObjects: SceneObject[],
   raw: unknown,
 ): ApplyResult | ApplyFailure {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { ok: false, error: 'AI returned an unexpected format. Scene unchanged.' };
+    return {
+      ok: false,
+      error: 'AI returned an unexpected format. Scene unchanged.',
+      issues: ['Response must be a JSON object with reply, add, update, and delete'],
+      incomplete: true,
+    };
   }
 
   const record = raw as Record<string, unknown>;
+  const issues: string[] = [];
+
   const reply = sanitizeText(record.reply, 600);
-  if (!reply) {
-    return { ok: false, error: 'AI response was missing a reply. Scene unchanged.' };
-  }
+  if (!reply) issues.push('Missing top-level "reply" string');
 
-  if (!Array.isArray(record.actions)) {
-    return { ok: false, error: 'AI response was missing an actions list. Scene unchanged.' };
-  }
+  if (!Array.isArray(record.add)) issues.push('Missing top-level "add" array');
+  if (!Array.isArray(record.update)) issues.push('Missing top-level "update" array');
+  if (!Array.isArray(record.delete)) issues.push('Missing top-level "delete" array');
 
-  if (record.actions.length > MAX_ACTIONS_PER_REQUEST) {
+  if (issues.length > 0) {
     return {
       ok: false,
-      error: `AI tried to run ${record.actions.length} actions (limit is ${MAX_ACTIONS_PER_REQUEST}). Scene unchanged.`,
+      error: `AI response was incomplete (${issues.join('; ')}). Scene unchanged.`,
+      issues,
+      incomplete: true,
+    };
+  }
+
+  const addList = record.add as unknown[];
+  const updateList = record.update as unknown[];
+  const deleteList = record.delete as unknown[];
+
+  const totalOps = addList.length + updateList.length + deleteList.length;
+  if (totalOps > MAX_ACTIONS_PER_REQUEST) {
+    return {
+      ok: false,
+      error: `AI tried to make ${totalOps} changes (limit is ${MAX_ACTIONS_PER_REQUEST}). Scene unchanged.`,
+      issues: [`Total items across add, update, and delete must be ${MAX_ACTIONS_PER_REQUEST} or fewer`],
+      incomplete: false,
     };
   }
 
@@ -326,155 +335,169 @@ export function validateAndApplyAiResponse(
   let updated = 0;
   let deleted = 0;
 
-  for (let i = 0; i < record.actions.length; i++) {
-    const item = record.actions[i];
-    const stepLabel = `Action ${i + 1}`;
+  // Validate add[] strictly — zero defaults allowed for missing fields
+  for (let i = 0; i < addList.length; i++) {
+    const item = addList[i];
+    const label = `add[${i}]`;
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      return { ok: false, error: `${stepLabel} is invalid. Scene unchanged.` };
-    }
-
-    const act = item as Record<string, unknown>;
-    const actionType = act.action;
-
-    if (actionType === 'add') {
-      if (!isShapeType(act.type)) {
-        return {
-          ok: false,
-          error: `${stepLabel}: unknown shape type "${String(act.type)}". Scene unchanged.`,
-        };
-      }
-
-      const defaultPos: Vec3Tuple = act.type === 'plane' ? [0, 0.01, 0] : [0, 0.5, 0];
-      const position =
-        act.position === undefined
-          ? defaultPos
-          : validatePosition(act.position, stepLabel);
-      if (typeof position === 'string') return { ok: false, error: `${position} Scene unchanged.` };
-
-      const defaultRot: Vec3Tuple =
-        act.type === 'plane' ? [-Math.PI / 2, 0, 0] : [0, 0, 0];
-      const rotation =
-        act.rotation === undefined
-          ? roundVec3(defaultRot, 4)
-          : validateRotation(act.rotation, stepLabel);
-      if (typeof rotation === 'string') return { ok: false, error: `${rotation} Scene unchanged.` };
-
-      const scale =
-        act.scale === undefined
-          ? ([1, 1, 1] as Vec3Tuple)
-          : validateScale(act.scale, stepLabel);
-      if (typeof scale === 'string') return { ok: false, error: `${scale} Scene unchanged.` };
-
-      // Normalize color; fall back to default color instead of rejecting the request
-      const normalizedColor = normalizeColor(act.color) ?? DEFAULT_ADD_COLOR;
-
-      const requestedId = sanitizeGroupId(act.id);
-      let finalId = requestedId && !usedIds.has(requestedId)
-        ? requestedId
-        : createId(act.type);
-      while (usedIds.has(finalId)) {
-        finalId = createId(act.type);
-      }
-      usedIds.add(finalId);
-
-      const name = sanitizeText(act.name, 60);
-      const groupId = sanitizeGroupId(act.groupId);
-
-      const created: SceneObject = {
-        id: finalId,
-        type: act.type,
-        position,
-        rotation,
-        scale,
-        color: normalizedColor,
-        ...(name ? { name } : {}),
-        ...(groupId ? { groupId } : {}),
-      };
-      workingMap.set(finalId, created);
-      added++;
+      issues.push(`${label} must be an object`);
       continue;
     }
 
-    if (actionType === 'update') {
-      if (typeof act.id !== 'string' || !workingMap.has(act.id)) {
-        return {
-          ok: false,
-          error: `${stepLabel}: could not find object "${String(act.id ?? '')}". Scene unchanged.`,
-        };
-      }
-      const target = workingMap.get(act.id)!;
+    const obj = item as Record<string, unknown>;
+    const itemIssues: string[] = [];
 
-      if (act.type !== undefined) {
-        if (!isShapeType(act.type)) {
-          return {
-            ok: false,
-            error: `${stepLabel}: unknown shape type "${String(act.type)}". Scene unchanged.`,
-          };
-        }
-        target.type = act.type;
-      }
+    if (obj.type === undefined || obj.type === null) {
+      itemIssues.push('missing type');
+    } else if (!isShapeType(obj.type)) {
+      itemIssues.push(`invalid type "${String(obj.type)}"`);
+    }
 
-      if (act.position !== undefined) {
-        const position = validatePosition(act.position, stepLabel);
-        if (typeof position === 'string') return { ok: false, error: `${position} Scene unchanged.` };
-        target.position = position;
-      }
+    const position = validatePosition(obj.position, label);
+    if (typeof position === 'string') itemIssues.push(position.replace(`${label} `, ''));
 
-      if (act.rotation !== undefined) {
-        const rotation = validateRotation(act.rotation, stepLabel);
-        if (typeof rotation === 'string') return { ok: false, error: `${rotation} Scene unchanged.` };
-        target.rotation = rotation;
-      }
+    const rotation = validateRotation(obj.rotation, label);
+    if (typeof rotation === 'string') itemIssues.push(rotation.replace(`${label} `, ''));
 
-      if (act.scale !== undefined) {
-        const scale = validateScale(act.scale, stepLabel);
-        if (typeof scale === 'string') return { ok: false, error: `${scale} Scene unchanged.` };
-        target.scale = scale;
-      }
+    const scale = validateScale(obj.scale, label);
+    if (typeof scale === 'string') itemIssues.push(scale.replace(`${label} `, ''));
 
-      if (act.color !== undefined) {
-        // Normalize color; if invalid, keep the object's existing color
-        const normalizedColor = normalizeColor(act.color);
-        if (normalizedColor) {
-          target.color = normalizedColor;
-        }
-      }
+    const normalizedColor = normalizeColor(obj.color);
+    if (!normalizedColor) {
+      itemIssues.push(
+        obj.color === undefined || obj.color === null || obj.color === ''
+          ? 'missing color (#RRGGBB)'
+          : `invalid color "${String(obj.color)}" (use #RRGGBB)`,
+      );
+    }
 
-      if (act.name !== undefined) {
-        const cleanedName = sanitizeText(act.name, 60);
-        if (cleanedName) target.name = cleanedName;
-      }
+    const name = sanitizeText(obj.name, 60);
+    if (!name) itemIssues.push('missing name');
 
-      if (act.groupId !== undefined) {
-        const cleanedGroup = sanitizeGroupId(act.groupId);
-        if (cleanedGroup) target.groupId = cleanedGroup;
-      }
+    const groupId = sanitizeGroupId(obj.groupId);
+    if (!groupId) itemIssues.push('missing groupId');
 
-      updated++;
+    if (itemIssues.length > 0) {
+      issues.push(`${label}: ${itemIssues.join(', ')}`);
       continue;
     }
 
-    if (actionType === 'delete') {
-      if (typeof act.id !== 'string' || !existingIds.has(act.id) || !workingMap.has(act.id)) {
-        return {
-          ok: false,
-          error: `${stepLabel}: cannot delete unknown object "${String(act.id ?? '')}". Scene unchanged.`,
-        };
-      }
-      workingMap.delete(act.id);
-      deleted++;
+    let finalId = createId(obj.type as SceneObjectType);
+    while (usedIds.has(finalId)) {
+      finalId = createId(obj.type as SceneObjectType);
+    }
+    usedIds.add(finalId);
+
+    workingMap.set(finalId, {
+      id: finalId,
+      type: obj.type as SceneObjectType,
+      position: position as Vec3Tuple,
+      rotation: rotation as Vec3Tuple,
+      scale: scale as Vec3Tuple,
+      color: normalizedColor as string,
+      name,
+      groupId,
+    });
+    added++;
+  }
+
+  // Validate update[] — require exact existing id; keep old color if invalid
+  for (let i = 0; i < updateList.length; i++) {
+    const item = updateList[i];
+    const label = `update[${i}]`;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      issues.push(`${label} must be an object`);
       continue;
     }
 
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.id !== 'string' || !workingMap.has(obj.id)) {
+      issues.push(`${label}: missing or unknown id "${String(obj.id ?? '')}"`);
+      continue;
+    }
+
+    const target = workingMap.get(obj.id)!;
+
+    if (obj.type !== undefined) {
+      if (!isShapeType(obj.type)) {
+        issues.push(`${label}: unknown shape type "${String(obj.type)}"`);
+        continue;
+      }
+      target.type = obj.type;
+    }
+
+    if (obj.position !== undefined) {
+      const position = validatePosition(obj.position, label);
+      if (typeof position === 'string') {
+        issues.push(position);
+        continue;
+      }
+      target.position = position;
+    }
+
+    if (obj.rotation !== undefined) {
+      const rotation = validateRotation(obj.rotation, label);
+      if (typeof rotation === 'string') {
+        issues.push(rotation);
+        continue;
+      }
+      target.rotation = rotation;
+    }
+
+    if (obj.scale !== undefined) {
+      const scale = validateScale(obj.scale, label);
+      if (typeof scale === 'string') {
+        issues.push(scale);
+        continue;
+      }
+      target.scale = scale;
+    }
+
+    if (obj.color !== undefined) {
+      const normalizedColor = normalizeColor(obj.color);
+      if (normalizedColor) {
+        target.color = normalizedColor;
+      }
+    }
+
+    if (obj.name !== undefined) {
+      const cleanedName = sanitizeText(obj.name, 60);
+      if (cleanedName) target.name = cleanedName;
+    }
+
+    if (obj.groupId !== undefined) {
+      const cleanedGroup = sanitizeGroupId(obj.groupId);
+      if (cleanedGroup) target.groupId = cleanedGroup;
+    }
+
+    updated++;
+  }
+
+  // Validate delete[] — list of existing object ids
+  for (let i = 0; i < deleteList.length; i++) {
+    const id = deleteList[i];
+    if (typeof id !== 'string' || !existingIds.has(id) || !workingMap.has(id)) {
+      issues.push(`delete[${i}]: unknown id "${String(id ?? '')}"`);
+      continue;
+    }
+    workingMap.delete(id);
+    deleted++;
+  }
+
+  if (issues.length > 0) {
+    const preview = issues.slice(0, 3).join('; ');
+    const more = issues.length > 3 ? ` (+${issues.length - 3} more)` : '';
     return {
       ok: false,
-      error: `${stepLabel}: unknown action "${String(actionType)}". Scene unchanged.`,
+      error: `AI returned incomplete scene data (${preview}${more}). Scene unchanged.`,
+      issues,
+      incomplete: true,
     };
   }
 
   return {
     ok: true,
-    reply,
+    reply: reply as string,
     nextObjects: Array.from(workingMap.values()),
     added,
     updated,

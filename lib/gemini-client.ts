@@ -57,13 +57,23 @@ function isUsefulSceneModel(id: string): boolean {
 
 function scoreModelOrder(id: string): number {
   const lower = id.toLowerCase();
-  if (lower.includes('helium')) return 0;
-  if (lower.includes('2.5-flash') && !lower.includes('lite')) return 1;
-  if (lower.includes('3') && lower.includes('flash')) return 2;
-  if (lower.includes('2.5-pro')) return 3;
-  if (lower.includes('flash')) return 4;
-  if (lower.includes('pro')) return 5;
-  return 6;
+  const isExperimental =
+    lower.includes('exp') ||
+    lower.includes('preview') ||
+    lower.includes('helium') ||
+    lower.includes('thinking') ||
+    lower.includes('hydrogen') ||
+    lower.includes('carbon') ||
+    lower.includes('neon') ||
+    lower.includes('argon');
+
+  if (lower === 'gemini-2.5-flash') return 0;
+  if (!isExperimental && lower.includes('flash') && !lower.includes('lite')) return 1;
+  if (!isExperimental && lower.includes('flash-lite')) return 2;
+  if (!isExperimental && lower.includes('pro')) return 3;
+  if (lower.includes('flash') && !lower.includes('helium')) return 4;
+  if (lower.includes('helium')) return 6;
+  return 5;
 }
 
 function mapHttpError(status: number, bodyText: string): GeminiClientError {
@@ -202,28 +212,48 @@ Coordinate system and units:
 - Right-handed Y-up coordinates. 1 unit = 1 meter.
 - The ground floor is y = 0. +Y is up, +X is right, +Z is toward the viewer.
 - Base primitive sizes when scale is [1, 1, 1]:
-  * "cube": width 1, height 1, depth 1 (centered at its position, so to sit on ground y = scaleY / 2)
-  * "sphere": diameter 1, radius 0.5 (centered at its position, so to sit on ground y = scaleY / 2)
-  * "cylinder": diameter 1, height 1 (centered at its position, so to sit on ground y = scaleY / 2)
-  * "cone": base diameter 1, height 1 (centered at its position, so to sit on ground y = scaleY / 2)
+  * "cube": width 1, height 1, depth 1 (centered, so to rest on ground y = scaleY / 2)
+  * "sphere": diameter 1, radius 0.5 (centered, so to rest on ground y = scaleY / 2)
+  * "cylinder": diameter 1, height 1 (centered, so to rest on ground y = scaleY / 2)
+  * "cone": base diameter 1, height 1 (centered, so to rest on ground y = scaleY / 2)
   * "plane": width 1, height 1 flat facing +Z; to lie flat on the floor use rotation [-1.5708, 0, 0] and y = 0.01.
-- Objects MUST rest on the ground (y = 0) or neatly on top of another object's top surface (never float or sink below ground).
+- Objects MUST sit flush on the ground (y = 0) or neatly on top of another object's top surface (never float or sink below ground).
 - Use ONLY these shape types: "cube", "sphere", "cylinder", "cone", "plane".
-- Build complex things (tables, chairs, houses, trees, cars, lamps, snowmen, beds, sofas) out of multiple well-proportioned primitive shapes.
-- Always set a helpful human-readable "name" (e.g. "Table top", "Table leg 1") and share a common "groupId" (e.g. "table_1", "chair_1") on all parts of the same object so future requests can easily find, move, recolor, or delete "the table" or "the chair".
-- Every "color" MUST be an exact #RRGGBB hex string with a leading # and 6 hex digits (for example "#8B5A2B", "#2563EB", "#EF4444"). Never use color names, #RGB, or #RRGGBBAA.
-- Rotation is in radians [rx, ry, rz].
-- Scale values must be finite numbers between 0.05 and 20.
-- Keep positions within [-50, 50] on X and Z, and [-5, 50] on Y.
 
-Actions rules:
-- Use "add" to create new objects (include type, position, rotation, scale, color, name, groupId).
-- Use "update" with an exact existing "id" from the scene JSON to change position, rotation, scale, color, name, groupId, or type.
-- Use "delete" with an exact existing "id" from the scene JSON to remove an object.
+Multi-part modeling rules (VERY IMPORTANT):
+- NEVER represent a real-world object with just one cube or one shape.
+- Build EVERY real-world thing out of several well-proportioned shapes sharing one descriptive "groupId":
+  * Tree: at least 3 parts (cylinder trunk + 2 or more spheres/cones for foliage).
+  * House: at least 6 parts (main wall cube, roof cone or angled slabs, door cube, 2 window cubes, chimney or front step).
+  * Car: at least 8 parts (lower body, upper cabin, 4 wheels, 2 headlights).
+  * Table: at least 5 parts (tabletop + 4 legs).
+  * Chair: at least 6 parts (seat, backrest, 4 legs).
+- If the user asks for TWO or more things (for example a house and a tree), build ALL of them side by side with clear spacing on X/Z so they do not overlap.
+
+Strict output rules:
+- Return JSON ONLY with keys: "reply", "add", "update", "delete" (always include all 4 keys; use [] for empty arrays).
+- Every item in "add" MUST include ALL 7 required fields:
+  "type", "position", "rotation", "scale", "color", "name", "groupId".
+- Every "color" MUST be an exact #RRGGBB hex string with a leading # and 6 hex digits (for example "#8B5A2B", "#2563EB", "#EF4444"). Never use color names, #RGB, or #RRGGBBAA.
+- "rotation" is radians [rx, ry, rz]. "scale" numbers must be between 0.05 and 20. "position" X/Z within [-50, 50], Y within [-5, 50].
+- Every item in "update" MUST include an exact existing "id" from the scene JSON, plus only the fields being changed.
+- "delete" is an array of exact existing object id strings.
 - Do not modify or delete unrelated objects unless asked.
-- Return at most ${MAX_ACTIONS_PER_REQUEST} actions per request.
-- If the user asks something you cannot do or just says hello, return an empty "actions" array with a brief helpful "reply".
-- Respond with JSON ONLY matching the provided schema.`;
+- Return at most ${MAX_ACTIONS_PER_REQUEST} total items across add, update, and delete.
+
+Complete example JSON for "Build a wooden table":
+{
+  "reply": "I built a wooden table with a tabletop and four legs.",
+  "add": [
+    { "type": "cube", "position": [0, 0.75, 0], "rotation": [0, 0, 0], "scale": [2.2, 0.1, 1.2], "color": "#8B5A2B", "name": "Table top", "groupId": "table_1" },
+    { "type": "cube", "position": [-0.95, 0.35, -0.45], "rotation": [0, 0, 0], "scale": [0.12, 0.7, 0.12], "color": "#5C3A21", "name": "Table leg 1", "groupId": "table_1" },
+    { "type": "cube", "position": [0.95, 0.35, -0.45], "rotation": [0, 0, 0], "scale": [0.12, 0.7, 0.12], "color": "#5C3A21", "name": "Table leg 2", "groupId": "table_1" },
+    { "type": "cube", "position": [-0.95, 0.35, 0.45], "rotation": [0, 0, 0], "scale": [0.12, 0.7, 0.12], "color": "#5C3A21", "name": "Table leg 3", "groupId": "table_1" },
+    { "type": "cube", "position": [0.95, 0.35, 0.45], "rotation": [0, 0, 0], "scale": [0.12, 0.7, 0.12], "color": "#5C3A21", "name": "Table leg 4", "groupId": "table_1" }
+  ],
+  "update": [],
+  "delete": []
+}`;
 
 const RESPONSE_SCHEMA = {
   type: 'OBJECT',
@@ -232,20 +262,12 @@ const RESPONSE_SCHEMA = {
       type: 'STRING',
       description: 'Short friendly reply in the same language as the user (English or Bangla).',
     },
-    actions: {
+    add: {
       type: 'ARRAY',
-      description: 'List of scene edits to apply in order.',
+      description: 'New shapes to add. Build real-world things from multiple parts.',
       items: {
         type: 'OBJECT',
         properties: {
-          action: {
-            type: 'STRING',
-            enum: ['add', 'update', 'delete'],
-          },
-          id: {
-            type: 'STRING',
-            description: 'Required for update and delete: exact existing object id.',
-          },
           type: {
             type: 'STRING',
             enum: ['cube', 'sphere', 'cylinder', 'cone', 'plane'],
@@ -274,18 +296,71 @@ const RESPONSE_SCHEMA = {
           },
           name: {
             type: 'STRING',
-            description: 'Short readable label such as Table top or Left leg.',
+            description: 'Short readable label such as Table top or Front left wheel.',
           },
           groupId: {
             type: 'STRING',
-            description: 'Shared identifier for parts of one multi-shape object, e.g. table_1.',
+            description: 'Shared identifier for parts of one multi-shape object, e.g. table_1, car_1, house_1.',
           },
         },
-        required: ['action'],
+        required: ['type', 'position', 'rotation', 'scale', 'color', 'name', 'groupId'],
+      },
+    },
+    update: {
+      type: 'ARRAY',
+      description: 'Existing objects to modify, each identified by its exact id.',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          id: {
+            type: 'STRING',
+            description: 'Exact existing object id from the scene JSON.',
+          },
+          type: {
+            type: 'STRING',
+            enum: ['cube', 'sphere', 'cylinder', 'cone', 'plane'],
+          },
+          position: {
+            type: 'ARRAY',
+            items: { type: 'NUMBER' },
+            minItems: 3,
+            maxItems: 3,
+          },
+          rotation: {
+            type: 'ARRAY',
+            items: { type: 'NUMBER' },
+            minItems: 3,
+            maxItems: 3,
+          },
+          scale: {
+            type: 'ARRAY',
+            items: { type: 'NUMBER' },
+            minItems: 3,
+            maxItems: 3,
+          },
+          color: {
+            type: 'STRING',
+            description: 'Must be an exact #RRGGBB 6-digit hex color with leading #.',
+          },
+          name: {
+            type: 'STRING',
+          },
+          groupId: {
+            type: 'STRING',
+          },
+        },
+        required: ['id'],
+      },
+    },
+    delete: {
+      type: 'ARRAY',
+      description: 'List of exact existing object ids to remove.',
+      items: {
+        type: 'STRING',
       },
     },
   },
-  required: ['reply', 'actions'],
+  required: ['reply', 'add', 'update', 'delete'],
 };
 
 export interface AskGeminiParams {
@@ -294,6 +369,7 @@ export interface AskGeminiParams {
   userMessage: string;
   objects: SceneObject[];
   selectedId: string | null;
+  retryFeedback?: string;
 }
 
 /**
@@ -306,6 +382,7 @@ export async function askGeminiForSceneActions({
   userMessage,
   objects,
   selectedId,
+  retryFeedback,
 }: AskGeminiParams): Promise<unknown> {
   const cleanKey = apiKey.trim();
   if (!cleanKey) {
@@ -323,11 +400,17 @@ export async function askGeminiForSceneActions({
     );
   }
 
-  const userPayload = [
+  const parts = [
     `User request: ${userMessage.trim()}`,
     `Selected object id: ${selectedId ?? 'none'}`,
     `Current scene objects JSON:\n${JSON.stringify(objects)}`,
-  ].join('\n\n');
+  ];
+  if (retryFeedback) {
+    parts.push(
+      `Your previous JSON response had these missing or invalid fields. Fix ALL of them and return complete JSON only:\n${retryFeedback}`,
+    );
+  }
+  const userPayload = parts.join('\n\n');
 
   const endpoint = `${GEMINI_API_BASE}/models/${encodeURIComponent(cleanModel)}:generateContent`;
   const requestBody = JSON.stringify({
