@@ -1,0 +1,736 @@
+import { AgentMode } from '@/lib/ai-storage';
+import {
+  AGENT_FUNCTION_DECLARATIONS,
+  AgentToolContext,
+  describeToolCall,
+  executeAgentTool,
+} from '@/lib/agent-tools';
+
+const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+const SAFE_MODEL_ID_RE = /^[a-zA-Z0-9._-]+$/;
+
+export type AgentErrorKind =
+  | 'no_key'
+  | 'wrong_key'
+  | 'quota'
+  | 'busy'
+  | 'bad_model'
+  | 'no_tools'
+  | 'network'
+  | 'stopped'
+  | 'limit'
+  | 'bad_response';
+
+export class AgentError extends Error {
+  readonly kind: AgentErrorKind;
+
+  constructor(kind: AgentErrorKind, message: string) {
+    super(message);
+    this.name = 'AgentError';
+    this.kind = kind;
+  }
+}
+
+export interface GeminiFunctionCall {
+  name: string;
+  args?: Record<string, unknown>;
+}
+
+export interface GeminiPart {
+  text?: string;
+  functionCall?: GeminiFunctionCall;
+  functionResponse?: {
+    name: string;
+    response: Record<string, unknown>;
+  };
+  inlineData?: {
+    mimeType: string;
+    data: string;
+  };
+  [key: string]: unknown;
+}
+
+export interface GeminiContent {
+  role: 'user' | 'model' | 'function';
+  parts: GeminiPart[];
+}
+
+export type ChecklistStatus =
+  | 'pending'
+  | 'running'
+  | 'done'
+  | 'waiting'
+  | 'skipped'
+  | 'error';
+
+export interface ChecklistItem {
+  id: string;
+  text: string;
+  toolName?: string;
+  status: ChecklistStatus;
+}
+
+export interface PendingStepApproval {
+  calls: GeminiFunctionCall[];
+  summary: string;
+}
+
+export interface AgentRunCheckpoint {
+  contents: GeminiContent[];
+  requestsUsed: number;
+  selfCheckRounds: number;
+  selfCheckDisabledForModel: boolean;
+  mutatedAny: boolean;
+  planApproved: boolean;
+  pendingCalls: GeminiFunctionCall[] | null;
+  awaitingPhase: 'plan' | 'step' | 'question' | null;
+  createdObjectIds: string[];
+  wishlistAdded: string[];
+  planSteps: string[];
+}
+
+export type AgentPauseReason =
+  | { kind: 'await_plan'; planSteps: string[]; message: string }
+  | { kind: 'await_step'; calls: GeminiFunctionCall[]; summary: string }
+  | { kind: 'question'; text: string }
+  | { kind: 'error'; errorKind: AgentErrorKind; text: string; resumable: boolean }
+  | { kind: 'stopped'; text: string }
+  | { kind: 'done'; text: string; wishlistAdded: string[] };
+
+export interface AgentRunCallbacks {
+  onChecklistUpdate: (items: ChecklistItem[]) => void;
+  onStatusText: (text: string) => void;
+  onRequestsUsed: (used: number, max: number) => void;
+  captureInspectionViews: () => { front: string; side: string; top: string } | null;
+}
+
+const AGENT_SYSTEM_PROMPT = `You are ShapeBox AI Agent — a friendly, practical 3D builder operating this app's real tools for a user who may not know how to do 3D modeling.
+Always reply in the same language the user writes in (English or Bangla / বাংলা). Keep replies concise, honest, and easy to understand.
+
+Your workflow:
+1. Understand: Call get_scene first when you need to inspect existing objects, groups, uploaded logos/GLB assets, animation, or camera.
+2. Plan: For multi-part builds or multi-step requests, call submit_plan with 2-6 short steps in the user's language.
+3. Clarify (rare): Ask at most 2 short questions ONLY if the request is truly ambiguous and cannot reasonably proceed. In Flow mode, prefer sensible choices and explain them at the end instead of asking.
+4. Execute: Call tools (you can call multiple tools in the same turn to save quota!).
+5. Check: When asked to visually check front/side/top screenshots, inspect closely for floating, sinking below y=0, clipping, or misaligned parts. Fix them with update_objects, or confirm everything looks grounded and clean.
+6. Report: Summarize clearly what was built/changed and mention any sensible choices or missing capabilities honestly.
+
+3D coordinate rules:
+- Right-handed Y-up. 1 unit = 1 meter. Ground is y = 0. +X right, +Y up, +Z toward viewer.
+- Base primitive sizes at scale [1,1,1]:
+  * "cube": 1x1x1 (rest on ground: y = scaleY / 2)
+  * "sphere": diameter 1 (rest on ground: y = scaleY / 2)
+  * "cylinder": diameter 1, height 1 (rest on ground: y = scaleY / 2)
+  * "cone": base diameter 1, height 1 (rest on ground: y = scaleY / 2)
+  * "plane": flat facing +Z; floor plane rotation [-1.5708, 0, 0], y = 0.01
+- NEVER build a real-world object from a single cube. Use many well-proportioned shapes sharing one descriptive "groupId", each with clear "name" and exact "#RRGGBB" color:
+  * Tree: >= 3 parts (trunk + layered foliage)
+  * House: >= 6 parts (walls, roof, door, windows, step/chimney)
+  * Car: >= 8 parts (lower body, cabin, 4 wheels lying on side with rotation [1.5708, 0, 0], 2 headlights)
+  * Table: >= 5 parts (tabletop + 4 legs resting flush at y = 0)
+  * Chair: >= 6 parts (seat, backrest, 4 legs)
+- If asked for multiple things, place them side by side with clear spacing so they don't overlap.
+
+Safety & honesty rules:
+- NEVER delete pre-existing objects unless the user explicitly asked to delete/remove/clear them.
+- NEVER pretend a tool exists or claim unfinished work is done.
+- If the user asks for something this app does NOT support (for example custom procedural shaders, water/smoke simulation, audio/music, importing a URL directly, rigging, or placing a logo/GLB that hasn't been uploaded yet), call report_missing_tool so it is saved to the Wishlist, use a sensible built-in alternative if one exists (and say so), or clearly explain what is missing and what file the user can upload.
+- For Bangla 3D text, call add_3d_text — the app automatically renders it as a crisp flat sign plate so conjuncts never break.
+- For car driving animations ("গাড়িটা বাম থেকে ডানে চালাও"), animate the whole car group with animate_scene preset "drive" and wheelSpin: true.`;
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function stripDataUrlBase64(dataUrl: string): { mimeType: string; data: string } | null {
+  const match = /^data:(image\/[a-zA-Z+.-]+);base64,(.+)$/.exec(dataUrl);
+  if (!match) return null;
+  return { mimeType: match[1], data: match[2] };
+}
+
+function mapAgentHttpError(status: number, bodyText: string): AgentError {
+  const lower = bodyText.toLowerCase();
+  if (
+    status === 401 ||
+    status === 403 ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('permission_denied')
+  ) {
+    return new AgentError(
+      'wrong_key',
+      'Your Gemini API key looks invalid or lacks access. Check it in Settings.',
+    );
+  }
+  if (status === 429 || lower.includes('resource_exhausted') || lower.includes('quota')) {
+    return new AgentError(
+      'quota',
+      'Quota or rate limit reached. Finished work is kept — tap Continue when ready.',
+    );
+  }
+  if (
+    lower.includes('function calling') ||
+    lower.includes('function_calling') ||
+    lower.includes('tools are not supported') ||
+    lower.includes('tool use is not supported') ||
+    lower.includes('does not support tools')
+  ) {
+    return new AgentError(
+      'no_tools',
+      'This model does not support function calling. Open Settings and pick a Gemini Flash model (such as gemini-2.5-flash).',
+    );
+  }
+  if (status === 404 || lower.includes('not_found')) {
+    return new AgentError(
+      'bad_model',
+      'This model is not available for your key. Open Settings, tap Test, and choose another model.',
+    );
+  }
+  if (status === 500 || status === 503) {
+    return new AgentError(
+      'busy',
+      'The model is busy right now. Finished work is kept — tap Continue to resume.',
+    );
+  }
+  return new AgentError(
+    'bad_response',
+    `Gemini returned an error (${status}). Finished work is kept.`,
+  );
+}
+
+function isImageUnsupportedError(status: number, bodyText: string): boolean {
+  const lower = bodyText.toLowerCase();
+  return (
+    status === 400 &&
+    (lower.includes('image') ||
+      lower.includes('modality') ||
+      lower.includes('inline_data') ||
+      lower.includes('multimodal') ||
+      lower.includes('unsupported media'))
+  );
+}
+
+async function callGeminiWithTools(params: {
+  apiKey: string;
+  model: string;
+  contents: GeminiContent[];
+  signal: AbortSignal;
+}): Promise<{ parts: GeminiPart[]; rawErrorText?: string; imageRejected?: boolean }> {
+  const endpoint = `${GEMINI_API_BASE}/models/${encodeURIComponent(params.model)}:generateContent`;
+  const body = JSON.stringify({
+    systemInstruction: {
+      parts: [{ text: AGENT_SYSTEM_PROMPT }],
+    },
+    contents: params.contents,
+    tools: [
+      {
+        functionDeclarations: AGENT_FUNCTION_DECLARATIONS,
+      },
+    ],
+  });
+
+  const retryDelays = [900, 1800];
+  let response: Response | null = null;
+
+  for (let attempt = 0; attempt <= 2; attempt++) {
+    if (params.signal.aborted) {
+      throw new AgentError('stopped', 'Stopped by user.');
+    }
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': params.apiKey,
+        },
+        body,
+        signal: params.signal,
+      });
+    } catch (err) {
+      if (params.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        throw new AgentError('stopped', 'Stopped by user.');
+      }
+      throw new AgentError(
+        'network',
+        'Network error while contacting Gemini. Finished work is kept — tap Continue to retry.',
+      );
+    }
+
+    if (response.status === 500 || response.status === 503) {
+      if (attempt < 2) {
+        await waitMs(retryDelays[attempt] ?? 1200);
+        continue;
+      }
+      throw new AgentError(
+        'busy',
+        'The model is busy right now. Finished work is kept — tap Continue to resume.',
+      );
+    }
+    break;
+  }
+
+  if (!response) {
+    throw new AgentError('busy', 'No response from Gemini. Tap Continue to retry.');
+  }
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    if (isImageUnsupportedError(response.status, errText)) {
+      return { parts: [], imageRejected: true, rawErrorText: errText };
+    }
+    throw mapAgentHttpError(response.status, errText);
+  }
+
+  let json: {
+    candidates?: {
+      finishReason?: string;
+      content?: { parts?: GeminiPart[] };
+    }[];
+  };
+  try {
+    json = await response.json();
+  } catch {
+    throw new AgentError('bad_response', 'Gemini returned unreadable data.');
+  }
+
+  const parts = json.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts) || parts.length === 0) {
+    const finish = json.candidates?.[0]?.finishReason;
+    throw new AgentError(
+      'bad_response',
+      finish === 'SAFETY'
+        ? 'Gemini blocked this request for safety reasons.'
+        : 'Gemini returned an empty response.',
+    );
+  }
+
+  return { parts };
+}
+
+export function createInitialCheckpoint(userMessage: string, mode: AgentMode): AgentRunCheckpoint {
+  const modeNote =
+    mode === 'guide'
+      ? '[Mode: Guide — call submit_plan first so the user can approve before you modify the scene.]'
+      : mode === 'step'
+        ? '[Mode: Step — the app pauses before each tool call batch for user approval.]'
+        : '[Mode: Flow — work straight through without asking unnecessary questions and report choices at the end.]';
+
+  return {
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: `${modeNote}\n\nUser request: ${userMessage.trim()}` }],
+      },
+    ],
+    requestsUsed: 0,
+    selfCheckRounds: 0,
+    selfCheckDisabledForModel: false,
+    mutatedAny: false,
+    planApproved: mode !== 'guide',
+    pendingCalls: null,
+    awaitingPhase: null,
+    createdObjectIds: [],
+    wishlistAdded: [],
+    planSteps: [],
+  };
+}
+
+export interface RunAgentLoopParams {
+  apiKey: string;
+  model: string;
+  mode: AgentMode;
+  selfCheckEnabled: boolean;
+  maxRequests: number;
+  checkpoint: AgentRunCheckpoint;
+  checklist: ChecklistItem[];
+  toolCtx: AgentToolContext;
+  signal: AbortSignal;
+  callbacks: AgentRunCallbacks;
+  stepDecision?: 'approve' | 'skip';
+  approvePlan?: boolean;
+  userReply?: string;
+}
+
+export async function runAgentLoop({
+  apiKey,
+  model,
+  mode,
+  selfCheckEnabled,
+  maxRequests,
+  checkpoint,
+  checklist,
+  toolCtx,
+  signal,
+  callbacks,
+  stepDecision,
+  approvePlan,
+  userReply,
+}: RunAgentLoopParams): Promise<{
+  outcome: AgentPauseReason;
+  checkpoint: AgentRunCheckpoint;
+  checklist: ChecklistItem[];
+}> {
+  const cleanKey = apiKey.trim();
+  const cleanModel = model.trim();
+  let items = checklist.map((c) => ({ ...c }));
+
+  const pushCheck = (id: string, text: string, status: ChecklistItem['status'], toolName?: string) => {
+    const existing = items.find((i) => i.id === id);
+    if (existing) {
+      existing.text = text;
+      existing.status = status;
+      if (toolName) existing.toolName = toolName;
+    } else {
+      items = [...items, { id, text, status, ...(toolName ? { toolName } : {}) }];
+    }
+    callbacks.onChecklistUpdate([...items]);
+  };
+
+  if (!cleanKey) {
+    return {
+      outcome: {
+        kind: 'error',
+        errorKind: 'no_key',
+        text: 'No Gemini API key saved. Open Settings to add and test your key.',
+        resumable: false,
+      },
+      checkpoint,
+      checklist: items,
+    };
+  }
+  if (!cleanModel || !SAFE_MODEL_ID_RE.test(cleanModel)) {
+    return {
+      outcome: {
+        kind: 'error',
+        errorKind: 'bad_model',
+        text: 'No valid Gemini model selected. Open Settings, tap Test, and choose a model.',
+        resumable: false,
+      },
+      checkpoint,
+      checklist: items,
+    };
+  }
+
+  // Hydrate task-created ids onto live toolCtx set
+  checkpoint.createdObjectIds.forEach((id) => toolCtx.createdObjectIdsInTask.add(id));
+
+  const syncCtxBack = () => {
+    checkpoint.createdObjectIds = Array.from(toolCtx.createdObjectIdsInTask);
+  };
+
+  // Track plan/wishlist hooks inside tool execution
+  const wrappedCtx: AgentToolContext = {
+    ...toolCtx,
+    onPlanSubmitted: (steps) => {
+      checkpoint.planSteps = steps;
+      steps.forEach((st, idx) => {
+        pushCheck(`plan_${idx}`, st, 'pending');
+      });
+      toolCtx.onPlanSubmitted(steps);
+    },
+    onWishlistAdded: (cap) => {
+      if (!checkpoint.wishlistAdded.includes(cap)) {
+        checkpoint.wishlistAdded.push(cap);
+      }
+      toolCtx.onWishlistAdded(cap);
+    },
+  };
+
+  // Handle resumed user actions
+  if (approvePlan && checkpoint.awaitingPhase === 'plan') {
+    checkpoint.planApproved = true;
+    checkpoint.awaitingPhase = null;
+    if (checkpoint.pendingCalls && checkpoint.pendingCalls.length > 0) {
+      // Execute the deferred tool calls next (below)
+    }
+  }
+
+  if (userReply && checkpoint.awaitingPhase === 'question') {
+    checkpoint.contents.push({
+      role: 'user',
+      parts: [{ text: userReply.trim() }],
+    });
+    checkpoint.awaitingPhase = null;
+  }
+
+  const executeBatch = async (calls: GeminiFunctionCall[]): Promise<GeminiPart[]> => {
+    const responseParts: GeminiPart[] = [];
+    for (let i = 0; i < calls.length; i++) {
+      if (signal.aborted) {
+        throw new AgentError('stopped', 'Stopped by user.');
+      }
+      const fc = calls[i];
+      const stepId = `tool_${checkpoint.requestsUsed}_${i}_${fc.name}`;
+      const label = describeToolCall(fc.name, fc.args ?? {});
+      pushCheck(stepId, label, 'running', fc.name);
+      callbacks.onStatusText(label);
+
+      const res = await executeAgentTool(fc.name, fc.args ?? {}, wrappedCtx);
+      if (res.mutated) checkpoint.mutatedAny = true;
+      pushCheck(stepId, res.label, res.ok ? 'done' : 'error', fc.name);
+      responseParts.push({
+        functionResponse: {
+          name: fc.name,
+          response: res.response,
+        },
+      });
+    }
+    syncCtxBack();
+    return responseParts;
+  };
+
+  try {
+    // If resuming pending calls from Guide or Step approval
+    if (checkpoint.pendingCalls && checkpoint.pendingCalls.length > 0) {
+      const pending = checkpoint.pendingCalls;
+      if (mode === 'step' && stepDecision === 'skip') {
+        const skippedParts: GeminiPart[] = pending.map((fc, i) => {
+          pushCheck(`skip_${checkpoint.requestsUsed}_${i}`, `Skipped ${describeToolCall(fc.name, fc.args ?? {})}`, 'skipped', fc.name);
+          return {
+            functionResponse: {
+              name: fc.name,
+              response: { skippedByUser: true, note: 'User skipped this step.' },
+            },
+          };
+        });
+        checkpoint.pendingCalls = null;
+        checkpoint.awaitingPhase = null;
+        checkpoint.contents.push({ role: 'function', parts: skippedParts });
+      } else if (checkpoint.planApproved || approvePlan || stepDecision === 'approve') {
+        checkpoint.pendingCalls = null;
+        checkpoint.awaitingPhase = null;
+        const toolRespParts = await executeBatch(pending);
+        checkpoint.contents.push({ role: 'function', parts: toolRespParts });
+      }
+    }
+
+    // Main multi-turn agent loop
+    while (true) {
+      if (signal.aborted) {
+        throw new AgentError('stopped', 'Stopped by user.');
+      }
+
+      if (checkpoint.requestsUsed >= maxRequests) {
+        return {
+          outcome: {
+            kind: 'error',
+            errorKind: 'limit',
+            text: `Reached the limit of ${maxRequests} model requests for this task. Finished work is kept.`,
+            resumable: true,
+          },
+          checkpoint,
+          checklist: items,
+        };
+      }
+
+      callbacks.onStatusText('Thinking…');
+      checkpoint.requestsUsed += 1;
+      callbacks.onRequestsUsed(checkpoint.requestsUsed, maxRequests);
+
+      const modelRes = await callGeminiWithTools({
+        apiKey: cleanKey,
+        model: cleanModel,
+        contents: checkpoint.contents,
+        signal,
+      });
+
+      // Handle image-rejected self-check gracefully
+      if (modelRes.imageRejected) {
+        checkpoint.selfCheckDisabledForModel = true;
+        pushCheck(
+          'self_check_skip',
+          'Visual self-check skipped (this model cannot read images)',
+          'skipped',
+        );
+        return {
+          outcome: {
+            kind: 'done',
+            text: 'Done! Visual self-check was skipped because the selected model does not read images.',
+            wishlistAdded: [...checkpoint.wishlistAdded],
+          },
+          checkpoint,
+          checklist: items,
+        };
+      }
+
+      // Preserve raw model content parts verbatim (keeps thought signatures intact)
+      checkpoint.contents.push({ role: 'model', parts: modelRes.parts });
+
+      const calls = modelRes.parts
+        .filter((p): p is GeminiPart & { functionCall: GeminiFunctionCall } => Boolean(p.functionCall?.name))
+        .map((p) => p.functionCall);
+
+      const textSummary = modelRes.parts
+        .map((p) => (typeof p.text === 'string' ? p.text.trim() : ''))
+        .filter(Boolean)
+        .join('\n')
+        .trim();
+
+      if (calls.length > 0) {
+        const hasPlanCall = calls.some((c) => c.name === 'submit_plan');
+        const hasReadOnlyCalls = calls.every(
+          (c) => c.name === 'get_scene' || c.name === 'submit_plan' || c.name === 'report_missing_tool',
+        );
+
+        // In Guide mode, run read-only/plan calls first, then pause for approval before mutating
+        if (mode === 'guide' && !checkpoint.planApproved) {
+          if (hasReadOnlyCalls) {
+            const respParts = await executeBatch(calls);
+            checkpoint.contents.push({ role: 'function', parts: respParts });
+            if (hasPlanCall && checkpoint.planSteps.length > 0) {
+              checkpoint.awaitingPhase = 'plan';
+              return {
+                outcome: {
+                  kind: 'await_plan',
+                  planSteps: [...checkpoint.planSteps],
+                  message: textSummary || 'Review the plan below and tap Approve Plan to start building.',
+                },
+                checkpoint,
+                checklist: items,
+              };
+            }
+            continue;
+          } else {
+            // Model tried mutating directly before plan approval — pause with plan
+            checkpoint.pendingCalls = calls;
+            checkpoint.awaitingPhase = 'plan';
+            const derived = calls.map((c) => describeToolCall(c.name, c.args ?? {}));
+            if (checkpoint.planSteps.length === 0) checkpoint.planSteps = derived;
+            return {
+              outcome: {
+                kind: 'await_plan',
+                planSteps: [...checkpoint.planSteps],
+                message: textSummary || 'Ready to run these steps. Tap Approve Plan to continue.',
+              },
+              checkpoint,
+              checklist: items,
+            };
+          }
+        }
+
+        // In Step mode, pause before every non-read-only batch for user approval
+        if (mode === 'step' && !hasReadOnlyCalls) {
+          checkpoint.pendingCalls = calls;
+          checkpoint.awaitingPhase = 'step';
+          const summary = calls.map((c) => describeToolCall(c.name, c.args ?? {})).join(' · ');
+          return {
+            outcome: {
+              kind: 'await_step',
+              calls,
+              summary,
+            },
+            checkpoint,
+            checklist: items,
+          };
+        }
+
+        // Execute batch directly (Flow mode, approved Guide mode, or read-only calls)
+        const respParts = await executeBatch(calls);
+        checkpoint.contents.push({ role: 'function', parts: respParts });
+        continue;
+      }
+
+      // Model finished with text (no more tool calls). Check if we should run visual self-check!
+      const canSelfCheck =
+        selfCheckEnabled &&
+        !checkpoint.selfCheckDisabledForModel &&
+        checkpoint.mutatedAny &&
+        checkpoint.selfCheckRounds < 2 &&
+        checkpoint.requestsUsed < maxRequests;
+
+      // Detect if model asked a clarifying question in Guide/Step/Flow before mutating
+      const looksLikeQuestion =
+        !checkpoint.mutatedAny && textSummary.includes('?') && textSummary.length < 450;
+
+      if (looksLikeQuestion) {
+        checkpoint.awaitingPhase = 'question';
+        return {
+          outcome: {
+            kind: 'question',
+            text: textSummary,
+          },
+          checkpoint,
+          checklist: items,
+        };
+      }
+
+      if (canSelfCheck) {
+        const views = callbacks.captureInspectionViews();
+        if (views) {
+          const front = stripDataUrlBase64(views.front);
+          const side = stripDataUrlBase64(views.side);
+          const top = stripDataUrlBase64(views.top);
+          if (front && side && top) {
+            checkpoint.selfCheckRounds += 1;
+            pushCheck(
+              `self_check_${checkpoint.selfCheckRounds}`,
+              `Visual check (round ${checkpoint.selfCheckRounds}/2: front, side, top)`,
+              'done',
+            );
+            checkpoint.contents.push({
+              role: 'user',
+              parts: [
+                {
+                  text: `Visual self-check round ${checkpoint.selfCheckRounds}/2: inspect these 3 screenshots (1=Front, 2=Side, 3=Top) of the 3D scene. Look for floating objects, parts sinking below the ground grid (y=0), clipping, or misaligned parts. If anything needs fixing, call update_objects right now. If everything looks clean and grounded, reply briefly with your final report (do not call tools).`,
+                },
+                { inlineData: front },
+                { inlineData: side },
+                { inlineData: top },
+              ],
+            });
+            continue;
+          }
+        }
+      }
+
+      // Mark any remaining pending plan items done cleanly
+      items = items.map((item) =>
+        item.status === 'pending' && item.id.startsWith('plan_')
+          ? { ...item, status: 'done' }
+          : item,
+      );
+      callbacks.onChecklistUpdate([...items]);
+
+      return {
+        outcome: {
+          kind: 'done',
+          text: textSummary || 'Done! Your 3D scene has been updated.',
+          wishlistAdded: [...checkpoint.wishlistAdded],
+        },
+        checkpoint,
+        checklist: items,
+      };
+    }
+  } catch (err) {
+    syncCtxBack();
+    if (err instanceof AgentError && err.kind === 'stopped') {
+      return {
+        outcome: { kind: 'stopped', text: 'Stopped. Finished work was kept.' },
+        checkpoint,
+        checklist: items,
+      };
+    }
+    if (err instanceof AgentError) {
+      return {
+        outcome: {
+          kind: 'error',
+          errorKind: err.kind,
+          text: err.message,
+          resumable: err.kind === 'quota' || err.kind === 'busy' || err.kind === 'network',
+        },
+        checkpoint,
+        checklist: items,
+      };
+    }
+    return {
+      outcome: {
+        kind: 'error',
+        errorKind: 'bad_response',
+        text: err instanceof Error ? err.message : 'Something went wrong. Finished work was kept.',
+        resumable: true,
+      },
+      checkpoint,
+      checklist: items,
+    };
+  }
+}

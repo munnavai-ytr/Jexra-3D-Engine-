@@ -51,6 +51,7 @@ export interface SceneCanvasHandle {
   prepareVideoExport: (width: number, height: number) => void;
   renderVideoFrame: (timeSeconds: number, width: number, height: number) => HTMLCanvasElement | null;
   finishVideoExport: () => void;
+  captureInspectionViews: () => { front: string; side: string; top: string } | null;
 }
 
 interface SceneCanvasProps {
@@ -215,6 +216,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       prepareVideoExport: (width: number, height: number) => void;
       renderVideoFrame: (timeSeconds: number, width: number, height: number) => HTMLCanvasElement | null;
       finishVideoExport: () => void;
+      captureInspectionViews: () => { front: string; side: string; top: string } | null;
     } | null>(null);
 
     useImperativeHandle(ref, () => ({
@@ -238,6 +240,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       renderVideoFrame: (timeSeconds: number, width: number, height: number) =>
         apiRef.current?.renderVideoFrame(timeSeconds, width, height) ?? null,
       finishVideoExport: () => apiRef.current?.finishVideoExport(),
+      captureInspectionViews: () => apiRef.current?.captureInspectionViews() ?? null,
     }));
 
     useEffect(() => {
@@ -1119,6 +1122,94 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         requestRender();
       }
 
+      function captureInspectionViews(): { front: string; side: string; top: string } | null {
+        try {
+          releaseGroupPivotToScene();
+          _tmpUnion.makeEmpty();
+          for (const obj of objectMap.values()) {
+            obj.updateMatrixWorld(true);
+            _tmpBox.setFromObject(obj);
+            if (!_tmpBox.isEmpty()) _tmpUnion.union(_tmpBox);
+          }
+
+          if (_tmpUnion.isEmpty()) {
+            _tmpCenter.set(0, 0.5, 0);
+            _tmpSize.set(3, 2, 3);
+          } else {
+            _tmpUnion.getCenter(_tmpCenter);
+            _tmpUnion.getSize(_tmpSize);
+          }
+
+          const maxDim = Math.max(_tmpSize.x, _tmpSize.y, _tmpSize.z, 2);
+          const dist = Math.max(4.5, maxDim * 1.9);
+
+          const prevPos = camera.position.clone();
+          const prevTarget = orbitControls.target.clone();
+          const prevBoxVis = selectionBox.visible;
+          const prevGizmoVis = transformHelper.visible;
+          const prevGridVis = gridHelper.visible;
+          const prevOriginVis = originGroup.visible;
+
+          selectionBox.visible = false;
+          transformHelper.visible = false;
+          gridHelper.visible = true;
+          originGroup.visible = true;
+
+          const curSize = new THREE.Vector2();
+          renderer.getSize(curSize);
+          const prevPR = renderer.getPixelRatio();
+          const prevAspect = camera.aspect;
+
+          const shotW = 480;
+          const shotH = 360;
+          renderer.setPixelRatio(1);
+          renderer.setSize(shotW, shotH, false);
+          camera.aspect = shotW / shotH;
+          camera.updateProjectionMatrix();
+
+          const shoot = (px: number, py: number, pz: number): string => {
+            camera.position.set(px, py, pz);
+            camera.lookAt(_tmpCenter);
+            renderer.render(scene, camera);
+            return renderer.domElement.toDataURL('image/jpeg', 0.68);
+          };
+
+          const front = shoot(
+            _tmpCenter.x,
+            Math.max(1.2, _tmpCenter.y + maxDim * 0.2),
+            _tmpCenter.z + dist,
+          );
+          const side = shoot(
+            _tmpCenter.x + dist,
+            Math.max(1.2, _tmpCenter.y + maxDim * 0.2),
+            _tmpCenter.z,
+          );
+          const top = shoot(
+            _tmpCenter.x,
+            _tmpCenter.y + dist * 1.15,
+            _tmpCenter.z + 0.01,
+          );
+
+          // Restore studio view cleanly
+          selectionBox.visible = prevBoxVis;
+          transformHelper.visible = prevGizmoVis;
+          gridHelper.visible = prevGridVis;
+          originGroup.visible = prevOriginVis;
+          renderer.setPixelRatio(prevPR);
+          renderer.setSize(curSize.x || 1, curSize.y || 1, false);
+          camera.aspect = prevAspect;
+          camera.position.copy(prevPos);
+          orbitControls.target.copy(prevTarget);
+          camera.updateProjectionMatrix();
+          orbitControls.update();
+          requestRender();
+
+          return { front, side, top };
+        } catch {
+          return null;
+        }
+      }
+
       apiRef.current = {
         syncObjects,
         syncSelection,
@@ -1133,6 +1224,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         prepareVideoExport,
         renderVideoFrame,
         finishVideoExport,
+        captureInspectionViews,
       };
 
       const handleOrbitChange = () => requestRender();

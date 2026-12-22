@@ -41,7 +41,6 @@ import {
   moveCameraKeyframe,
   moveObjectKeyframe,
   pruneAnimationForObjects,
-  serializeAnimationForAi,
   setAnimationDuration,
   updateCameraKeyframeEasing,
   updateKeyframeEasing,
@@ -67,11 +66,15 @@ import {
   getObjectDisplayName,
   isPrimitiveType,
   roundVec3,
-  serializeForAi,
 } from '@/lib/scene-helpers';
 import { DEFAULT_AI_CONFIG, StoredAiConfig, loadAiConfig } from '@/lib/ai-storage';
-import { GeminiClientError, askGeminiForSceneActions } from '@/lib/gemini-client';
-import { validateAndApplyAiResponse } from '@/lib/ai-actions';
+import {
+  AgentRunCheckpoint,
+  ChecklistItem,
+  createInitialCheckpoint,
+  runAgentLoop,
+} from '@/lib/agent-runner';
+import { AgentToolContext } from '@/lib/agent-tools';
 import { isValidGlbHeader } from '@/lib/custom-objects';
 import {
   SceneCanvas,
@@ -144,9 +147,23 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   >(null);
 
   const [aiOpen, setAiOpen] = useState(false);
+  const [aiMinimized, setAiMinimized] = useState(false);
   const [aiConfig, setAiConfig] = useState<StoredAiConfig>(DEFAULT_AI_CONFIG);
   const [aiMessages, setAiMessages] = useState<AiChatMessage[]>([]);
-  const [aiLoading, setAiLoading] = useState(false);
+  const [aiChecklist, setAiChecklist] = useState<ChecklistItem[]>([]);
+  const [aiRunning, setAiRunning] = useState(false);
+  const [aiStatusText, setAiStatusText] = useState('');
+  const [aiRequestsUsed, setAiRequestsUsed] = useState(0);
+  const [aiAwaitingPlan, setAiAwaitingPlan] = useState<{
+    planSteps: string[];
+    message: string;
+  } | null>(null);
+  const [aiAwaitingStep, setAiAwaitingStep] = useState<{
+    summary: string;
+    count: number;
+  } | null>(null);
+  const [aiAwaitingQuestion, setAiAwaitingQuestion] = useState(false);
+  const [aiCanContinue, setAiCanContinue] = useState(false);
 
   const [settings, setSettings] = useState<StudioSettings>(DEFAULT_SETTINGS);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
@@ -158,6 +175,16 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const objectsRef = useRef<SceneObject[]>(objects);
   const animationRef = useRef<SceneAnimation>(animation);
   const playheadRef = useRef<number>(playheadTime);
+  const selectedIdRef = useRef<string | null>(selectedId);
+
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const aiCheckpointRef = useRef<AgentRunCheckpoint | null>(null);
+  const aiChecklistRef = useRef<ChecklistItem[]>([]);
+  const aiPromptRef = useRef<string>('');
+  const aiConfigRef = useRef<StoredAiConfig>(DEFAULT_AI_CONFIG);
+  const aiTaskStartRef = useRef<SceneSnapshot | null>(null);
+  const aiTaskMutatedRef = useRef(false);
+  const aiCreatedIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     objectsRef.current = objects;
@@ -170,6 +197,14 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   useEffect(() => {
     playheadRef.current = playheadTime;
   }, [playheadTime]);
+
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
+
+  useEffect(() => {
+    aiConfigRef.current = aiConfig;
+  }, [aiConfig]);
 
   const showNotice = useCallback((type: 'error' | 'info', text: string) => {
     setNotice({ type, text });
@@ -278,6 +313,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     return () => {
       if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
       if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+      aiAbortRef.current?.abort();
     };
   }, []);
 
@@ -875,8 +911,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     setSaveStatus('idle');
   }, [future]);
 
-  const handleSave = useCallback(async () => {
-    if (!projectMeta) return;
+  const saveProjectNow = useCallback(async (): Promise<boolean> => {
+    if (!projectMeta) return false;
     setSaveStatus('saving');
     try {
       const thumbnail = canvasRef.current?.captureThumbnail() ?? undefined;
@@ -898,10 +934,16 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
       if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
       savedTimerRef.current = window.setTimeout(() => setSaveStatus('idle'), 2400);
+      return true;
     } catch {
       setSaveStatus('error');
+      return false;
     }
   }, [projectMeta, nameDraft]);
+
+  const handleSave = useCallback(async () => {
+    await saveProjectNow();
+  }, [saveProjectNow]);
 
   // Animation timeline actions
   const handleToggleAnimateMode = useCallback(() => {
@@ -1094,7 +1136,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     setExportOpen(false);
     const safeName = (projectMeta?.name || 'shapebox-scene').replace(/[^a-zA-Z0-9_-]+/g, '-');
     canvasRef.current?.exportPng(`${safeName}.png`);
-  }, [projectMeta?.name]);
+  }, [projectMeta]);
 
   const handleExportGlb = useCallback(async () => {
     setExportOpen(false);
@@ -1107,7 +1149,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     } finally {
       setExportingGlb(false);
     }
-  }, [projectMeta?.name, showNotice]);
+  }, [projectMeta, showNotice]);
 
   const handleUpdateDepth = useCallback(
     (newDepth: number) => {
@@ -1157,170 +1199,335 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     setActivePopover(null);
     setObjectsOpen(false);
     setExportOpen(false);
-    setAiConfig(loadAiConfig());
+    const fresh = loadAiConfig();
+    setAiConfig(fresh);
+    aiConfigRef.current = fresh;
     setAiOpen(true);
+    setAiMinimized(false);
   }, []);
 
-  const runAiRequest = useCallback(
-    async (userText: string, appendUserBubble: boolean) => {
+  const finalizeAiTaskUndo = useCallback(() => {
+    if (aiTaskMutatedRef.current && aiTaskStartRef.current) {
+      const snap = aiTaskStartRef.current;
+      setPast((h) => {
+        const updated = [...h, snap];
+        return updated.length > MAX_HISTORY
+          ? updated.slice(updated.length - MAX_HISTORY)
+          : updated;
+      });
+      setFuture([]);
+    }
+    aiTaskStartRef.current = null;
+    aiTaskMutatedRef.current = false;
+  }, []);
+
+  const applyObjectsAndAnimLive = useCallback(
+    (nextObjects: SceneObject[], nextAnimation?: SceneAnimation) => {
+      const resolvedAnim = pruneAnimationForObjects(
+        cloneAnimation(nextAnimation ?? animationRef.current),
+        nextObjects,
+      );
+      objectsRef.current = nextObjects;
+      animationRef.current = resolvedAnim;
+      setObjects(nextObjects);
+      setAnimation(resolvedAnim);
+      setSelectedId((curr) =>
+        curr && nextObjects.some((o) => o.id === curr) ? curr : null,
+      );
+      setIsDirty(true);
+      setSaveStatus('idle');
+      aiTaskMutatedRef.current = true;
+    },
+    [],
+  );
+
+  const executeAgentCycle = useCallback(
+    async (opts?: {
+      approvePlan?: boolean;
+      stepDecision?: 'approve' | 'skip';
+      userReply?: string;
+    }) => {
+      const checkpoint = aiCheckpointRef.current;
+      if (!checkpoint) return;
+
       const freshConfig = loadAiConfig();
       setAiConfig(freshConfig);
+      aiConfigRef.current = freshConfig;
 
-      if (appendUserBubble) {
-        const userMsg: AiChatMessage = {
-          id: createId('msg'),
-          role: 'user',
-          text: userText,
-        };
-        setAiMessages((prev) => [...prev, userMsg]);
-      } else {
-        setAiMessages((prev) => {
-          const last = prev[prev.length - 1];
-          if (last && last.role === 'error' && last.retryPrompt === userText) {
-            return prev.slice(0, -1);
-          }
-          return prev;
-        });
-      }
-      setAiLoading(true);
+      const controller = new AbortController();
+      aiAbortRef.current = controller;
 
-      try {
-        let retryFeedback: string | undefined;
-        let finalResult: ReturnType<typeof validateAndApplyAiResponse> | null = null;
-        const aiSceneSnapshot = serializeForAi(objectsRef.current) as SceneObject[];
-        const animSummary = serializeAnimationForAi(animationRef.current);
-        const camPose = canvasRef.current?.getCameraPose();
+      setAiRunning(true);
+      setAiAwaitingPlan(null);
+      setAiAwaitingStep(null);
+      setAiAwaitingQuestion(false);
+      setAiCanContinue(false);
+      setAiStatusText('Working…');
 
-        for (let validationAttempt = 0; validationAttempt < 2; validationAttempt++) {
-          const rawResponse = await askGeminiForSceneActions({
-            apiKey: freshConfig.apiKey,
-            model: freshConfig.selectedModel,
-            userMessage: userText,
-            objects: aiSceneSnapshot,
-            selectedId,
-            animationSummary: animSummary,
-            retryFeedback,
-          });
-
-          const checked = validateAndApplyAiResponse(
-            objectsRef.current,
-            rawResponse,
-            animationRef.current,
-            camPose,
-          );
-          finalResult = checked;
-
-          if (checked.ok) break;
-          if (!checked.incomplete || validationAttempt === 1) break;
-
-          retryFeedback = checked.issues.join('\n');
-        }
-
-        if (!finalResult || !finalResult.ok) {
-          setAiMessages((prev) => [
-            ...prev,
-            {
-              id: createId('err'),
-              role: 'error',
-              text:
-                finalResult && !finalResult.ok
-                  ? finalResult.error
-                  : 'AI returned incomplete scene data. Scene unchanged.',
-            },
-          ]);
-          return;
-        }
-
-        const totalChanges =
-          finalResult.added +
-          finalResult.updated +
-          finalResult.deleted +
-          finalResult.animated +
-          (finalResult.cameraAnimated ? 1 : 0);
-
-        if (totalChanges > 0 || finalResult.nextAnimation) {
-          commitSceneState(finalResult.nextObjects, finalResult.nextAnimation);
-          setSelectedId((curr) =>
-            curr && finalResult.nextObjects.some((o) => o.id === curr)
-              ? curr
-              : null,
-          );
-        }
-
-        if (finalResult.animated > 0 || finalResult.cameraAnimated) {
+      const toolCtx: AgentToolContext = {
+        projectId,
+        userPrompt: aiPromptRef.current,
+        selectedId: selectedIdRef.current,
+        createdObjectIdsInTask: aiCreatedIdsRef.current,
+        getObjects: () => objectsRef.current,
+        getAnimation: () => animationRef.current,
+        getCameraPose: () =>
+          canvasRef.current?.getCameraPose() ?? {
+            position: [7, 5.5, 9],
+            target: [0, 0.75, 0],
+          },
+        applyObjectsAndAnimation: applyObjectsAndAnimLive,
+        setSelectedId: (id) => {
+          selectedIdRef.current = id;
+          setSelectedId(id);
+        },
+        saveProjectNow,
+        triggerExportPng: handleExportPng,
+        triggerExportGlb: handleExportGlb,
+        openExportMp4: () => {
+          setIsPlaying(false);
+          setAiMinimized(true);
+          setVideoExportOpen(true);
+        },
+        onPlanSubmitted: () => {
+          // Checklist items are pushed by runAgentLoop
+        },
+        onWishlistAdded: () => {
+          // Saved directly to localStorage wishlist by executeAgentTool
+        },
+        onEnterAnimatePreview: () => {
           setAnimateMode(true);
           playheadRef.current = 0;
           setPlayheadTime(0);
           setIsPlaying(true);
-        }
+        },
+      };
 
-        const summaryParts: string[] = [];
-        if (finalResult.added > 0) {
-          summaryParts.push(
-            `Added ${finalResult.added} ${finalResult.added === 1 ? 'part' : 'parts'}`,
-          );
-        }
-        if (finalResult.updated > 0) {
-          summaryParts.push(
-            `Updated ${finalResult.updated} ${finalResult.updated === 1 ? 'part' : 'parts'}`,
-          );
-        }
-        if (finalResult.deleted > 0) {
-          summaryParts.push(
-            `Deleted ${finalResult.deleted} ${finalResult.deleted === 1 ? 'part' : 'parts'}`,
-          );
-        }
-        if (finalResult.animated > 0) {
-          summaryParts.push(
-            `Animated ${finalResult.animated} ${finalResult.animated === 1 ? 'track' : 'tracks'}`,
-          );
-        }
-        if (finalResult.cameraAnimated) {
-          summaryParts.push('Camera animated');
-        }
+      const result = await runAgentLoop({
+        apiKey: freshConfig.apiKey,
+        model: freshConfig.selectedModel,
+        mode: freshConfig.agentMode,
+        selfCheckEnabled: freshConfig.selfCheckEnabled,
+        maxRequests: freshConfig.maxRequestsPerTask,
+        checkpoint,
+        checklist: aiChecklistRef.current,
+        toolCtx,
+        signal: controller.signal,
+        callbacks: {
+          onChecklistUpdate: (nextItems) => {
+            aiChecklistRef.current = nextItems;
+            setAiChecklist(nextItems);
+          },
+          onStatusText: (text) => setAiStatusText(text),
+          onRequestsUsed: (used) => setAiRequestsUsed(used),
+          captureInspectionViews: () =>
+            canvasRef.current?.captureInspectionViews() ?? null,
+        },
+        approvePlan: opts?.approvePlan,
+        stepDecision: opts?.stepDecision,
+        userReply: opts?.userReply,
+      });
 
+      if (aiAbortRef.current === controller) {
+        aiAbortRef.current = null;
+      }
+
+      aiCheckpointRef.current = result.checkpoint;
+      aiChecklistRef.current = result.checklist;
+      setAiChecklist(result.checklist);
+      setAiRequestsUsed(result.checkpoint.requestsUsed);
+      setAiRunning(false);
+
+      const { outcome } = result;
+      if (outcome.kind === 'await_plan') {
+        setAiStatusText('Waiting for plan approval');
+        setAiAwaitingPlan({
+          planSteps: outcome.planSteps,
+          message: outcome.message,
+        });
+        return;
+      }
+
+      if (outcome.kind === 'await_step') {
+        setAiStatusText('Waiting to run next step');
+        setAiAwaitingStep({
+          summary: outcome.summary,
+          count: outcome.calls.length,
+        });
+        return;
+      }
+
+      if (outcome.kind === 'question') {
+        setAiStatusText('Waiting for your answer');
+        setAiAwaitingQuestion(true);
         setAiMessages((prev) => [
           ...prev,
           {
-            id: createId('ai'),
-            role: 'assistant',
-            text: finalResult.reply,
-            summary:
-              summaryParts.length > 0
-                ? summaryParts.join(' · ')
-                : '0 parts added',
+            id: createId('q'),
+            role: 'question',
+            text: outcome.text,
           },
         ]);
-      } catch (err) {
-        const isBusy = err instanceof GeminiClientError && err.kind === 'busy';
+        return;
+      }
+
+      if (outcome.kind === 'error') {
+        setAiStatusText(outcome.resumable ? 'Paused — tap Continue' : 'Stopped');
+        setAiCanContinue(outcome.resumable);
+        if (!outcome.resumable) {
+          finalizeAiTaskUndo();
+          aiCheckpointRef.current = null;
+        }
         setAiMessages((prev) => [
           ...prev,
           {
             id: createId('err'),
             role: 'error',
-            text:
-              err instanceof Error
-                ? err.message
-                : 'Something went wrong while calling Gemini. Scene unchanged.',
-            ...(isBusy ? { retryPrompt: userText } : {}),
+            text: outcome.text,
           },
         ]);
-      } finally {
-        setAiLoading(false);
+        return;
       }
+
+      if (outcome.kind === 'stopped') {
+        finalizeAiTaskUndo();
+        aiCheckpointRef.current = null;
+        setAiStatusText('Stopped');
+        setAiMessages((prev) => [
+          ...prev,
+          {
+            id: createId('ai'),
+            role: 'assistant',
+            text: outcome.text,
+          },
+        ]);
+        return;
+      }
+
+      // outcome.kind === 'done'
+      finalizeAiTaskUndo();
+      aiCheckpointRef.current = null;
+      setAiStatusText('Done');
+      const createdCount = result.checkpoint.createdObjectIds.length;
+      setAiMessages((prev) => [
+        ...prev,
+        {
+          id: createId('ai'),
+          role: 'assistant',
+          text: outcome.text,
+          summary:
+            createdCount > 0
+              ? `Created ${createdCount} ${createdCount === 1 ? 'part' : 'parts'}`
+              : undefined,
+          wishlistAdded:
+            outcome.wishlistAdded.length > 0 ? outcome.wishlistAdded : undefined,
+        },
+      ]);
     },
-    [selectedId, commitSceneState],
+    [
+      projectId,
+      applyObjectsAndAnimLive,
+      saveProjectNow,
+      handleExportPng,
+      handleExportGlb,
+      finalizeAiTaskUndo,
+    ],
   );
 
   const handleSendAi = useCallback(
-    (userText: string) => void runAiRequest(userText, true),
-    [runAiRequest],
+    (userText: string) => {
+      const clean = userText.trim();
+      if (!clean || aiRunning) return;
+
+      // Commit any previously paused task as a single undo step before starting a new task
+      finalizeAiTaskUndo();
+
+      const freshConfig = loadAiConfig();
+      setAiConfig(freshConfig);
+      aiConfigRef.current = freshConfig;
+
+      aiTaskStartRef.current = {
+        objects: cloneSceneObjects(objectsRef.current),
+        animation: cloneAnimation(animationRef.current),
+      };
+      aiTaskMutatedRef.current = false;
+      aiCreatedIdsRef.current = new Set();
+      aiPromptRef.current = clean;
+      aiChecklistRef.current = [];
+      aiCheckpointRef.current = createInitialCheckpoint(clean, freshConfig.agentMode);
+
+      setAiChecklist([]);
+      setAiRequestsUsed(0);
+      setAiAwaitingPlan(null);
+      setAiAwaitingStep(null);
+      setAiAwaitingQuestion(false);
+      setAiCanContinue(false);
+      setAiMessages((prev) => [
+        ...prev,
+        { id: createId('msg'), role: 'user', text: clean },
+      ]);
+
+      void executeAgentCycle();
+    },
+    [aiRunning, finalizeAiTaskUndo, executeAgentCycle],
   );
 
-  const handleRetryAi = useCallback(
-    (userText: string) => void runAiRequest(userText, false),
-    [runAiRequest],
+  const handleAnswerQuestion = useCallback(
+    (answer: string) => {
+      const clean = answer.trim();
+      if (!clean || aiRunning || !aiCheckpointRef.current) return;
+      setAiMessages((prev) => [
+        ...prev,
+        { id: createId('msg'), role: 'user', text: clean },
+      ]);
+      void executeAgentCycle({ userReply: clean });
+    },
+    [aiRunning, executeAgentCycle],
   );
+
+  const handleApprovePlan = useCallback(() => {
+    if (aiRunning || !aiCheckpointRef.current) return;
+    void executeAgentCycle({ approvePlan: true });
+  }, [aiRunning, executeAgentCycle]);
+
+  const handleRunStep = useCallback(() => {
+    if (aiRunning || !aiCheckpointRef.current) return;
+    void executeAgentCycle({ stepDecision: 'approve' });
+  }, [aiRunning, executeAgentCycle]);
+
+  const handleSkipStep = useCallback(() => {
+    if (aiRunning || !aiCheckpointRef.current) return;
+    void executeAgentCycle({ stepDecision: 'skip' });
+  }, [aiRunning, executeAgentCycle]);
+
+  const handleContinueAi = useCallback(() => {
+    if (aiRunning || !aiCheckpointRef.current) return;
+    void executeAgentCycle();
+  }, [aiRunning, executeAgentCycle]);
+
+  const handleStopAi = useCallback(() => {
+    if (aiAbortRef.current) {
+      aiAbortRef.current.abort();
+      aiAbortRef.current = null;
+    } else if (aiCheckpointRef.current) {
+      finalizeAiTaskUndo();
+      aiCheckpointRef.current = null;
+      setAiAwaitingPlan(null);
+      setAiAwaitingStep(null);
+      setAiAwaitingQuestion(false);
+      setAiCanContinue(false);
+      setAiStatusText('Stopped');
+      setAiMessages((prev) => [
+        ...prev,
+        {
+          id: createId('ai'),
+          role: 'assistant',
+          text: 'Stopped. Finished work was kept.',
+        },
+      ]);
+    }
+    setAiRunning(false);
+  }, [finalizeAiTaskUndo]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1337,7 +1544,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       } else if (e.key === 'Escape') {
         setActivePopover(null);
         setObjectsOpen(false);
-        setAiOpen(false);
+        if (aiOpen && aiRunning) {
+          setAiMinimized(true);
+        } else {
+          setAiOpen(false);
+        }
         setExportOpen(false);
         setTextSheetOpen(false);
         setDepthTarget(null);
@@ -1359,6 +1570,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     handleSave,
     handleDeleteSelected,
     selectionInfo.selectedIds.length,
+    aiOpen,
+    aiRunning,
   ]);
 
   if (loading) {
@@ -1735,10 +1948,18 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         onDeleteObject={(id) => handleDeleteByIds([id])}
       />
 
-      {/* Slide-up AI Ask Bottom Sheet */}
+      {/* Slide-up AI Agent Bottom Sheet */}
       <AiAskSheet
         open={aiOpen}
-        onClose={() => setAiOpen(false)}
+        minimized={aiMinimized}
+        onToggleMinimize={() => setAiMinimized((prev) => !prev)}
+        onClose={() => {
+          if (aiRunning) {
+            setAiMinimized(true);
+          } else {
+            setAiOpen(false);
+          }
+        }}
         aiConfig={aiConfig}
         selectedLabel={
           selectionInfo.selectedGroupId
@@ -1748,9 +1969,21 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               : null
         }
         messages={aiMessages}
-        loading={aiLoading}
+        checklist={aiChecklist}
+        running={aiRunning}
+        statusText={aiStatusText}
+        requestsUsed={aiRequestsUsed}
+        awaitingPlan={aiAwaitingPlan}
+        awaitingStep={aiAwaitingStep}
+        awaitingQuestion={aiAwaitingQuestion}
+        canContinue={aiCanContinue}
         onSend={handleSendAi}
-        onRetry={handleRetryAi}
+        onAnswerQuestion={handleAnswerQuestion}
+        onApprovePlan={handleApprovePlan}
+        onRunStep={handleRunStep}
+        onSkipStep={handleSkipStep}
+        onContinue={handleContinueAi}
+        onStop={handleStopAi}
       />
 
       {/* Add 3D Text Sheet */}

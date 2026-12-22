@@ -11,6 +11,10 @@ import {
   KeyRound,
   Loader2,
   Magnet,
+  Minus,
+  Plus,
+  ScanEye,
+  Sparkles,
   Sun,
   Trash2,
 } from 'lucide-react';
@@ -23,7 +27,10 @@ import {
   saveStudioSettings,
 } from '@/lib/settings';
 import {
+  AgentMode,
   DEFAULT_AI_CONFIG,
+  MAX_MAX_REQUESTS,
+  MIN_MAX_REQUESTS,
   StoredAiConfig,
   clearAiConfig,
   loadAiConfig,
@@ -134,6 +141,7 @@ export default function SettingsPage() {
     }
     const changed = trimmed !== aiConfig.apiKey;
     const next: StoredAiConfig = {
+      ...aiConfig,
       apiKey: trimmed,
       models: changed ? [] : aiConfig.models,
       selectedModel: changed ? '' : aiConfig.selectedModel,
@@ -162,12 +170,14 @@ export default function SettingsPage() {
     setStatusMessage(null);
     try {
       const models = await fetchAvailableModels(keyToTest);
+      const current = getClientAiSnapshot();
       const keepCurrent =
-        aiConfig.selectedModel &&
-        models.some((m) => m.id === aiConfig.selectedModel);
-      const chosenModel = keepCurrent ? aiConfig.selectedModel : models[0].id;
+        current.selectedModel &&
+        models.some((m) => m.id === current.selectedModel);
+      const chosenModel = keepCurrent ? current.selectedModel : models[0].id;
 
       updateStoredAi({
+        ...current,
         apiKey: keyToTest,
         models,
         selectedModel: chosenModel,
@@ -190,11 +200,17 @@ export default function SettingsPage() {
     } finally {
       setTesting(false);
     }
-  }, [visibleKey, aiConfig.selectedModel]);
+  }, [visibleKey]);
 
   const handleRemoveKey = useCallback(() => {
-    cachedAi = DEFAULT_AI_CONFIG;
+    const current = getClientAiSnapshot();
     clearAiConfig();
+    cachedAi = {
+      ...DEFAULT_AI_CONFIG,
+      agentMode: current.agentMode,
+      selfCheckEnabled: current.selfCheckEnabled,
+      maxRequestsPerTask: current.maxRequestsPerTask,
+    };
     aiListeners.forEach((fn) => fn());
     setKeyDraft('');
     setShowKey(false);
@@ -203,6 +219,16 @@ export default function SettingsPage() {
       text: 'API key and saved models removed from this browser.',
     });
   }, []);
+
+  const updateAiPrefs = useCallback(
+    (patch: Partial<Pick<StoredAiConfig, 'agentMode' | 'selfCheckEnabled' | 'maxRequestsPerTask'>>) => {
+      updateStoredAi({
+        ...getClientAiSnapshot(),
+        ...patch,
+      });
+    },
+    [],
+  );
 
   const handleSelectModel = useCallback(
     (modelId: string) => {
@@ -410,6 +436,126 @@ export default function SettingsPage() {
                     </select>
                   </div>
                 )}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* How AI works */}
+        <section
+          className="border-b border-slate-200 py-8"
+          aria-labelledby="how-ai-works-title"
+        >
+          <div className="flex items-start gap-3">
+            <div className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
+              <Sparkles className="h-5 w-5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <h2 id="how-ai-works-title" className="text-base font-semibold text-slate-900">
+                How AI works
+              </h2>
+              <p className="mt-1 text-sm leading-relaxed text-slate-600">
+                Choose how the AI Agent builds scenes for you.
+              </p>
+
+              <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                {(
+                  [
+                    {
+                      id: 'flow' as AgentMode,
+                      title: 'Flow',
+                      desc: 'Runs straight through and reports choices at the end.',
+                    },
+                    {
+                      id: 'guide' as AgentMode,
+                      title: 'Guide',
+                      desc: 'Shows the plan first, then runs after you approve.',
+                    },
+                    {
+                      id: 'step' as AgentMode,
+                      title: 'Step',
+                      desc: 'Asks before running every tool step.',
+                    },
+                  ] as const
+                ).map((mode) => {
+                  const selected = aiConfig.agentMode === mode.id;
+                  return (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      onClick={() => updateAiPrefs({ agentMode: mode.id })}
+                      className={`flex min-h-[88px] flex-col items-start rounded-2xl border p-3.5 text-left transition-colors cursor-pointer ${
+                        selected
+                          ? 'border-blue-600 bg-blue-50 text-blue-900 ring-1 ring-inset ring-blue-200'
+                          : 'border-slate-200 bg-white text-slate-800 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span className="text-sm font-semibold">{mode.title}</span>
+                      <span className="mt-1 text-xs leading-relaxed text-slate-600">
+                        {mode.desc}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="mt-4 divide-y divide-slate-100 rounded-2xl border border-slate-200 bg-white">
+                <ToggleRow
+                  icon={<ScanEye className="h-5 w-5 text-blue-600" />}
+                  title="Self-check after building"
+                  description="Takes front, side, and top views to fix floating or misaligned parts (max 2 rounds)."
+                  checked={aiConfig.selfCheckEnabled}
+                  onChange={(value) => updateAiPrefs({ selfCheckEnabled: value })}
+                />
+
+                <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-4 sm:px-5">
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-slate-900">
+                      Max model requests per task
+                    </p>
+                    <p className="mt-0.5 text-sm text-slate-600">
+                      Limits API usage per agent run (default 15).
+                    </p>
+                  </div>
+
+                  <div className="inline-flex h-11 items-center rounded-xl border border-slate-200 bg-slate-50 px-1">
+                    <button
+                      type="button"
+                      disabled={aiConfig.maxRequestsPerTask <= MIN_MAX_REQUESTS}
+                      onClick={() =>
+                        updateAiPrefs({
+                          maxRequestsPerTask: Math.max(
+                            MIN_MAX_REQUESTS,
+                            aiConfig.maxRequestsPerTask - 1,
+                          ),
+                        })
+                      }
+                      aria-label="Decrease max requests"
+                      className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-700 hover:bg-white disabled:opacity-30 cursor-pointer"
+                    >
+                      <Minus className="h-4 w-4" />
+                    </button>
+                    <span className="w-10 text-center text-sm font-semibold text-slate-900 tabular-nums">
+                      {aiConfig.maxRequestsPerTask}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={aiConfig.maxRequestsPerTask >= MAX_MAX_REQUESTS}
+                      onClick={() =>
+                        updateAiPrefs({
+                          maxRequestsPerTask: Math.min(
+                            MAX_MAX_REQUESTS,
+                            aiConfig.maxRequestsPerTask + 1,
+                          ),
+                        })
+                      }
+                      aria-label="Increase max requests"
+                      className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-700 hover:bg-white disabled:opacity-30 cursor-pointer"
+                    >
+                      <Plus className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

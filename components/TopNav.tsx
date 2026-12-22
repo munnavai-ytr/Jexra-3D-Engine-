@@ -22,7 +22,7 @@ export function TopNav({ onNewProject, creating = false }: TopNavProps) {
           ShapeBox
         </Link>
 
-        <nav className="flex items-center gap-5 text-sm font-medium sm:gap-7">
+        <nav className="flex items-center gap-4 text-sm font-medium sm:gap-7">
           <Link
             href="/"
             className={`whitespace-nowrap shrink-0 py-2 transition-colors focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-600 ${
@@ -32,6 +32,16 @@ export function TopNav({ onNewProject, creating = false }: TopNavProps) {
             }`}
           >
             Home
+          </Link>
+          <Link
+            href="/wishlist"
+            className={`whitespace-nowrap shrink-0 py-2 transition-colors focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-600 ${
+              pathname === '/wishlist'
+                ? 'text-blue-600'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Wishlist
           </Link>
           <Link
             href="/settings"
