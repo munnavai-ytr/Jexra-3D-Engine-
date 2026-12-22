@@ -5,28 +5,58 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { SceneObject, SceneObjectType, StudioSettings, TransformMode, Vec3Tuple } from '@/types/scene';
-import { roundVec3 } from '@/lib/scene-helpers';
+import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+import {
+  PrimitiveShapeType,
+  SceneObject,
+  StudioSettings,
+  TransformMode,
+  Vec3Tuple,
+} from '@/types/scene';
+import { getAsset } from '@/lib/db';
+import { hasBanglaText, isPrimitiveType, roundVec3 } from '@/lib/scene-helpers';
+import {
+  buildBanglaTextSignGroup,
+  buildEnglishTextGroup,
+  buildGlbModelGroup,
+  buildImagePlateGroup,
+  buildSvgLogoGroup,
+  disposeObjectSubtree,
+  tagObjectSubtree,
+} from '@/lib/custom-objects';
+
+export interface TransformUpdateItem {
+  id: string;
+  position: Vec3Tuple;
+  rotation: Vec3Tuple;
+  scale: Vec3Tuple;
+}
 
 export interface SceneCanvasHandle {
   resetCamera: () => void;
   captureThumbnail: () => string | null;
+  exportPng: (fileName: string) => void;
+  exportGlb: (fileName: string) => Promise<void>;
 }
 
 interface SceneCanvasProps {
   objects: SceneObject[];
-  selectedId: string | null;
+  selectedIds: string[];
   transformMode: TransformMode | null;
   settings: StudioSettings;
   onSelectObject: (id: string | null) => void;
-  onTransformCommit: (id: string, patch: { position: Vec3Tuple; rotation: Vec3Tuple; scale: Vec3Tuple }) => void;
+  onTransformCommit: (updates: TransformUpdateItem[]) => void;
 }
 
 const DEFAULT_CAM_POS = new THREE.Vector3(6.2, 5.2, 7.2);
 const DEFAULT_CAM_TARGET = new THREE.Vector3(0, 0.5, 0);
 const _tmpVec = new THREE.Vector3();
+const _tmpBox = new THREE.Box3();
+const _tmpSize = new THREE.Vector3();
+const _tmpCenter = new THREE.Vector3();
+const _tmpUnion = new THREE.Box3();
 
-function createGeometryForType(type: SceneObjectType): THREE.BufferGeometry {
+function createGeometryForPrimitive(type: PrimitiveShapeType): THREE.BufferGeometry {
   switch (type) {
     case 'cube':
       return new THREE.BoxGeometry(1, 1, 1);
@@ -41,12 +71,45 @@ function createGeometryForType(type: SceneObjectType): THREE.BufferGeometry {
   }
 }
 
-function createMaterialForObject(object: SceneObject): THREE.MeshStandardMaterial {
-  return new THREE.MeshStandardMaterial({
-    color: new THREE.Color(object.color),
+function createPrimitiveMesh(item: SceneObject): THREE.Mesh {
+  const geo = createGeometryForPrimitive(item.type as PrimitiveShapeType);
+  const mat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(item.color),
     roughness: 0.42,
     metalness: 0.08,
-    side: object.type === 'plane' ? THREE.DoubleSide : THREE.FrontSide,
+    side: item.type === 'plane' ? THREE.DoubleSide : THREE.FrontSide,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.userData.colorable = true;
+  tagObjectSubtree(mesh, item.id, item.type !== 'plane');
+  return mesh;
+}
+
+function getBuildSignature(item: SceneObject): string {
+  if (isPrimitiveType(item.type)) return `prim:${item.type}`;
+  if (item.type === 'text') {
+    const bangla = Boolean(item.isBangla || (item.text && hasBanglaText(item.text)));
+    // Bangla sign color is baked into its canvas texture; English text color updates live
+    return `text:${bangla ? 'bn' : 'en'}:${item.text ?? ''}:${item.textSize ?? 0.8}:${item.textDepth ?? 0.2}:${bangla ? item.color : ''}`;
+  }
+  if (item.type === 'svg') {
+    return `svg:${item.assetId ?? ''}:${item.extrudeDepth ?? 0.25}`;
+  }
+  if (item.type === 'image') {
+    return `image:${item.assetId ?? ''}`;
+  }
+  return `glb:${item.assetId ?? ''}`;
+}
+
+function applyColorToObject(root: THREE.Object3D, hex: string) {
+  const desired = new THREE.Color(hex).getHex();
+  root.traverse((node) => {
+    const mesh = node as THREE.Mesh;
+    if (!mesh.isMesh || !mesh.userData.colorable) return;
+    const mat = mesh.material as THREE.MeshStandardMaterial;
+    if (mat && mat.color && mat.color.getHex() !== desired) {
+      mat.color.setHex(desired);
+    }
   });
 }
 
@@ -62,26 +125,36 @@ function detectSoftwareGl(): boolean {
   return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
 }
 
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
   function SceneCanvas(
-    { objects, selectedId, transformMode, settings, onSelectObject, onTransformCommit },
+    { objects, selectedIds, transformMode, settings, onSelectObject, onTransformCommit },
     ref,
   ) {
     const containerRef = useRef<HTMLDivElement>(null);
     const [contextLost, setContextLost] = useState(false);
 
-    // Latest callbacks/props stored in refs so WebGL scene never tears down on React state changes
     const onSelectRef = useRef(onSelectObject);
     const onCommitRef = useRef(onTransformCommit);
     const objectsRef = useRef(objects);
-    const selectedIdRef = useRef(selectedId);
+    const selectedIdsRef = useRef(selectedIds);
     const transformModeRef = useRef(transformMode);
     const settingsRef = useRef(settings);
 
     onSelectRef.current = onSelectObject;
     onCommitRef.current = onTransformCommit;
     objectsRef.current = objects;
-    selectedIdRef.current = selectedId;
+    selectedIdsRef.current = selectedIds;
     transformModeRef.current = transformMode;
     settingsRef.current = settings;
 
@@ -91,14 +164,19 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       syncSettings: () => void;
       resetCamera: () => void;
       captureThumbnail: () => string | null;
+      exportPng: (fileName: string) => void;
+      exportGlb: (fileName: string) => Promise<void>;
     } | null>(null);
 
     useImperativeHandle(ref, () => ({
       resetCamera: () => apiRef.current?.resetCamera(),
       captureThumbnail: () => apiRef.current?.captureThumbnail() ?? null,
+      exportPng: (fileName: string) => apiRef.current?.exportPng(fileName),
+      exportGlb: async (fileName: string) => {
+        if (apiRef.current) await apiRef.current.exportGlb(fileName);
+      },
     }));
 
-    // Initialize Three.js scene exactly once
     useEffect(() => {
       const container = containerRef.current;
       if (!container) return;
@@ -106,8 +184,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       const isSoftwareGl = detectSoftwareGl();
 
       const scene = new THREE.Scene();
-      const bgColor = new THREE.Color('#f4f6f9');
-      scene.background = bgColor;
+      const studioBgColor = new THREE.Color('#f4f6f9');
+      scene.background = studioBgColor;
       scene.fog = new THREE.Fog('#f4f6f9', 20, 52);
 
       const width = container.clientWidth || window.innerWidth;
@@ -133,6 +211,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       renderer.domElement.style.height = '100%';
       renderer.domElement.style.touchAction = 'none';
       container.appendChild(renderer.domElement);
+
+      const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
 
       // Studio PBR Environment reflection
       const pmremGenerator = new THREE.PMREMGenerator(renderer);
@@ -164,11 +244,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       rimLight.position.set(-7, 6, -8);
       scene.add(rimLight);
 
-      // Subtle shadow-receiving floor plane slightly beneath grid to avoid Z-fighting
+      // Subtle shadow-receiving floor plane
       const floorGeo = new THREE.PlaneGeometry(80, 80);
-      const floorMat = new THREE.ShadowMaterial({
-        opacity: 0.14,
-      });
+      const floorMat = new THREE.ShadowMaterial({ opacity: 0.14 });
       const floorMesh = new THREE.Mesh(floorGeo, floorMat);
       floorMesh.rotation.x = -Math.PI / 2;
       floorMesh.position.y = -0.002;
@@ -192,7 +270,6 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       gridHelper.visible = settingsRef.current.showGrid;
       scene.add(gridHelper);
 
-      // Subtle X and Z origin lines
       const originGroup = new THREE.Group();
       const xMat = new THREE.LineBasicMaterial({ color: '#93c5fd', transparent: true, opacity: 0.85 });
       const zMat = new THREE.LineBasicMaterial({ color: '#60a5fa', transparent: true, opacity: 0.85 });
@@ -209,14 +286,14 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       originGroup.visible = settingsRef.current.showGrid;
       scene.add(originGroup);
 
-      // OrbitControls: one finger rotates, pinch zooms + pans
+      // OrbitControls
       const orbitControls = new OrbitControls(camera, renderer.domElement);
       orbitControls.enableDamping = !isSoftwareGl;
       orbitControls.dampingFactor = 0.07;
       orbitControls.enablePan = true;
       orbitControls.maxPolarAngle = Math.PI / 2 - 0.015;
       orbitControls.minDistance = 1.8;
-      orbitControls.maxDistance = 32;
+      orbitControls.maxDistance = 36;
       orbitControls.target.copy(DEFAULT_CAM_TARGET);
       orbitControls.touches = {
         ONE: THREE.TOUCH.ROTATE,
@@ -224,25 +301,32 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       };
       orbitControls.update();
 
-      // TransformControls gizmo (Three.js 0.188 uses getHelper())
+      // TransformControls gizmo
       const transformControls = new TransformControls(camera, renderer.domElement);
       transformControls.setSize(1.05);
       const transformHelper = transformControls.getHelper();
       scene.add(transformHelper);
 
+      // Shared pivot group used when transforming 2+ grouped objects together
+      const groupPivot = new THREE.Group();
+      groupPivot.name = '__group_pivot';
+      scene.add(groupPivot);
+      let activePivotIds: string[] = [];
+
       // Selection highlight box in primary blue accent
-      const selectionBox = new THREE.BoxHelper(new THREE.Mesh(), '#2563eb');
+      const selectionBox = new THREE.Box3Helper(new THREE.Box3(), new THREE.Color('#2563eb'));
       selectionBox.visible = false;
       (selectionBox.material as THREE.LineBasicMaterial).depthTest = false;
       selectionBox.renderOrder = 999;
       scene.add(selectionBox);
 
-      // Map of scene JSON object id -> Three.js Mesh
-      const meshMap = new Map<string, THREE.Mesh>();
+      // Map of SceneObject id -> Object3D root + build signature
+      const objectMap = new Map<string, THREE.Object3D>();
+      const signatureMap = new Map<string, string>();
+      const loadingSignatureMap = new Map<string, string>();
       const raycaster = new THREE.Raycaster();
       const pointerNDC = new THREE.Vector2();
 
-      // Render-on-demand scheduler (with software-WebGL fenceSync pacing)
       let frameId = 0;
       let renderBusy = false;
       let renderDirty = false;
@@ -251,6 +335,43 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       let isGizmoDragging = false;
       let gizmoJustEndedAt = 0;
       let lastResetTime = performance.now();
+
+      function releaseGroupPivotToScene() {
+        if (activePivotIds.length === 0) return;
+        for (const id of activePivotIds) {
+          const obj = objectMap.get(id);
+          if (obj && obj.parent === groupPivot) {
+            scene.attach(obj);
+          }
+        }
+        activePivotIds = [];
+      }
+
+      function updateSelectionBounds() {
+        const ids = selectedIdsRef.current;
+        if (ids.length === 0) {
+          selectionBox.visible = false;
+          return;
+        }
+        _tmpUnion.makeEmpty();
+        let anyFound = false;
+        for (const id of ids) {
+          const obj = objectMap.get(id);
+          if (!obj) continue;
+          obj.updateMatrixWorld(true);
+          _tmpBox.setFromObject(obj);
+          if (!_tmpBox.isEmpty()) {
+            _tmpUnion.union(_tmpBox);
+            anyFound = true;
+          }
+        }
+        if (anyFound) {
+          selectionBox.box.copy(_tmpUnion);
+          selectionBox.visible = true;
+        } else {
+          selectionBox.visible = false;
+        }
+      }
 
       function afterDraw(cb: () => void) {
         const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -317,12 +438,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           }
 
           orbitControls.update();
-          if (selectionBox.visible && selectedIdRef.current) {
-            const activeMesh = meshMap.get(selectedIdRef.current);
-            if (activeMesh) {
-              activeMesh.updateMatrixWorld(true);
-              selectionBox.update();
-            }
+          if (selectionBox.visible) {
+            updateSelectionBounds();
           }
 
           renderer.render(scene, camera);
@@ -339,61 +456,154 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         });
       }
 
-      // Sync JSON array -> Three.js scene meshes
+      async function buildAndMountAsync(item: SceneObject, signature: string) {
+        try {
+          let built: { group: THREE.Group; height: number } | null = null;
+
+          if (item.type === 'text') {
+            const bangla = Boolean(item.isBangla || (item.text && hasBanglaText(item.text)));
+            if (bangla) {
+              built = buildBanglaTextSignGroup(item, maxAnisotropy);
+            } else {
+              built = await buildEnglishTextGroup(item);
+            }
+          } else if (item.type === 'svg' && item.assetId) {
+            const asset = await getAsset(item.assetId);
+            if (asset && typeof asset.data === 'string') {
+              built = buildSvgLogoGroup(item, asset.data);
+            }
+          } else if (item.type === 'image' && item.assetId) {
+            const asset = await getAsset(item.assetId);
+            if (asset) {
+              built = await buildImagePlateGroup(item, asset, maxAnisotropy);
+            }
+          } else if (item.type === 'glb' && item.assetId) {
+            const asset = await getAsset(item.assetId);
+            if (asset && asset.data instanceof ArrayBuffer) {
+              built = await buildGlbModelGroup(item, asset.data);
+            }
+          }
+
+          if (disposed || !built) return;
+
+          // Verify this build is still the latest requested signature for this object
+          if (loadingSignatureMap.get(item.id) !== signature) {
+            disposeObjectSubtree(built.group);
+            return;
+          }
+
+          const latestItem = objectsRef.current.find((o) => o.id === item.id);
+          if (!latestItem) {
+            disposeObjectSubtree(built.group);
+            return;
+          }
+
+          // Remove any previous version cleanly
+          const existing = objectMap.get(item.id);
+          if (existing) {
+            if (transformControls.object === existing) {
+              transformControls.detach();
+            }
+            if (existing.parent) existing.parent.remove(existing);
+            disposeObjectSubtree(existing);
+          }
+
+          built.group.position.set(
+            latestItem.position[0],
+            latestItem.position[1],
+            latestItem.position[2],
+          );
+          built.group.rotation.set(
+            latestItem.rotation[0],
+            latestItem.rotation[1],
+            latestItem.rotation[2],
+          );
+          built.group.scale.set(
+            latestItem.scale[0],
+            latestItem.scale[1],
+            latestItem.scale[2],
+          );
+          if (latestItem.type === 'svg' || latestItem.type === 'text') {
+            const isBn = Boolean(latestItem.isBangla || (latestItem.text && hasBanglaText(latestItem.text)));
+            if (!isBn) {
+              applyColorToObject(built.group, latestItem.color);
+            }
+          }
+
+          scene.add(built.group);
+          objectMap.set(item.id, built.group);
+          signatureMap.set(item.id, signature);
+          loadingSignatureMap.delete(item.id);
+
+          syncSelection();
+          requestRender();
+        } catch {
+          loadingSignatureMap.delete(item.id);
+        }
+      }
+
       function syncObjects() {
+        if (!isGizmoDragging) {
+          releaseGroupPivotToScene();
+        }
+
         const list = objectsRef.current;
         const aliveIds = new Set<string>();
+        const activeSet = new Set(selectedIdsRef.current);
 
         for (const item of list) {
           aliveIds.add(item.id);
-          let mesh = meshMap.get(item.id);
+          const signature = getBuildSignature(item);
+          const existing = objectMap.get(item.id);
+          const currentSig = signatureMap.get(item.id);
 
-          if (!mesh || mesh.userData.type !== item.type) {
-            if (mesh) {
-              if (transformControls.object === mesh) {
-                transformControls.detach();
+          if (isPrimitiveType(item.type)) {
+            if (!existing || currentSig !== signature) {
+              if (existing) {
+                if (transformControls.object === existing) transformControls.detach();
+                if (existing.parent) existing.parent.remove(existing);
+                disposeObjectSubtree(existing);
               }
-              scene.remove(mesh);
-              mesh.geometry.dispose();
-              (mesh.material as THREE.Material).dispose();
-              meshMap.delete(item.id);
+              const mesh = createPrimitiveMesh(item);
+              scene.add(mesh);
+              objectMap.set(item.id, mesh);
+              signatureMap.set(item.id, signature);
             }
-
-            const geometry = createGeometryForType(item.type);
-            const material = createMaterialForObject(item);
-            mesh = new THREE.Mesh(geometry, material);
-            mesh.userData.id = item.id;
-            mesh.userData.type = item.type;
-            mesh.castShadow = item.type !== 'plane';
-            mesh.receiveShadow = true;
-            scene.add(mesh);
-            meshMap.set(item.id, mesh);
+          } else {
+            if (!existing || currentSig !== signature) {
+              if (loadingSignatureMap.get(item.id) !== signature) {
+                loadingSignatureMap.set(item.id, signature);
+                void buildAndMountAsync(item, signature);
+              }
+              if (!existing) continue;
+            }
           }
 
-          // Don't fight an active gizmo drag on the currently dragged object
-          if (!isGizmoDragging || mesh.userData.id !== selectedIdRef.current) {
-            mesh.position.set(item.position[0], item.position[1], item.position[2]);
-            mesh.rotation.set(item.rotation[0], item.rotation[1], item.rotation[2]);
-            mesh.scale.set(item.scale[0], item.scale[1], item.scale[2]);
+          const liveObj = objectMap.get(item.id);
+          if (!liveObj) continue;
+
+          if (!isGizmoDragging || !activeSet.has(item.id)) {
+            liveObj.position.set(item.position[0], item.position[1], item.position[2]);
+            liveObj.rotation.set(item.rotation[0], item.rotation[1], item.rotation[2]);
+            liveObj.scale.set(item.scale[0], item.scale[1], item.scale[2]);
           }
 
-          const mat = mesh.material as THREE.MeshStandardMaterial;
-          const desiredHex = new THREE.Color(item.color).getHex();
-          if (mat.color.getHex() !== desiredHex) {
-            mat.color.setHex(desiredHex);
+          if (isPrimitiveType(item.type) || item.type === 'svg' || (item.type === 'text' && !item.isBangla && !(item.text && hasBanglaText(item.text)))) {
+            applyColorToObject(liveObj, item.color);
           }
         }
 
-        // Remove meshes no longer in the JSON array
-        for (const [id, mesh] of Array.from(meshMap.entries())) {
+        // Remove deleted objects cleanly
+        for (const [id, obj] of Array.from(objectMap.entries())) {
           if (!aliveIds.has(id)) {
-            if (transformControls.object === mesh) {
+            if (transformControls.object === obj) {
               transformControls.detach();
             }
-            scene.remove(mesh);
-            mesh.geometry.dispose();
-            (mesh.material as THREE.Material).dispose();
-            meshMap.delete(id);
+            if (obj.parent) obj.parent.remove(obj);
+            disposeObjectSubtree(obj);
+            objectMap.delete(id);
+            signatureMap.delete(id);
+            loadingSignatureMap.delete(id);
           }
         }
 
@@ -402,27 +612,61 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       }
 
       function syncSelection() {
-        const activeId = selectedIdRef.current;
-        const mode = transformModeRef.current;
-        const mesh = activeId ? meshMap.get(activeId) : undefined;
+        if (isGizmoDragging) {
+          updateSelectionBounds();
+          requestRender();
+          return;
+        }
 
-        if (mesh) {
-          selectionBox.setFromObject(mesh);
-          selectionBox.visible = true;
-          if (mode) {
-            transformControls.setMode(mode);
-            if (transformControls.object !== mesh) {
-              transformControls.attach(mesh);
-            }
-            transformHelper.visible = true;
-          } else {
-            transformControls.detach();
-            transformHelper.visible = false;
-          }
-        } else {
+        releaseGroupPivotToScene();
+
+        const ids = selectedIdsRef.current.filter((id) => objectMap.has(id));
+        const mode = transformModeRef.current;
+
+        if (ids.length === 0) {
           selectionBox.visible = false;
           transformControls.detach();
           transformHelper.visible = false;
+          requestRender();
+          return;
+        }
+
+        updateSelectionBounds();
+
+        if (!mode) {
+          transformControls.detach();
+          transformHelper.visible = false;
+          requestRender();
+          return;
+        }
+
+        if (ids.length === 1) {
+          const singleObj = objectMap.get(ids[0])!;
+          transformControls.setMode(mode);
+          if (transformControls.object !== singleObj) {
+            transformControls.attach(singleObj);
+          }
+          transformHelper.visible = true;
+        } else {
+          // Multi-object group transform pivot centered on group bounds
+          _tmpUnion.makeEmpty();
+          for (const id of ids) {
+            const o = objectMap.get(id)!;
+            o.updateMatrixWorld(true);
+            _tmpBox.setFromObject(o);
+            if (!_tmpBox.isEmpty()) _tmpUnion.union(_tmpBox);
+          }
+          _tmpUnion.getCenter(_tmpCenter);
+          if (_tmpUnion.isEmpty()) _tmpCenter.set(0, 0.5, 0);
+
+          groupPivot.position.copy(_tmpCenter);
+          groupPivot.rotation.set(0, 0, 0);
+          groupPivot.scale.set(1, 1, 1);
+          groupPivot.updateMatrixWorld(true);
+
+          transformControls.setMode(mode);
+          transformControls.attach(groupPivot);
+          transformHelper.visible = true;
         }
 
         requestRender();
@@ -462,7 +706,6 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           selectionBox.visible = false;
           transformHelper.visible = false;
 
-          // Explicit synchronous render immediately before reading canvas pixels
           renderer.render(scene, camera);
           const dataUrl = renderer.domElement.toDataURL('image/jpeg', 0.72);
 
@@ -475,18 +718,96 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
       }
 
+      function exportPng(fileName: string) {
+        try {
+          const prevBoxVis = selectionBox.visible;
+          const prevGizmoVis = transformHelper.visible;
+          const prevGridVis = gridHelper.visible;
+          const prevOriginVis = originGroup.visible;
+          const prevFloorVis = floorMesh.visible;
+          const prevBg = scene.background;
+          const prevFog = scene.fog;
+
+          selectionBox.visible = false;
+          transformHelper.visible = false;
+          gridHelper.visible = false;
+          originGroup.visible = false;
+          floorMesh.visible = false;
+          scene.background = new THREE.Color('#ffffff');
+          scene.fog = null;
+
+          renderer.render(scene, camera);
+          const dataUrl = renderer.domElement.toDataURL('image/png');
+
+          selectionBox.visible = prevBoxVis;
+          transformHelper.visible = prevGizmoVis;
+          gridHelper.visible = prevGridVis;
+          originGroup.visible = prevOriginVis;
+          floorMesh.visible = prevFloorVis;
+          scene.background = prevBg;
+          scene.fog = prevFog;
+          requestRender();
+
+          const link = document.createElement('a');
+          link.href = dataUrl;
+          link.download = fileName.endsWith('.png') ? fileName : `${fileName}.png`;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+        } catch {
+          // Ignore export errors gracefully
+        }
+      }
+
+      function exportGlb(fileName: string): Promise<void> {
+        return new Promise((resolve, reject) => {
+          releaseGroupPivotToScene();
+          const exportRoot = new THREE.Group();
+          exportRoot.name = 'ShapeBoxScene';
+
+          for (const [id, obj] of objectMap.entries()) {
+            const clone = obj.clone(true);
+            clone.name = id;
+            exportRoot.add(clone);
+          }
+
+          const exporter = new GLTFExporter();
+          exporter.parse(
+            exportRoot,
+            (result) => {
+              if (result instanceof ArrayBuffer) {
+                const blob = new Blob([result], { type: 'model/gltf-binary' });
+                triggerBlobDownload(
+                  blob,
+                  fileName.endsWith('.glb') ? fileName : `${fileName}.glb`,
+                );
+              } else {
+                const blob = new Blob([JSON.stringify(result)], {
+                  type: 'application/json',
+                });
+                triggerBlobDownload(blob, `${fileName}.gltf`);
+              }
+              resolve();
+            },
+            (err) => {
+              reject(err instanceof Error ? err : new Error('GLB export failed.'));
+            },
+            { binary: true },
+          );
+        });
+      }
+
       apiRef.current = {
         syncObjects,
         syncSelection,
         syncSettings,
         resetCamera,
         captureThumbnail,
+        exportPng,
+        exportGlb,
       };
 
-      // Wire OrbitControls and TransformControls events
-      const handleOrbitChange = () => {
-        requestRender();
-      };
+      const handleOrbitChange = () => requestRender();
       const handleOrbitStart = () => {
         resettingCamera = false;
       };
@@ -494,17 +815,14 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       orbitControls.addEventListener('start', handleOrbitStart);
 
       const handleTransformChange = () => {
-        if (isGizmoDragging && selectedIdRef.current) {
-          const mesh = meshMap.get(selectedIdRef.current);
-          if (mesh) {
-            // Keep objects clamped to sane minimum scale so they don't collapse to 0
-            if (transformControls.getMode() === 'scale') {
-              mesh.scale.x = Math.max(0.1, mesh.scale.x);
-              mesh.scale.y = Math.max(0.1, mesh.scale.y);
-              mesh.scale.z = Math.max(0.1, mesh.scale.z);
-            }
-            selectionBox.update();
+        if (isGizmoDragging) {
+          if (transformControls.getMode() === 'scale' && transformControls.object) {
+            const target = transformControls.object;
+            target.scale.x = Math.max(0.05, target.scale.x);
+            target.scale.y = Math.max(0.05, target.scale.y);
+            target.scale.z = Math.max(0.05, target.scale.z);
           }
+          updateSelectionBounds();
         }
         requestRender();
       };
@@ -514,35 +832,89 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         isGizmoDragging = dragging;
         orbitControls.enabled = !dragging;
 
-        if (!dragging) {
-          gizmoJustEndedAt = performance.now();
-          const activeId = selectedIdRef.current;
-          if (activeId) {
-            const mesh = meshMap.get(activeId);
-            if (mesh) {
-              _tmpVec.copy(mesh.position);
-              const nextPosition = roundVec3([_tmpVec.x, _tmpVec.y, _tmpVec.z]);
-              const nextRotation = roundVec3([mesh.rotation.x, mesh.rotation.y, mesh.rotation.z], 4);
-              const nextScale = roundVec3([
-                Math.max(0.1, mesh.scale.x),
-                Math.max(0.1, mesh.scale.y),
-                Math.max(0.1, mesh.scale.z),
-              ]);
-              onCommitRef.current(activeId, {
-                position: nextPosition,
-                rotation: nextRotation,
-                scale: nextScale,
-              });
+        const ids = selectedIdsRef.current.filter((id) => objectMap.has(id));
+
+        if (dragging) {
+          // When starting a group drag, attach all group members to the pivot
+          if (ids.length > 1 && transformControls.object === groupPivot) {
+            activePivotIds = [...ids];
+            groupPivot.updateMatrixWorld(true);
+            for (const id of activePivotIds) {
+              const obj = objectMap.get(id)!;
+              groupPivot.attach(obj);
             }
           }
+          requestRender();
+          return;
         }
+
+        gizmoJustEndedAt = performance.now();
+        const updates: TransformUpdateItem[] = [];
+
+        if (activePivotIds.length > 0) {
+          const movedIds = [...activePivotIds];
+          releaseGroupPivotToScene();
+          for (const id of movedIds) {
+            const obj = objectMap.get(id);
+            if (!obj) continue;
+            _tmpVec.copy(obj.position);
+            updates.push({
+              id,
+              position: roundVec3([_tmpVec.x, _tmpVec.y, _tmpVec.z]),
+              rotation: roundVec3([obj.rotation.x, obj.rotation.y, obj.rotation.z], 4),
+              scale: roundVec3([
+                Math.max(0.05, obj.scale.x),
+                Math.max(0.05, obj.scale.y),
+                Math.max(0.05, obj.scale.z),
+              ]),
+            });
+          }
+        } else if (ids.length === 1) {
+          const obj = objectMap.get(ids[0]);
+          if (obj) {
+            _tmpVec.copy(obj.position);
+            updates.push({
+              id: ids[0],
+              position: roundVec3([_tmpVec.x, _tmpVec.y, _tmpVec.z]),
+              rotation: roundVec3([obj.rotation.x, obj.rotation.y, obj.rotation.z], 4),
+              scale: roundVec3([
+                Math.max(0.05, obj.scale.x),
+                Math.max(0.05, obj.scale.y),
+                Math.max(0.05, obj.scale.z),
+              ]),
+            });
+          }
+        }
+
+        if (updates.length > 0) {
+          onCommitRef.current(updates);
+        }
+
+        // Re-center group pivot after drag settles
+        if (ids.length > 1) {
+          _tmpUnion.makeEmpty();
+          for (const id of ids) {
+            const o = objectMap.get(id);
+            if (!o) continue;
+            o.updateMatrixWorld(true);
+            _tmpBox.setFromObject(o);
+            if (!_tmpBox.isEmpty()) _tmpUnion.union(_tmpBox);
+          }
+          _tmpUnion.getCenter(_tmpSize);
+          if (!_tmpUnion.isEmpty()) {
+            groupPivot.position.copy(_tmpSize);
+            groupPivot.rotation.set(0, 0, 0);
+            groupPivot.scale.set(1, 1, 1);
+          }
+        }
+
         requestRender();
       };
 
       transformControls.addEventListener('change', handleTransformChange);
       transformControls.addEventListener('dragging-changed', handleDraggingChanged);
 
-      // Tap-to-select distinguishing quick tap from orbit drag or multi-touch pinch
+      // Tap-to-select (recursive across subtrees for text, svg, image, glb)
       let pointerDownPos: { x: number; y: number; time: number; id: number } | null = null;
       let multiTouchActive = false;
 
@@ -570,7 +942,6 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
         pointerDownPos = null;
 
-        // Ignore if user dragged camera or just finished dragging gizmo
         if (dist > 8 || elapsed > 400 || performance.now() - gizmoJustEndedAt < 180) {
           return;
         }
@@ -580,8 +951,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
 
         raycaster.setFromCamera(pointerNDC, camera);
-        const meshes = Array.from(meshMap.values());
-        const hits = raycaster.intersectObjects(meshes, false);
+        const roots = Array.from(objectMap.values());
+        const hits = raycaster.intersectObjects(roots, true);
 
         if (hits.length > 0) {
           const hitId = hits[0].object.userData.id as string | undefined;
@@ -596,7 +967,6 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       renderer.domElement.addEventListener('pointerdown', handlePointerDown);
       renderer.domElement.addEventListener('pointerup', handlePointerUp);
 
-      // WebGL context loss safety
       const handleContextLost = (e: Event) => {
         e.preventDefault();
         setContextLost(true);
@@ -608,7 +978,6 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       renderer.domElement.addEventListener('webglcontextlost', handleContextLost);
       renderer.domElement.addEventListener('webglcontextrestored', handleContextRestored);
 
-      // Initial sync and optional shader pre-warm
       syncObjects();
       syncSettings();
       if (!isSoftwareGl) {
@@ -616,7 +985,6 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       }
       requestRender();
 
-      // Responsive container resize
       const resizeObserver = new ResizeObserver(() => {
         if (disposed || !container) return;
         const nextW = container.clientWidth || 1;
@@ -633,6 +1001,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         cancelAnimationFrame(frameId);
         window.clearTimeout(frameId);
         resizeObserver.disconnect();
+        releaseGroupPivotToScene();
 
         orbitControls.removeEventListener('change', handleOrbitChange);
         orbitControls.removeEventListener('start', handleOrbitStart);
@@ -648,11 +1017,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         transformControls.dispose();
         orbitControls.dispose();
 
-        for (const mesh of meshMap.values()) {
-          mesh.geometry.dispose();
-          (mesh.material as THREE.Material).dispose();
+        for (const obj of objectMap.values()) {
+          disposeObjectSubtree(obj);
         }
-        meshMap.clear();
+        objectMap.clear();
+        signatureMap.clear();
+        loadingSignatureMap.clear();
 
         floorGeo.dispose();
         floorMat.dispose();
@@ -660,7 +1030,6 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         zGeo.dispose();
         xMat.dispose();
         zMat.dispose();
-        selectionBox.geometry.dispose();
         (selectionBox.material as THREE.Material).dispose();
         gridHelper.geometry.dispose();
         gridMats.forEach((m) => m.dispose());
@@ -674,14 +1043,13 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       };
     }, []);
 
-    // Sync props into the already-mounted Three.js scene
     useEffect(() => {
       apiRef.current?.syncObjects();
     }, [objects]);
 
     useEffect(() => {
       apiRef.current?.syncSelection();
-    }, [selectedId, transformMode]);
+    }, [selectedIds, transformMode]);
 
     useEffect(() => {
       apiRef.current?.syncSettings();

@@ -1,4 +1,8 @@
-export type SceneObjectType = 'cube' | 'sphere' | 'cylinder' | 'cone' | 'plane';
+export type PrimitiveShapeType = 'cube' | 'sphere' | 'cylinder' | 'cone' | 'plane';
+
+export type CustomObjectType = 'text' | 'svg' | 'image' | 'glb';
+
+export type SceneObjectType = PrimitiveShapeType | CustomObjectType;
 
 export type Vec3Tuple = [number, number, number];
 
@@ -6,7 +10,7 @@ export type TransformMode = 'translate' | 'rotate' | 'scale';
 
 /**
  * Clean, AI-ready JSON representation of a 3D object.
- * The Three.js viewport renders strictly from this array.
+ * Old projects containing only primitive fields continue to load cleanly.
  */
 export interface SceneObject {
   id: string;
@@ -17,6 +21,23 @@ export interface SceneObject {
   color: string;
   name?: string;
   groupId?: string;
+  // Optional fields for 3D text, logos, and imported GLB models
+  text?: string;
+  textSize?: number;
+  textDepth?: number;
+  isBangla?: boolean;
+  assetId?: string;
+  extrudeDepth?: number;
+}
+
+export interface SceneAsset {
+  id: string;
+  projectId: string;
+  kind: 'svg' | 'image' | 'glb';
+  name: string;
+  mimeType: string;
+  data: ArrayBuffer | string;
+  createdAt: number;
 }
 
 export interface SceneProject {

@@ -1,4 +1,4 @@
-import { SceneObject, SceneObjectType, Vec3Tuple } from '@/types/scene';
+import { PrimitiveShapeType, SceneObject, SceneObjectType, Vec3Tuple } from '@/types/scene';
 
 export const DEFAULT_COLOR_PALETTE: { label: string; hex: string }[] = [
   { label: 'Blue', hex: '#2563EB' },
@@ -20,7 +20,27 @@ export const SHAPE_LABELS: Record<SceneObjectType, string> = {
   cylinder: 'Cylinder',
   cone: 'Cone',
   plane: 'Plane',
+  text: '3D Text',
+  svg: 'SVG Logo',
+  image: 'Image',
+  glb: 'GLB Model',
 };
+
+export const BANGLA_CHAR_RE = /[\u0980-\u09FF]/;
+
+export function hasBanglaText(text: string): boolean {
+  return BANGLA_CHAR_RE.test(text);
+}
+
+export function isPrimitiveType(type: SceneObjectType): type is PrimitiveShapeType {
+  return (
+    type === 'cube' ||
+    type === 'sphere' ||
+    type === 'cylinder' ||
+    type === 'cone' ||
+    type === 'plane'
+  );
+}
 
 export function createId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -87,7 +107,7 @@ export function findNextSpawnPosition(
 }
 
 export function createSceneObject(
-  type: SceneObjectType,
+  type: PrimitiveShapeType,
   existing: SceneObject[],
   color = '#2563EB',
 ): SceneObject {
@@ -104,30 +124,43 @@ export function createSceneObject(
   };
 }
 
-export function duplicateSceneObject(source: SceneObject): SceneObject {
+export function cloneSceneObject(obj: SceneObject): SceneObject {
   return {
-    id: createId(source.type),
-    type: source.type,
-    position: roundVec3([source.position[0] + 1.2, source.position[1], source.position[2]]),
-    rotation: [...source.rotation] as Vec3Tuple,
-    scale: [...source.scale] as Vec3Tuple,
-    color: source.color,
-    ...(source.name ? { name: `${source.name} copy` } : {}),
-    ...(source.groupId ? { groupId: source.groupId } : {}),
-  };
-}
-
-export function cloneSceneObjects(objects: SceneObject[]): SceneObject[] {
-  return objects.map((obj) => ({
     id: obj.id,
     type: obj.type,
     position: [obj.position[0], obj.position[1], obj.position[2]],
     rotation: [obj.rotation[0], obj.rotation[1], obj.rotation[2]],
     scale: [obj.scale[0], obj.scale[1], obj.scale[2]],
     color: obj.color,
-    ...(obj.name ? { name: obj.name } : {}),
-    ...(obj.groupId ? { groupId: obj.groupId } : {}),
-  }));
+    ...(obj.name !== undefined ? { name: obj.name } : {}),
+    ...(obj.groupId !== undefined ? { groupId: obj.groupId } : {}),
+    ...(obj.text !== undefined ? { text: obj.text } : {}),
+    ...(obj.textSize !== undefined ? { textSize: obj.textSize } : {}),
+    ...(obj.textDepth !== undefined ? { textDepth: obj.textDepth } : {}),
+    ...(obj.isBangla !== undefined ? { isBangla: obj.isBangla } : {}),
+    ...(obj.assetId !== undefined ? { assetId: obj.assetId } : {}),
+    ...(obj.extrudeDepth !== undefined ? { extrudeDepth: obj.extrudeDepth } : {}),
+  };
+}
+
+export function duplicateSceneObject(
+  source: SceneObject,
+  overrideGroupId?: string,
+  offsetX = 1.2,
+): SceneObject {
+  const copy = cloneSceneObject(source);
+  copy.id = createId(source.type);
+  copy.position = roundVec3([source.position[0] + offsetX, source.position[1], source.position[2]]);
+  if (overrideGroupId !== undefined) {
+    copy.groupId = overrideGroupId;
+  } else if (source.name) {
+    copy.name = `${source.name} copy`;
+  }
+  return copy;
+}
+
+export function cloneSceneObjects(objects: SceneObject[]): SceneObject[] {
+  return objects.map(cloneSceneObject);
 }
 
 export function getObjectDisplayName(
@@ -138,6 +171,10 @@ export function getObjectDisplayName(
   if (!target) return 'Object';
   if (target.name && target.name.trim().length > 0) {
     return target.name.trim();
+  }
+  if (target.type === 'text' && target.text) {
+    const trimmed = target.text.trim();
+    return trimmed.length > 22 ? `${trimmed.slice(0, 22)}…` : trimmed;
   }
   const sameType = objects.filter((obj) => obj.type === target.type);
   const index = sameType.findIndex((obj) => obj.id === targetId);
@@ -162,4 +199,22 @@ export function formatRelativeTime(timestamp: number): string {
 
 export function exportSceneJson(objects: SceneObject[]): string {
   return JSON.stringify(objects, null, 2);
+}
+
+/**
+ * Strips heavy internal metadata when sending scene JSON to AI Ask.
+ * AI can see custom object types (text, svg, image, glb) to move/rotate/delete them.
+ */
+export function serializeForAi(objects: SceneObject[]) {
+  return objects.map((obj) => ({
+    id: obj.id,
+    type: obj.type,
+    position: obj.position,
+    rotation: obj.rotation,
+    scale: obj.scale,
+    color: obj.color,
+    ...(obj.name ? { name: obj.name } : {}),
+    ...(obj.groupId ? { groupId: obj.groupId } : {}),
+    ...(obj.type === 'text' && obj.text ? { text: obj.text } : {}),
+  }));
 }

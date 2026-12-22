@@ -1,33 +1,57 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { ArrowLeft, Layers, RotateCcw } from 'lucide-react';
 import {
+  ArrowLeft,
+  Download,
+  FileBox,
+  Image as ImageIcon,
+  Layers,
+  RotateCcw,
+  SlidersHorizontal,
+} from 'lucide-react';
+import {
+  PrimitiveShapeType,
   SceneObject,
-  SceneObjectType,
   SceneProject,
   StudioSettings,
   TransformMode,
-  Vec3Tuple,
 } from '@/types/scene';
-import { getProject, saveProject } from '@/lib/db';
+import {
+  MAX_GLB_BYTES,
+  MAX_IMAGE_BYTES,
+  MAX_SVG_BYTES,
+  getProject,
+  saveAsset,
+  saveProject,
+} from '@/lib/db';
 import { DEFAULT_SETTINGS, loadStudioSettings } from '@/lib/settings';
 import {
   cloneSceneObjects,
   createId,
   createSceneObject,
   duplicateSceneObject,
+  findNextSpawnPosition,
   getObjectDisplayName,
+  isPrimitiveType,
+  serializeForAi,
 } from '@/lib/scene-helpers';
 import { DEFAULT_AI_CONFIG, StoredAiConfig, loadAiConfig } from '@/lib/ai-storage';
 import { GeminiClientError, askGeminiForSceneActions } from '@/lib/gemini-client';
 import { validateAndApplyAiResponse } from '@/lib/ai-actions';
-import { SceneCanvas, SceneCanvasHandle } from '@/components/SceneCanvas';
+import { isValidGlbHeader } from '@/lib/custom-objects';
+import {
+  SceneCanvas,
+  SceneCanvasHandle,
+  TransformUpdateItem,
+} from '@/components/SceneCanvas';
 import { ActivePopover, StudioToolbar } from '@/components/StudioToolbar';
 import { ObjectsSheet } from '@/components/ObjectsSheet';
 import { AiAskSheet, AiChatMessage } from '@/components/AiAskSheet';
+import { AddTextOptions, AddTextSheet } from '@/components/AddTextSheet';
+import { DepthSheet } from '@/components/DepthSheet';
 
 interface StudioWorkspaceProps {
   projectId: string;
@@ -38,6 +62,9 @@ const MAX_HISTORY = 50;
 export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const router = useRouter();
   const canvasRef = useRef<SceneCanvasHandle>(null);
+  const svgInputRef = useRef<HTMLInputElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const glbInputRef = useRef<HTMLInputElement>(null);
 
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
@@ -56,9 +83,21 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const [future, setFuture] = useState<SceneObject[][]>([]);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [editPartMode, setEditPartMode] = useState(false);
   const [transformMode, setTransformMode] = useState<TransformMode>('translate');
   const [activePopover, setActivePopover] = useState<ActivePopover>(null);
   const [objectsOpen, setObjectsOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportingGlb, setExportingGlb] = useState(false);
+
+  const [textSheetOpen, setTextSheetOpen] = useState(false);
+  const [depthTarget, setDepthTarget] = useState<
+    | { kind: 'pending-svg'; name: string; svgText: string }
+    | { kind: 'existing-svg'; id: string; depth: number }
+    | { kind: 'existing-text'; id: string; depth: number }
+    | null
+  >(null);
+
   const [aiOpen, setAiOpen] = useState(false);
   const [aiConfig, setAiConfig] = useState<StoredAiConfig>(DEFAULT_AI_CONFIG);
   const [aiMessages, setAiMessages] = useState<AiChatMessage[]>([]);
@@ -67,11 +106,72 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const [settings, setSettings] = useState<StudioSettings>(DEFAULT_SETTINGS);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [isDirty, setIsDirty] = useState(false);
+  const [notice, setNotice] = useState<{ type: 'error' | 'info'; text: string } | null>(null);
+
   const savedTimerRef = useRef<number | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
   const objectsRef = useRef<SceneObject[]>(objects);
+
   useEffect(() => {
     objectsRef.current = objects;
   }, [objects]);
+
+  const showNotice = useCallback((type: 'error' | 'info', text: string) => {
+    setNotice({ type, text });
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = window.setTimeout(() => {
+      setNotice(null);
+    }, 3600);
+  }, []);
+
+  // Derive active group / single-part selection
+  const selectionInfo = useMemo(() => {
+    if (!selectedId) {
+      return {
+        primary: null as SceneObject | null,
+        selectedIds: [] as string[],
+        selectedGroupId: null as string | null,
+        isGroupedPart: false,
+      };
+    }
+    const primary = objects.find((o) => o.id === selectedId) ?? null;
+    if (!primary) {
+      return {
+        primary: null as SceneObject | null,
+        selectedIds: [] as string[],
+        selectedGroupId: null as string | null,
+        isGroupedPart: false,
+      };
+    }
+    if (primary.groupId && !editPartMode) {
+      const members = objects
+        .filter((o) => o.groupId === primary.groupId)
+        .map((o) => o.id);
+      return {
+        primary,
+        selectedIds: members,
+        selectedGroupId: primary.groupId,
+        isGroupedPart: true,
+      };
+    }
+    return {
+      primary,
+      selectedIds: [primary.id],
+      selectedGroupId: null as string | null,
+      isGroupedPart: Boolean(primary.groupId),
+    };
+  }, [objects, selectedId, editPartMode]);
+
+  const canColorSelection = useMemo(() => {
+    if (selectionInfo.selectedIds.length === 0) return false;
+    return selectionInfo.selectedIds.some((id) => {
+      const o = objects.find((item) => item.id === id);
+      if (!o) return false;
+      return isPrimitiveType(o.type) || o.type === 'text' || o.type === 'svg';
+    });
+  }, [objects, selectionInfo.selectedIds]);
 
   // Load studio preferences and project from IndexedDB
   useEffect(() => {
@@ -116,9 +216,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
   useEffect(() => {
     return () => {
-      if (savedTimerRef.current !== null) {
-        window.clearTimeout(savedTimerRef.current);
-      }
+      if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
+      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
     };
   }, []);
 
@@ -138,134 +237,411 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   }, []);
 
   const handleAddShape = useCallback(
-    (type: SceneObjectType) => {
+    (type: PrimitiveShapeType) => {
+      const list = objectsRef.current;
       const nextColor =
-        objects.length % 5 === 0
+        list.length % 5 === 0
           ? '#2563EB'
-          : objects.length % 5 === 1
+          : list.length % 5 === 1
             ? '#0EA5E9'
-            : objects.length % 5 === 2
+            : list.length % 5 === 2
               ? '#475569'
-              : objects.length % 5 === 3
+              : list.length % 5 === 3
                 ? '#F59E0B'
                 : '#14B8A6';
-      const newObj = createSceneObject(type, objects, nextColor);
-      commitObjects([...objects, newObj]);
+      const newObj = createSceneObject(type, list, nextColor);
+      commitObjects([...list, newObj]);
+      setEditPartMode(false);
       setSelectedId(newObj.id);
       setTransformMode('translate');
       setActivePopover(null);
     },
-    [objects, commitObjects],
+    [commitObjects],
+  );
+
+  const handleAddText = useCallback(
+    (opts: AddTextOptions) => {
+      const list = objectsRef.current;
+      const pos = findNextSpawnPosition('text', list);
+      const obj: SceneObject = {
+        id: createId('text'),
+        type: 'text',
+        position: [pos[0], Math.max(opts.size * 0.5, 0.5), pos[2]],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+        color: opts.color,
+        name: opts.text.slice(0, 28),
+        text: opts.text,
+        textSize: opts.size,
+        textDepth: opts.depth,
+        isBangla: opts.isBangla,
+      };
+      commitObjects([...list, obj]);
+      setEditPartMode(false);
+      setSelectedId(obj.id);
+      setTransformMode('translate');
+      setActivePopover(null);
+    },
+    [commitObjects],
+  );
+
+  const handleSvgFileSelected = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+
+      if (file.size > MAX_SVG_BYTES) {
+        showNotice('error', 'SVG file is too large (max 2 MB).');
+        return;
+      }
+      const lowerName = file.name.toLowerCase();
+      if (!lowerName.endsWith('.svg') && file.type !== 'image/svg+xml') {
+        showNotice('error', 'Choose a valid .svg file.');
+        return;
+      }
+
+      try {
+        const svgText = await file.text();
+        if (!svgText.includes('<svg')) {
+          showNotice('error', 'That file does not look like a valid SVG.');
+          return;
+        }
+        setActivePopover(null);
+        setDepthTarget({
+          kind: 'pending-svg',
+          name: file.name.replace(/\.svg$/i, '').slice(0, 32) || 'SVG Logo',
+          svgText,
+        });
+      } catch {
+        showNotice('error', 'Could not read the SVG file.');
+      }
+    },
+    [showNotice],
+  );
+
+  const handleConfirmPendingSvg = useCallback(
+    async (depth: number) => {
+      if (!depthTarget || depthTarget.kind !== 'pending-svg') return;
+      try {
+        const assetId = createId('svg_asset');
+        await saveAsset({
+          id: assetId,
+          projectId,
+          kind: 'svg',
+          name: depthTarget.name,
+          mimeType: 'image/svg+xml',
+          data: depthTarget.svgText,
+          createdAt: Date.now(),
+        });
+
+        const list = objectsRef.current;
+        const pos = findNextSpawnPosition('svg', list);
+        const newObj: SceneObject = {
+          id: createId('svg'),
+          type: 'svg',
+          position: [pos[0], 1.0, pos[2]],
+          rotation: [0, 0, 0],
+          scale: [1, 1, 1],
+          color: '#2563EB',
+          name: depthTarget.name,
+          assetId,
+          extrudeDepth: depth,
+        };
+        commitObjects([...list, newObj]);
+        setEditPartMode(false);
+        setSelectedId(newObj.id);
+        setTransformMode('translate');
+      } catch {
+        showNotice('error', 'Could not save the SVG logo to browser storage.');
+      }
+    },
+    [depthTarget, projectId, commitObjects, showNotice],
+  );
+
+  const handleImageFileSelected = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+
+      if (file.size > MAX_IMAGE_BYTES) {
+        showNotice('error', 'Image is too large (max 10 MB).');
+        return;
+      }
+      const lower = file.name.toLowerCase();
+      const okType =
+        file.type === 'image/png' ||
+        file.type === 'image/jpeg' ||
+        lower.endsWith('.png') ||
+        lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg');
+      if (!okType) {
+        showNotice('error', 'Choose a PNG or JPG image.');
+        return;
+      }
+
+      try {
+        const buffer = await file.arrayBuffer();
+        const assetId = createId('img_asset');
+        await saveAsset({
+          id: assetId,
+          projectId,
+          kind: 'image',
+          name: file.name,
+          mimeType: file.type || (lower.endsWith('.png') ? 'image/png' : 'image/jpeg'),
+          data: buffer,
+          createdAt: Date.now(),
+        });
+
+        const list = objectsRef.current;
+        const pos = findNextSpawnPosition('image', list);
+        const newObj: SceneObject = {
+          id: createId('image'),
+          type: 'image',
+          position: [pos[0], 1.0, pos[2]],
+          rotation: [0, 0, 0],
+          scale: [1, 1, 1],
+          color: '#FFFFFF',
+          name: file.name.replace(/\.(png|jpe?g)$/i, '').slice(0, 32) || 'Logo Plate',
+          assetId,
+        };
+        commitObjects([...list, newObj]);
+        setEditPartMode(false);
+        setSelectedId(newObj.id);
+        setTransformMode('translate');
+        setActivePopover(null);
+      } catch {
+        showNotice('error', 'Could not import the image file.');
+      }
+    },
+    [projectId, commitObjects, showNotice],
+  );
+
+  const handleGlbFileSelected = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+
+      if (file.size > MAX_GLB_BYTES) {
+        showNotice('error', 'GLB file exceeds the 20 MB limit.');
+        return;
+      }
+      if (!file.name.toLowerCase().endsWith('.glb')) {
+        showNotice('error', 'Choose a binary .glb 3D model file.');
+        return;
+      }
+
+      try {
+        const buffer = await file.arrayBuffer();
+        if (!isValidGlbHeader(buffer)) {
+          showNotice('error', 'That file is not a valid GLB 2.0 model.');
+          return;
+        }
+        const assetId = createId('glb_asset');
+        await saveAsset({
+          id: assetId,
+          projectId,
+          kind: 'glb',
+          name: file.name,
+          mimeType: 'model/gltf-binary',
+          data: buffer,
+          createdAt: Date.now(),
+        });
+
+        const list = objectsRef.current;
+        const pos = findNextSpawnPosition('glb', list);
+        const newObj: SceneObject = {
+          id: createId('glb'),
+          type: 'glb',
+          position: [pos[0], 1.0, pos[2]],
+          rotation: [0, 0, 0],
+          scale: [1, 1, 1],
+          color: '#FFFFFF',
+          name: file.name.replace(/\.glb$/i, '').slice(0, 32) || 'GLB Model',
+          assetId,
+        };
+        commitObjects([...list, newObj]);
+        setEditPartMode(false);
+        setSelectedId(newObj.id);
+        setTransformMode('translate');
+        setActivePopover(null);
+        showNotice('info', `Imported ${newObj.name}.`);
+      } catch {
+        showNotice('error', 'Could not save the GLB model to browser storage.');
+      }
+    },
+    [projectId, commitObjects, showNotice],
   );
 
   const handleSelectObject = useCallback((id: string | null) => {
     setSelectedId(id);
     if (!id) {
       setActivePopover(null);
+      setEditPartMode(false);
     }
   }, []);
 
-  const handleTransformCommit = useCallback(
-    (
-      id: string,
-      patch: { position: Vec3Tuple; rotation: Vec3Tuple; scale: Vec3Tuple },
-    ) => {
-      const existing = objects.find((obj) => obj.id === id);
-      if (!existing) return;
-
-      const unchanged =
-        existing.position[0] === patch.position[0] &&
-        existing.position[1] === patch.position[1] &&
-        existing.position[2] === patch.position[2] &&
-        existing.rotation[0] === patch.rotation[0] &&
-        existing.rotation[1] === patch.rotation[1] &&
-        existing.rotation[2] === patch.rotation[2] &&
-        existing.scale[0] === patch.scale[0] &&
-        existing.scale[1] === patch.scale[1] &&
-        existing.scale[2] === patch.scale[2];
-
-      if (unchanged) return;
-
-      const next = objects.map((obj) =>
-        obj.id === id
-          ? {
-              ...obj,
-              position: patch.position,
-              rotation: patch.rotation,
-              scale: patch.scale,
-            }
-          : obj,
-      );
-      commitObjects(next);
+  const handleSelectGroupFromList = useCallback(
+    (groupId: string) => {
+      const first = objectsRef.current.find((o) => o.groupId === groupId);
+      if (!first) return;
+      setEditPartMode(false);
+      setSelectedId(first.id);
+      setActivePopover(null);
     },
-    [objects, commitObjects],
+    [],
+  );
+
+  const handleSelectSinglePartFromList = useCallback((id: string) => {
+    setEditPartMode(true);
+    setSelectedId(id);
+    setActivePopover(null);
+  }, []);
+
+  const handleTransformCommit = useCallback(
+    (updates: TransformUpdateItem[]) => {
+      if (updates.length === 0) return;
+      const updateMap = new Map(updates.map((u) => [u.id, u]));
+      const list = objectsRef.current;
+      let changed = false;
+
+      const next = list.map((obj) => {
+        const patch = updateMap.get(obj.id);
+        if (!patch) return obj;
+        const same =
+          obj.position[0] === patch.position[0] &&
+          obj.position[1] === patch.position[1] &&
+          obj.position[2] === patch.position[2] &&
+          obj.rotation[0] === patch.rotation[0] &&
+          obj.rotation[1] === patch.rotation[1] &&
+          obj.rotation[2] === patch.rotation[2] &&
+          obj.scale[0] === patch.scale[0] &&
+          obj.scale[1] === patch.scale[1] &&
+          obj.scale[2] === patch.scale[2];
+        if (same) return obj;
+        changed = true;
+        return {
+          ...obj,
+          position: patch.position,
+          rotation: patch.rotation,
+          scale: patch.scale,
+        };
+      });
+
+      if (changed) {
+        commitObjects(next);
+      }
+    },
+    [commitObjects],
   );
 
   const handleChangeColor = useCallback(
     (hex: string) => {
-      if (!selectedId) return;
-      const existing = objects.find((obj) => obj.id === selectedId);
-      if (!existing || existing.color.toLowerCase() === hex.toLowerCase()) return;
-      const next = objects.map((obj) =>
-        obj.id === selectedId ? { ...obj, color: hex } : obj,
-      );
-      commitObjects(next);
+      if (selectionInfo.selectedIds.length === 0) return;
+      const targetSet = new Set(selectionInfo.selectedIds);
+      const list = objectsRef.current;
+      let changed = false;
+
+      const next = list.map((obj) => {
+        if (!targetSet.has(obj.id)) return obj;
+        if (obj.type === 'glb' || obj.type === 'image') return obj;
+        if (obj.color.toLowerCase() === hex.toLowerCase()) return obj;
+        changed = true;
+        return { ...obj, color: hex };
+      });
+
+      if (changed) {
+        commitObjects(next);
+      }
     },
-    [objects, selectedId, commitObjects],
+    [selectionInfo.selectedIds, commitObjects],
   );
 
   const handleDuplicate = useCallback(() => {
-    if (!selectedId) return;
-    const source = objects.find((obj) => obj.id === selectedId);
+    const ids = selectionInfo.selectedIds;
+    if (ids.length === 0) return;
+    const list = objectsRef.current;
+
+    if (selectionInfo.selectedGroupId && ids.length > 1) {
+      const newGroupId = createId(selectionInfo.selectedGroupId.slice(0, 14));
+      const copies = ids
+        .map((id) => list.find((o) => o.id === id))
+        .filter((o): o is SceneObject => Boolean(o))
+        .map((src) => duplicateSceneObject(src, newGroupId, 1.8));
+      if (copies.length === 0) return;
+      commitObjects([...list, ...copies]);
+      setEditPartMode(false);
+      setSelectedId(copies[0].id);
+      setActivePopover(null);
+      return;
+    }
+
+    const source = list.find((obj) => obj.id === ids[0]);
     if (!source) return;
-    const copy = duplicateSceneObject(source);
-    commitObjects([...objects, copy]);
+    const copy = duplicateSceneObject(source, undefined, 1.2);
+    commitObjects([...list, copy]);
     setSelectedId(copy.id);
     setActivePopover(null);
-  }, [objects, selectedId, commitObjects]);
+  }, [selectionInfo.selectedIds, selectionInfo.selectedGroupId, commitObjects]);
 
-  const handleDeleteById = useCallback(
-    (id: string) => {
-      const next = objects.filter((obj) => obj.id !== id);
+  const handleDeleteByIds = useCallback(
+    (idsToDelete: string[]) => {
+      if (idsToDelete.length === 0) return;
+      const delSet = new Set(idsToDelete);
+      const next = objectsRef.current.filter((obj) => !delSet.has(obj.id));
       commitObjects(next);
-      if (selectedId === id) {
+      if (selectedId && delSet.has(selectedId)) {
         setSelectedId(null);
+        setEditPartMode(false);
         setActivePopover(null);
       }
     },
-    [objects, selectedId, commitObjects],
+    [selectedId, commitObjects],
+  );
+
+  const handleDeleteGroup = useCallback(
+    (groupId: string) => {
+      const ids = objectsRef.current
+        .filter((o) => o.groupId === groupId)
+        .map((o) => o.id);
+      handleDeleteByIds(ids);
+    },
+    [handleDeleteByIds],
   );
 
   const handleDeleteSelected = useCallback(() => {
-    if (!selectedId) return;
-    handleDeleteById(selectedId);
-  }, [selectedId, handleDeleteById]);
+    handleDeleteByIds(selectionInfo.selectedIds);
+  }, [selectionInfo.selectedIds, handleDeleteByIds]);
 
   const handleUndo = useCallback(() => {
     if (past.length === 0) return;
     const previous = past[past.length - 1];
     setPast(past.slice(0, -1));
-    setFuture((prevFuture) => [cloneSceneObjects(objects), ...prevFuture]);
-    setObjects(cloneSceneObjects(previous));
+    setFuture((prevFuture) => [cloneSceneObjects(objectsRef.current), ...prevFuture]);
+    objectsRef.current = cloneSceneObjects(previous);
+    setObjects(objectsRef.current);
     setSelectedId((curr) =>
       curr && previous.some((o) => o.id === curr) ? curr : null,
     );
     setIsDirty(true);
     setSaveStatus('idle');
-  }, [past, objects]);
+  }, [past]);
 
   const handleRedo = useCallback(() => {
     if (future.length === 0) return;
     const nextState = future[0];
     setFuture(future.slice(1));
-    setPast((prevPast) => [...prevPast, cloneSceneObjects(objects)]);
-    setObjects(cloneSceneObjects(nextState));
+    setPast((prevPast) => [...prevPast, cloneSceneObjects(objectsRef.current)]);
+    objectsRef.current = cloneSceneObjects(nextState);
+    setObjects(objectsRef.current);
     setSelectedId((curr) =>
       curr && nextState.some((o) => o.id === curr) ? curr : null,
     );
     setIsDirty(true);
     setSaveStatus('idle');
-  }, [future, objects]);
+  }, [future]);
 
   const handleSave = useCallback(async () => {
     if (!projectMeta) return;
@@ -278,7 +654,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         name: cleanName,
         createdAt: projectMeta.createdAt,
         updatedAt: Date.now(),
-        objects: cloneSceneObjects(objects),
+        objects: cloneSceneObjects(objectsRef.current),
         thumbnail,
       };
       await saveProject(record);
@@ -287,16 +663,50 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       setIsDirty(false);
       setSaveStatus('saved');
 
-      if (savedTimerRef.current !== null) {
-        window.clearTimeout(savedTimerRef.current);
-      }
-      savedTimerRef.current = window.setTimeout(() => {
-        setSaveStatus('idle');
-      }, 2400);
+      if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
+      savedTimerRef.current = window.setTimeout(() => setSaveStatus('idle'), 2400);
     } catch {
       setSaveStatus('error');
     }
-  }, [projectMeta, nameDraft, objects]);
+  }, [projectMeta, nameDraft]);
+
+  const handleExportPng = useCallback(() => {
+    setExportOpen(false);
+    const safeName = (projectMeta?.name || 'shapebox-scene').replace(/[^a-zA-Z0-9_-]+/g, '-');
+    canvasRef.current?.exportPng(`${safeName}.png`);
+  }, [projectMeta?.name]);
+
+  const handleExportGlb = useCallback(async () => {
+    setExportOpen(false);
+    setExportingGlb(true);
+    try {
+      const safeName = (projectMeta?.name || 'shapebox-scene').replace(/[^a-zA-Z0-9_-]+/g, '-');
+      await canvasRef.current?.exportGlb(`${safeName}.glb`);
+    } catch {
+      showNotice('error', 'Could not export GLB file.');
+    } finally {
+      setExportingGlb(false);
+    }
+  }, [projectMeta?.name, showNotice]);
+
+  const handleUpdateDepth = useCallback(
+    (newDepth: number) => {
+      if (!depthTarget) return;
+      if (depthTarget.kind === 'pending-svg') {
+        void handleConfirmPendingSvg(newDepth);
+        return;
+      }
+      const next = objectsRef.current.map((obj) => {
+        if (obj.id !== depthTarget.id) return obj;
+        if (depthTarget.kind === 'existing-svg') {
+          return { ...obj, extrudeDepth: newDepth };
+        }
+        return { ...obj, textDepth: newDepth };
+      });
+      commitObjects(next);
+    },
+    [depthTarget, handleConfirmPendingSvg, commitObjects],
+  );
 
   const handleRenameSubmit = useCallback(() => {
     setEditingName(false);
@@ -314,6 +724,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   }, [nameDraft, projectMeta]);
 
   const handleTogglePopover = useCallback((popover: Exclude<ActivePopover, null>) => {
+    setExportOpen(false);
     setActivePopover((curr) => (curr === popover ? null : popover));
   }, []);
 
@@ -325,6 +736,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const handleOpenAi = useCallback(() => {
     setActivePopover(null);
     setObjectsOpen(false);
+    setExportOpen(false);
     setAiConfig(loadAiConfig());
     setAiOpen(true);
   }, []);
@@ -342,7 +754,6 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         };
         setAiMessages((prev) => [...prev, userMsg]);
       } else {
-        // Remove previous trailing retryable error bubble when retrying
         setAiMessages((prev) => {
           const last = prev[prev.length - 1];
           if (last && last.role === 'error' && last.retryPrompt === userText) {
@@ -356,13 +767,14 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       try {
         let retryFeedback: string | undefined;
         let finalResult: ReturnType<typeof validateAndApplyAiResponse> | null = null;
+        const aiSceneSnapshot = serializeForAi(objectsRef.current) as SceneObject[];
 
         for (let validationAttempt = 0; validationAttempt < 2; validationAttempt++) {
           const rawResponse = await askGeminiForSceneActions({
             apiKey: freshConfig.apiKey,
             model: freshConfig.selectedModel,
             userMessage: userText,
-            objects: objectsRef.current,
+            objects: aiSceneSnapshot,
             selectedId,
             retryFeedback,
           });
@@ -394,7 +806,6 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         const totalChanges =
           finalResult.added + finalResult.updated + finalResult.deleted;
         if (totalChanges > 0) {
-          // Single atomic commit -> single Undo step
           commitObjects(finalResult.nextObjects);
           setSelectedId((curr) =>
             curr && finalResult.nextObjects.some((o) => o.id === curr)
@@ -454,20 +865,15 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   );
 
   const handleSendAi = useCallback(
-    (userText: string) => {
-      void runAiRequest(userText, true);
-    },
+    (userText: string) => void runAiRequest(userText, true),
     [runAiRequest],
   );
 
   const handleRetryAi = useCallback(
-    (userText: string) => {
-      void runAiRequest(userText, false);
-    },
+    (userText: string) => void runAiRequest(userText, false),
     [runAiRequest],
   );
 
-  // Keyboard shortcuts for desktop users
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -484,8 +890,14 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setActivePopover(null);
         setObjectsOpen(false);
         setAiOpen(false);
+        setExportOpen(false);
+        setTextSheetOpen(false);
+        setDepthTarget(null);
         setSelectedId(null);
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId) {
+      } else if (
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        selectionInfo.selectedIds.length > 0
+      ) {
         e.preventDefault();
         handleDeleteSelected();
       }
@@ -493,11 +905,13 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, handleRedo, handleSave, handleDeleteSelected, selectedId]);
-
-  const selectedObject = selectedId
-    ? objects.find((obj) => obj.id === selectedId) ?? null
-    : null;
+  }, [
+    handleUndo,
+    handleRedo,
+    handleSave,
+    handleDeleteSelected,
+    selectionInfo.selectedIds.length,
+  ]);
 
   if (loading) {
     return (
@@ -514,7 +928,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           {notFound ? 'Project not found' : 'Could not open project'}
         </h1>
         <p className="mt-2 max-w-sm text-sm text-slate-600">
-          {loadError ?? 'This saved project may have been deleted from your browser storage.'}
+          {loadError ??
+            'This saved project may have been deleted from your browser storage.'}
         </p>
         <button
           type="button"
@@ -528,20 +943,49 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     );
   }
 
+  const singleSelected =
+    selectionInfo.selectedIds.length === 1 ? selectionInfo.primary : null;
+  const canAdjustDepth =
+    singleSelected &&
+    (singleSelected.type === 'svg' || singleSelected.type === 'text');
+
   return (
     <div className="relative h-dvh w-screen overflow-hidden bg-[#f4f6f9] select-none">
+      {/* Hidden file pickers */}
+      <input
+        ref={svgInputRef}
+        type="file"
+        accept=".svg,image/svg+xml"
+        onChange={handleSvgFileSelected}
+        className="hidden"
+      />
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept=".png,.jpg,.jpeg,image/png,image/jpeg"
+        onChange={handleImageFileSelected}
+        className="hidden"
+      />
+      <input
+        ref={glbInputRef}
+        type="file"
+        accept=".glb,model/gltf-binary"
+        onChange={handleGlbFileSelected}
+        className="hidden"
+      />
+
       {/* Full-screen 3D Canvas */}
       <SceneCanvas
         ref={canvasRef}
         objects={objects}
-        selectedId={selectedId}
-        transformMode={selectedId ? transformMode : null}
+        selectedIds={selectionInfo.selectedIds}
+        transformMode={selectionInfo.selectedIds.length > 0 ? transformMode : null}
         settings={settings}
         onSelectObject={handleSelectObject}
         onTransformCommit={handleTransformCommit}
       />
 
-      {/* Compact solid white top bar (no backdrop-filter over WebGL) */}
+      {/* Compact Top Bar */}
       <header className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between gap-2 p-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] sm:p-4">
         <div className="pointer-events-auto flex min-w-0 items-center gap-1 rounded-2xl border border-slate-200 bg-white p-1 shadow-sm shadow-slate-900/5">
           <Link
@@ -570,13 +1014,13 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                 }
               }}
               aria-label="Project name"
-              className="h-11 w-36 rounded-xl bg-slate-50 px-3 text-sm font-semibold text-slate-900 outline-2 outline-blue-600 sm:w-48"
+              className="h-11 w-32 rounded-xl bg-slate-50 px-3 text-sm font-semibold text-slate-900 outline-2 outline-blue-600 sm:w-48"
             />
           ) : (
             <button
               type="button"
               onClick={() => setEditingName(true)}
-              className="flex h-11 min-w-0 max-w-[160px] items-center rounded-xl px-3 text-left text-sm font-semibold text-slate-900 transition-colors hover:bg-slate-100 sm:max-w-[240px] cursor-pointer"
+              className="flex h-11 min-w-0 max-w-[130px] items-center rounded-xl px-2.5 text-left text-sm font-semibold text-slate-900 transition-colors hover:bg-slate-100 sm:max-w-[220px] cursor-pointer"
               title="Tap to rename project"
             >
               <span className="truncate">{projectMeta?.name}</span>
@@ -584,45 +1028,143 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           )}
         </div>
 
-        <div className="pointer-events-auto flex items-center gap-1 rounded-2xl border border-slate-200 bg-white p-1 shadow-sm shadow-slate-900/5">
+        <div className="pointer-events-auto relative flex items-center gap-1 rounded-2xl border border-slate-200 bg-white p-1 shadow-sm shadow-slate-900/5">
           <button
             type="button"
             onClick={() => canvasRef.current?.resetCamera()}
             aria-label="Reset camera view"
             title="Reset view"
-            className="flex h-11 w-11 items-center justify-center rounded-xl text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+            className="flex h-11 w-10 items-center justify-center rounded-xl text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 sm:w-11 cursor-pointer"
           >
             <RotateCcw className="h-4 w-4" />
           </button>
 
           <button
             type="button"
+            disabled={objects.length === 0 || exportingGlb}
             onClick={() => {
               setActivePopover(null);
+              setExportOpen((prev) => !prev);
+            }}
+            aria-label="Export scene"
+            title="Export"
+            className="flex h-11 w-10 items-center justify-center rounded-xl text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 disabled:opacity-35 sm:w-auto sm:gap-1.5 sm:px-3 cursor-pointer"
+          >
+            <Download className="h-4 w-4" />
+            <span className="hidden text-sm font-semibold sm:inline">
+              {exportingGlb ? 'Exporting' : 'Export'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActivePopover(null);
+              setExportOpen(false);
               setObjectsOpen(true);
             }}
-            className="inline-flex h-11 items-center gap-2 rounded-xl px-3 text-sm font-semibold text-slate-800 whitespace-nowrap transition-colors hover:bg-slate-100 cursor-pointer"
+            className="inline-flex h-11 items-center gap-1.5 rounded-xl px-2.5 text-sm font-semibold text-slate-800 whitespace-nowrap transition-colors hover:bg-slate-100 sm:px-3 cursor-pointer"
           >
             <Layers className="h-4 w-4 text-blue-600" />
-            <span className="tabular-nums">Objects ({objects.length})</span>
+            <span className="tabular-nums">({objects.length})</span>
           </button>
+
+          {exportOpen && (
+            <div className="absolute top-14 right-0 w-48 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lg shadow-slate-900/10">
+              <button
+                type="button"
+                onClick={handleExportPng}
+                className="flex h-11 w-full items-center gap-2.5 rounded-xl px-3 text-sm font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+              >
+                <ImageIcon className="h-4 w-4 text-blue-600" />
+                <span>Export PNG</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportGlb}
+                className="flex h-11 w-full items-center gap-2.5 rounded-xl px-3 text-sm font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+              >
+                <FileBox className="h-4 w-4 text-blue-600" />
+                <span>Export GLB</span>
+              </button>
+            </div>
+          )}
         </div>
       </header>
+
+      {/* Group Edit-part toggle & Depth adjuster strip when relevant */}
+      {(selectionInfo.isGroupedPart || canAdjustDepth) && (
+        <div className="pointer-events-none fixed inset-x-0 top-18 z-20 flex justify-center px-3 pt-1 sm:top-20">
+          <div className="pointer-events-auto inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs shadow-sm shadow-slate-900/5">
+            {selectionInfo.isGroupedPart && selectionInfo.primary && (
+              <>
+                <span className="max-w-[140px] truncate font-medium text-slate-700">
+                  {selectionInfo.selectedGroupId
+                    ? `Group: ${selectionInfo.selectedGroupId} (${selectionInfo.selectedIds.length})`
+                    : `Part: ${getObjectDisplayName(objects, selectionInfo.primary.id)}`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setEditPartMode((prev) => !prev)}
+                  className={`h-8 rounded-lg px-2.5 font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                    editPartMode
+                      ? 'bg-blue-600 text-white hover:bg-blue-700'
+                      : 'bg-blue-50 text-blue-700 hover:bg-blue-100'
+                  }`}
+                >
+                  {editPartMode ? 'Select group' : 'Edit part'}
+                </button>
+              </>
+            )}
+
+            {canAdjustDepth && singleSelected && (
+              <button
+                type="button"
+                onClick={() =>
+                  setDepthTarget(
+                    singleSelected.type === 'svg'
+                      ? {
+                          kind: 'existing-svg',
+                          id: singleSelected.id,
+                          depth: singleSelected.extrudeDepth ?? 0.25,
+                        }
+                      : {
+                          kind: 'existing-text',
+                          id: singleSelected.id,
+                          depth: singleSelected.textDepth ?? 0.2,
+                        },
+                  )
+                }
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 font-semibold text-slate-800 whitespace-nowrap hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span>Depth</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Subtle inline hint only when scene is completely empty */}
       {objects.length === 0 && (
         <div className="pointer-events-none fixed inset-x-0 bottom-24 z-10 flex justify-center px-4 sm:bottom-28">
           <p className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-center text-sm font-medium text-slate-600 shadow-sm shadow-slate-900/5">
-            Tap Add below to place your first 3D shape.
+            Tap Add below to place shapes, text, logos, or GLB models.
           </p>
         </div>
       )}
 
-      {/* Save error notice */}
-      {saveStatus === 'error' && (
-        <div className="pointer-events-none fixed inset-x-0 top-20 z-20 flex justify-center px-4">
-          <p className="rounded-xl border border-red-200 bg-white px-4 py-2 text-sm font-medium text-red-700 shadow-sm">
-            Could not save to browser storage. Try again.
+      {/* Notices / errors */}
+      {(notice || saveStatus === 'error') && (
+        <div className="pointer-events-none fixed inset-x-0 top-28 z-30 flex justify-center px-4 sm:top-32">
+          <p
+            className={`rounded-xl border px-4 py-2 text-sm font-medium shadow-sm ${
+              notice?.type === 'info'
+                ? 'border-blue-200 bg-white text-blue-800'
+                : 'border-red-200 bg-white text-red-700'
+            }`}
+          >
+            {notice?.text ?? 'Could not save to browser storage. Try again.'}
           </p>
         </div>
       )}
@@ -632,11 +1174,19 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         activePopover={activePopover}
         onTogglePopover={handleTogglePopover}
         onClosePopover={() => setActivePopover(null)}
-        transformMode={selectedId ? transformMode : null}
+        transformMode={selectionInfo.selectedIds.length > 0 ? transformMode : null}
         onSetTransformMode={handleSetTransformMode}
-        hasSelection={Boolean(selectedObject)}
-        selectedColor={selectedObject?.color ?? null}
+        hasSelection={selectionInfo.selectedIds.length > 0}
+        canColorSelection={canColorSelection}
+        selectedColor={selectionInfo.primary?.color ?? null}
         onAddShape={handleAddShape}
+        onOpenAddText={() => {
+          setActivePopover(null);
+          setTextSheetOpen(true);
+        }}
+        onPickSvg={() => svgInputRef.current?.click()}
+        onPickImage={() => imageInputRef.current?.click()}
+        onPickGlb={() => glbInputRef.current?.click()}
         onOpenAi={handleOpenAi}
         aiOpen={aiOpen}
         onChangeColor={handleChangeColor}
@@ -656,12 +1206,12 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         open={objectsOpen}
         onClose={() => setObjectsOpen(false)}
         objects={objects}
-        selectedId={selectedId}
-        onSelectObject={(id) => {
-          setSelectedId(id);
-          setActivePopover(null);
-        }}
-        onDeleteObject={handleDeleteById}
+        selectedIds={selectionInfo.selectedIds}
+        selectedGroupId={selectionInfo.selectedGroupId}
+        onSelectGroup={handleSelectGroupFromList}
+        onSelectSinglePart={handleSelectSinglePartFromList}
+        onDeleteGroup={handleDeleteGroup}
+        onDeleteObject={(id) => handleDeleteByIds([id])}
       />
 
       {/* Slide-up AI Ask Bottom Sheet */}
@@ -670,12 +1220,52 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         onClose={() => setAiOpen(false)}
         aiConfig={aiConfig}
         selectedLabel={
-          selectedId ? getObjectDisplayName(objects, selectedId) : null
+          selectionInfo.selectedGroupId
+            ? `Group ${selectionInfo.selectedGroupId}`
+            : selectionInfo.primary
+              ? getObjectDisplayName(objects, selectionInfo.primary.id)
+              : null
         }
         messages={aiMessages}
         loading={aiLoading}
         onSend={handleSendAi}
         onRetry={handleRetryAi}
+      />
+
+      {/* Add 3D Text Sheet */}
+      <AddTextSheet
+        open={textSheetOpen}
+        onClose={() => setTextSheetOpen(false)}
+        onSubmit={handleAddText}
+      />
+
+      {/* Extrusion Depth Sheet for SVG Logo & 3D Text */}
+      <DepthSheet
+        key={
+          depthTarget
+            ? depthTarget.kind === 'pending-svg'
+              ? `pending-${depthTarget.name}`
+              : `${depthTarget.kind}-${depthTarget.id}-${depthTarget.depth}`
+            : 'depth-closed'
+        }
+        open={Boolean(depthTarget)}
+        title={
+          depthTarget?.kind === 'pending-svg'
+            ? `SVG Logo Depth`
+            : depthTarget?.kind === 'existing-svg'
+              ? 'Adjust SVG Depth'
+              : 'Adjust Text Depth'
+        }
+        initialDepth={
+          depthTarget && depthTarget.kind !== 'pending-svg'
+            ? depthTarget.depth
+            : 0.25
+        }
+        confirmLabel={
+          depthTarget?.kind === 'pending-svg' ? 'Add SVG Logo' : 'Apply'
+        }
+        onClose={() => setDepthTarget(null)}
+        onConfirm={handleUpdateDepth}
       />
     </div>
   );

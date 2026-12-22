@@ -419,11 +419,13 @@ export function validateAndApplyAiResponse(
     const target = workingMap.get(obj.id)!;
 
     if (obj.type !== undefined) {
-      if (!isShapeType(obj.type)) {
-        issues.push(`${label}: unknown shape type "${String(obj.type)}"`);
-        continue;
+      if (obj.type !== target.type) {
+        if (!isShapeType(target.type) || !isShapeType(obj.type)) {
+          issues.push(`${label}: cannot change type for "${target.type}" object`);
+          continue;
+        }
+        target.type = obj.type;
       }
-      target.type = obj.type;
     }
 
     if (obj.position !== undefined) {

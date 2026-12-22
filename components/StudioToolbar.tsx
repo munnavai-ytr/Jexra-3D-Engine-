@@ -4,6 +4,8 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   Check,
   Copy,
+  FileBox,
+  Image as ImageIcon,
   Maximize2,
   Move,
   Palette,
@@ -11,18 +13,20 @@ import {
   Redo2,
   RotateCw,
   Save,
+  Shapes,
   Sparkles,
   Trash2,
+  Type,
   Undo2,
   X,
 } from 'lucide-react';
-import { SceneObjectType, TransformMode } from '@/types/scene';
+import { PrimitiveShapeType, TransformMode } from '@/types/scene';
 import { DEFAULT_COLOR_PALETTE, SHAPE_LABELS } from '@/lib/scene-helpers';
 import { ShapeIcon } from '@/components/ShapeIcon';
 
 export type ActivePopover = 'add' | 'color' | null;
 
-const SHAPE_TYPES: SceneObjectType[] = ['cube', 'sphere', 'cylinder', 'cone', 'plane'];
+const SHAPE_TYPES: PrimitiveShapeType[] = ['cube', 'sphere', 'cylinder', 'cone', 'plane'];
 
 interface StudioToolbarProps {
   activePopover: ActivePopover;
@@ -31,8 +35,13 @@ interface StudioToolbarProps {
   transformMode: TransformMode | null;
   onSetTransformMode: (mode: TransformMode) => void;
   hasSelection: boolean;
+  canColorSelection: boolean;
   selectedColor: string | null;
-  onAddShape: (type: SceneObjectType) => void;
+  onAddShape: (type: PrimitiveShapeType) => void;
+  onOpenAddText: () => void;
+  onPickSvg: () => void;
+  onPickImage: () => void;
+  onPickGlb: () => void;
   onOpenAi: () => void;
   aiOpen: boolean;
   onChangeColor: (hex: string) => void;
@@ -54,8 +63,13 @@ export function StudioToolbar({
   transformMode,
   onSetTransformMode,
   hasSelection,
+  canColorSelection,
   selectedColor,
   onAddShape,
+  onOpenAddText,
+  onPickSvg,
+  onPickImage,
+  onPickGlb,
   onOpenAi,
   aiOpen,
   onChangeColor,
@@ -71,7 +85,6 @@ export function StudioToolbar({
 }: StudioToolbarProps) {
   return (
     <div className="pointer-events-none fixed inset-x-0 bottom-0 z-30 flex flex-col items-center px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-4">
-      {/* Add shape & Color slide-up popovers */}
       <AnimatePresence>
         {activePopover === 'add' && (
           <motion.div
@@ -80,31 +93,72 @@ export function StudioToolbar({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 10, scale: 0.98 }}
             transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-            className="pointer-events-auto mb-2 w-full max-w-md rounded-2xl border border-slate-200 bg-white p-3 shadow-lg shadow-slate-900/8"
+            className="pointer-events-auto mb-2 w-full max-w-md rounded-2xl border border-slate-200 bg-white p-3.5 shadow-lg shadow-slate-900/8"
           >
-            <div className="mb-2.5 flex items-center justify-between px-1">
-              <span className="text-sm font-semibold text-slate-900">Add Shape</span>
+            <div className="mb-2.5 flex items-center justify-between px-0.5">
+              <span className="text-sm font-semibold text-slate-900">Add</span>
               <button
                 type="button"
                 onClick={onClosePopover}
-                aria-label="Close Add Shape panel"
+                aria-label="Close Add panel"
                 className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+
             <div className="grid grid-cols-5 gap-2">
               {SHAPE_TYPES.map((type) => (
                 <button
                   key={type}
                   type="button"
                   onClick={() => onAddShape(type)}
-                  className="flex min-h-[64px] flex-col items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-1 py-2 text-xs font-medium text-slate-800 transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 active:scale-[0.97] cursor-pointer"
+                  className="flex min-h-[62px] flex-col items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-1 py-2 text-xs font-medium text-slate-800 transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 active:scale-[0.97] cursor-pointer"
                 >
                   <ShapeIcon type={type} className="h-5 w-5" />
                   <span className="whitespace-nowrap">{SHAPE_LABELS[type]}</span>
                 </button>
               ))}
+            </div>
+
+            <div className="mt-3 border-t border-slate-100 pt-3">
+              <div className="grid grid-cols-4 gap-2">
+                <button
+                  type="button"
+                  onClick={onOpenAddText}
+                  className="flex min-h-[62px] flex-col items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-1 py-2 text-xs font-medium text-slate-800 transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 active:scale-[0.97] cursor-pointer"
+                >
+                  <Type className="h-5 w-5 text-blue-600" />
+                  <span className="whitespace-nowrap">Text</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onPickSvg}
+                  className="flex min-h-[62px] flex-col items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-1 py-2 text-xs font-medium text-slate-800 transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 active:scale-[0.97] cursor-pointer"
+                >
+                  <Shapes className="h-5 w-5 text-blue-600" />
+                  <span className="whitespace-nowrap">SVG Logo</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onPickImage}
+                  className="flex min-h-[62px] flex-col items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-1 py-2 text-xs font-medium text-slate-800 transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 active:scale-[0.97] cursor-pointer"
+                >
+                  <ImageIcon className="h-5 w-5 text-blue-600" />
+                  <span className="whitespace-nowrap">PNG/JPG</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onPickGlb}
+                  className="flex min-h-[62px] flex-col items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-1 py-2 text-xs font-medium text-slate-800 transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 active:scale-[0.97] cursor-pointer"
+                >
+                  <FileBox className="h-5 w-5 text-blue-600" />
+                  <span className="whitespace-nowrap">GLB</span>
+                </button>
+              </div>
             </div>
           </motion.div>
         )}
@@ -119,7 +173,7 @@ export function StudioToolbar({
             className="pointer-events-auto mb-2 w-full max-w-md rounded-2xl border border-slate-200 bg-white p-3.5 shadow-lg shadow-slate-900/8"
           >
             <div className="mb-3 flex items-center justify-between px-0.5">
-              <span className="text-sm font-semibold text-slate-900">Object Color</span>
+              <span className="text-sm font-semibold text-slate-900">Color</span>
               <button
                 type="button"
                 onClick={onClosePopover}
@@ -217,7 +271,7 @@ export function StudioToolbar({
             icon={
               <span className="relative flex h-5 w-5 items-center justify-center">
                 <Palette className="h-5 w-5" />
-                {hasSelection && selectedColor && (
+                {canColorSelection && selectedColor && (
                   <span
                     className="absolute -right-1 -bottom-0.5 h-2.5 w-2.5 rounded-full border border-white ring-1 ring-slate-300"
                     style={{ backgroundColor: selectedColor }}
@@ -226,7 +280,7 @@ export function StudioToolbar({
               </span>
             }
             active={activePopover === 'color'}
-            disabled={!hasSelection}
+            disabled={!canColorSelection}
             onClick={() => onTogglePopover('color')}
           />
 
@@ -307,8 +361,7 @@ function ToolbarButton({
   destructive = false,
   onClick,
 }: ToolbarButtonProps) {
-  let stateClass =
-    'text-slate-700 hover:bg-slate-100 hover:text-slate-900';
+  let stateClass = 'text-slate-700 hover:bg-slate-100 hover:text-slate-900';
 
   if (active) {
     stateClass = 'bg-blue-50 text-blue-600 ring-1 ring-inset ring-blue-200';

@@ -218,7 +218,8 @@ Coordinate system and units:
   * "cone": base diameter 1, height 1 (centered, so to rest on ground y = scaleY / 2)
   * "plane": width 1, height 1 flat facing +Z; to lie flat on the floor use rotation [-1.5708, 0, 0] and y = 0.01.
 - Objects MUST sit flush on the ground (y = 0) or neatly on top of another object's top surface (never float or sink below ground).
-- Use ONLY these shape types: "cube", "sphere", "cylinder", "cone", "plane".
+- Use ONLY these shape types in "add": "cube", "sphere", "cylinder", "cone", "plane".
+- Existing objects in the scene JSON may also have type "text", "svg", "image", or "glb". You may move, rotate, scale, rename, or delete those existing objects by exact "id", but NEVER create "text", "svg", "image", or "glb" objects in "add".
 
 Multi-part modeling rules (VERY IMPORTANT):
 - NEVER represent a real-world object with just one cube or one shape.

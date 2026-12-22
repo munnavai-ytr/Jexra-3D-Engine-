@@ -1,8 +1,13 @@
-import { SceneProject } from '@/types/scene';
+import { SceneAsset, SceneProject } from '@/types/scene';
 
 const DB_NAME = 'shapebox-db';
-const DB_VERSION = 1;
-const STORE_NAME = 'projects';
+const DB_VERSION = 2;
+const PROJECTS_STORE = 'projects';
+const ASSETS_STORE = 'assets';
+
+export const MAX_GLB_BYTES = 20 * 1024 * 1024; // 20 MB
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
+export const MAX_SVG_BYTES = 2 * 1024 * 1024; // 2 MB
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -15,9 +20,13 @@ function openDatabase(): Promise<IDBDatabase> {
 
     request.onupgradeneeded = () => {
       const db = request.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        const store = db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(PROJECTS_STORE)) {
+        const store = db.createObjectStore(PROJECTS_STORE, { keyPath: 'id' });
         store.createIndex('updatedAt', 'updatedAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(ASSETS_STORE)) {
+        const assets = db.createObjectStore(ASSETS_STORE, { keyPath: 'id' });
+        assets.createIndex('projectId', 'projectId', { unique: false });
       }
     };
 
@@ -30,8 +39,8 @@ function openDatabase(): Promise<IDBDatabase> {
 export async function listProjects(): Promise<SceneProject[]> {
   const db = await openDatabase();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    const store = tx.objectStore(STORE_NAME);
+    const tx = db.transaction(PROJECTS_STORE, 'readonly');
+    const store = tx.objectStore(PROJECTS_STORE);
     const request = store.getAll();
 
     request.onsuccess = () => {
@@ -48,8 +57,8 @@ export async function listProjects(): Promise<SceneProject[]> {
 export async function getProject(id: string): Promise<SceneProject | null> {
   const db = await openDatabase();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    const store = tx.objectStore(STORE_NAME);
+    const tx = db.transaction(PROJECTS_STORE, 'readonly');
+    const store = tx.objectStore(PROJECTS_STORE);
     const request = store.get(id);
 
     request.onsuccess = () => {
@@ -64,8 +73,8 @@ export async function getProject(id: string): Promise<SceneProject | null> {
 export async function saveProject(project: SceneProject): Promise<void> {
   const db = await openDatabase();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
+    const tx = db.transaction(PROJECTS_STORE, 'readwrite');
+    const store = tx.objectStore(PROJECTS_STORE);
     const request = store.put(project);
 
     request.onerror = () =>
@@ -84,19 +93,27 @@ export async function saveProject(project: SceneProject): Promise<void> {
 export async function deleteProject(id: string): Promise<void> {
   const db = await openDatabase();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
-    const request = store.delete(id);
+    const tx = db.transaction([PROJECTS_STORE, ASSETS_STORE], 'readwrite');
+    tx.objectStore(PROJECTS_STORE).delete(id);
 
-    request.onerror = () =>
-      reject(request.error ?? new Error('Could not delete project.'));
+    // Clean up any binary assets owned by this project
+    const assetStore = tx.objectStore(ASSETS_STORE);
+    const index = assetStore.index('projectId');
+    const keyReq = index.getAllKeys(id);
+    keyReq.onsuccess = () => {
+      const keys = keyReq.result ?? [];
+      for (const key of keys) {
+        assetStore.delete(key);
+      }
+    };
+
     tx.oncomplete = () => {
       db.close();
       resolve();
     };
     tx.onerror = () => {
       db.close();
-      reject(tx.error ?? new Error('Failed to commit delete transaction.'));
+      reject(tx.error ?? new Error('Failed to delete project.'));
     };
   });
 }
@@ -104,13 +121,61 @@ export async function deleteProject(id: string): Promise<void> {
 export async function countProjects(): Promise<number> {
   const db = await openDatabase();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    const store = tx.objectStore(STORE_NAME);
+    const tx = db.transaction(PROJECTS_STORE, 'readonly');
+    const store = tx.objectStore(PROJECTS_STORE);
     const request = store.count();
 
     request.onsuccess = () => resolve(request.result);
     request.onerror = () =>
       reject(request.error ?? new Error('Could not count projects.'));
+    tx.oncomplete = () => db.close();
+  });
+}
+
+export async function saveAsset(asset: SceneAsset): Promise<void> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(ASSETS_STORE, 'readwrite');
+    tx.objectStore(ASSETS_STORE).put(asset);
+
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error ?? new Error('Could not save imported asset in storage.'));
+    };
+  });
+}
+
+export async function getAsset(id: string): Promise<SceneAsset | null> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(ASSETS_STORE, 'readonly');
+    const request = tx.objectStore(ASSETS_STORE).get(id);
+
+    request.onsuccess = () => {
+      resolve((request.result as SceneAsset | undefined) ?? null);
+    };
+    request.onerror = () =>
+      reject(request.error ?? new Error('Could not load imported asset.'));
+    tx.oncomplete = () => db.close();
+  });
+}
+
+export async function getAssetsForProject(projectId: string): Promise<SceneAsset[]> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(ASSETS_STORE, 'readonly');
+    const index = tx.objectStore(ASSETS_STORE).index('projectId');
+    const request = index.getAll(projectId);
+
+    request.onsuccess = () => {
+      resolve((request.result as SceneAsset[]) ?? []);
+    };
+    request.onerror = () =>
+      reject(request.error ?? new Error('Could not load project assets.'));
     tx.oncomplete = () => db.close();
   });
 }
