@@ -1,0 +1,6 @@
+{
+  "name": "ShapeBox",
+  "description": "A clean, mobile-first 3D scene creator built with Three.js.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

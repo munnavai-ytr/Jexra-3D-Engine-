@@ -1,0 +1,165 @@
+import { SceneObject, SceneObjectType, Vec3Tuple } from '@/types/scene';
+
+export const DEFAULT_COLOR_PALETTE: { label: string; hex: string }[] = [
+  { label: 'Blue', hex: '#2563EB' },
+  { label: 'Sky', hex: '#0EA5E9' },
+  { label: 'Teal', hex: '#14B8A6' },
+  { label: 'Green', hex: '#22C55E' },
+  { label: 'Amber', hex: '#F59E0B' },
+  { label: 'Coral', hex: '#F97316' },
+  { label: 'Red', hex: '#EF4444' },
+  { label: 'Slate', hex: '#475569' },
+  { label: 'Charcoal', hex: '#1E293B' },
+  { label: 'Light Gray', hex: '#CBD5E1' },
+  { label: 'White', hex: '#F8FAFC' },
+];
+
+export const SHAPE_LABELS: Record<SceneObjectType, string> = {
+  cube: 'Cube',
+  sphere: 'Sphere',
+  cylinder: 'Cylinder',
+  cone: 'Cone',
+  plane: 'Plane',
+};
+
+export function createId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
+  }
+  return `${prefix}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function roundNum(value: number, precision = 3): number {
+  const factor = Math.pow(10, precision);
+  const rounded = Math.round(value * factor) / factor;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+export function roundVec3(vec: Vec3Tuple, precision = 3): Vec3Tuple {
+  return [
+    roundNum(vec[0], precision),
+    roundNum(vec[1], precision),
+    roundNum(vec[2], precision),
+  ];
+}
+
+export function defaultYForType(type: SceneObjectType): number {
+  return type === 'plane' ? 0.01 : 0.5;
+}
+
+/**
+ * Picks a neat resting spot on the ground grid so new shapes don't overlap directly.
+ */
+export function findNextSpawnPosition(
+  type: SceneObjectType,
+  existing: SceneObject[],
+): Vec3Tuple {
+  const y = defaultYForType(type);
+  const occupied = new Set(
+    existing.map((obj) => `${Math.round(obj.position[0])},${Math.round(obj.position[2])}`),
+  );
+
+  const candidates: [number, number][] = [
+    [0, 0],
+    [1.5, 0],
+    [-1.5, 0],
+    [0, 1.5],
+    [0, -1.5],
+    [1.5, 1.5],
+    [-1.5, 1.5],
+    [1.5, -1.5],
+    [-1.5, -1.5],
+    [3, 0],
+    [-3, 0],
+    [0, 3],
+    [0, -3],
+  ];
+
+  for (const [x, z] of candidates) {
+    if (!occupied.has(`${Math.round(x)},${Math.round(z)}`)) {
+      return [x, y, z];
+    }
+  }
+
+  const angle = existing.length * 0.9;
+  const radius = 2.5 + (existing.length % 3) * 0.9;
+  return [roundNum(Math.cos(angle) * radius, 2), y, roundNum(Math.sin(angle) * radius, 2)];
+}
+
+export function createSceneObject(
+  type: SceneObjectType,
+  existing: SceneObject[],
+  color = '#2563EB',
+): SceneObject {
+  const position = findNextSpawnPosition(type, existing);
+  const rotation: Vec3Tuple = type === 'plane' ? [-Math.PI / 2, 0, 0] : [0, 0, 0];
+
+  return {
+    id: createId(type),
+    type,
+    position,
+    rotation: roundVec3(rotation, 4),
+    scale: type === 'plane' ? [2, 2, 1] : [1, 1, 1],
+    color,
+  };
+}
+
+export function duplicateSceneObject(source: SceneObject): SceneObject {
+  return {
+    id: createId(source.type),
+    type: source.type,
+    position: roundVec3([source.position[0] + 1.2, source.position[1], source.position[2]]),
+    rotation: [...source.rotation] as Vec3Tuple,
+    scale: [...source.scale] as Vec3Tuple,
+    color: source.color,
+    ...(source.name ? { name: `${source.name} copy` } : {}),
+    ...(source.groupId ? { groupId: source.groupId } : {}),
+  };
+}
+
+export function cloneSceneObjects(objects: SceneObject[]): SceneObject[] {
+  return objects.map((obj) => ({
+    id: obj.id,
+    type: obj.type,
+    position: [obj.position[0], obj.position[1], obj.position[2]],
+    rotation: [obj.rotation[0], obj.rotation[1], obj.rotation[2]],
+    scale: [obj.scale[0], obj.scale[1], obj.scale[2]],
+    color: obj.color,
+    ...(obj.name ? { name: obj.name } : {}),
+    ...(obj.groupId ? { groupId: obj.groupId } : {}),
+  }));
+}
+
+export function getObjectDisplayName(
+  objects: SceneObject[],
+  targetId: string,
+): string {
+  const target = objects.find((obj) => obj.id === targetId);
+  if (!target) return 'Object';
+  if (target.name && target.name.trim().length > 0) {
+    return target.name.trim();
+  }
+  const sameType = objects.filter((obj) => obj.type === target.type);
+  const index = sameType.findIndex((obj) => obj.id === targetId);
+  return `${SHAPE_LABELS[target.type]} ${index + 1}`;
+}
+
+export function formatRelativeTime(timestamp: number): string {
+  const diffMs = Date.now() - timestamp;
+  const diffSec = Math.floor(diffMs / 1000);
+  if (diffSec < 60) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDays = Math.floor(diffHr / 24);
+  if (diffDays < 7) return `${diffDays}d ago`;
+  return new Date(timestamp).toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
+export function exportSceneJson(objects: SceneObject[]): string {
+  return JSON.stringify(objects, null, 2);
+}

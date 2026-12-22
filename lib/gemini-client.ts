@@ -1,0 +1,401 @@
+import { SceneObject } from '@/types/scene';
+import { StoredGeminiModel } from '@/lib/ai-storage';
+import { MAX_ACTIONS_PER_REQUEST } from '@/lib/ai-actions';
+
+const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+const SAFE_MODEL_ID_RE = /^[a-zA-Z0-9._-]+$/;
+
+export type GeminiErrorKind =
+  | 'no_key'
+  | 'wrong_key'
+  | 'quota'
+  | 'bad_model'
+  | 'network'
+  | 'bad_response';
+
+export class GeminiClientError extends Error {
+  readonly kind: GeminiErrorKind;
+
+  constructor(kind: GeminiErrorKind, message: string) {
+    super(message);
+    this.name = 'GeminiClientError';
+    this.kind = kind;
+  }
+}
+
+interface RawListModelsResponse {
+  models?: {
+    name?: string;
+    displayName?: string;
+    description?: string;
+    supportedGenerationMethods?: string[];
+  }[];
+  error?: { code?: number; status?: string; message?: string };
+}
+
+function isUsefulSceneModel(id: string): boolean {
+  const lower = id.toLowerCase();
+  if (!lower.startsWith('gemini-')) return false;
+  const skipFragments = [
+    'embedding',
+    'aqa',
+    'imagen',
+    'veo',
+    'lyria',
+    'tts',
+    'transcribe',
+    'live',
+    'audio',
+    'robotics',
+    'computer-use',
+    'image',
+    'banana',
+  ];
+  return !skipFragments.some((frag) => lower.includes(frag));
+}
+
+function scoreModelOrder(id: string): number {
+  const lower = id.toLowerCase();
+  if (lower.includes('helium')) return 0;
+  if (lower.includes('2.5-flash') && !lower.includes('lite')) return 1;
+  if (lower.includes('3') && lower.includes('flash')) return 2;
+  if (lower.includes('2.5-pro')) return 3;
+  if (lower.includes('flash')) return 4;
+  if (lower.includes('pro')) return 5;
+  return 6;
+}
+
+function mapHttpError(status: number, bodyText: string): GeminiClientError {
+  const lower = bodyText.toLowerCase();
+  if (
+    status === 401 ||
+    status === 403 ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('permission_denied')
+  ) {
+    return new GeminiClientError(
+      'wrong_key',
+      'Your Gemini API key looks invalid or does not have access. Check it in Settings.',
+    );
+  }
+  if (status === 429 || lower.includes('resource_exhausted') || lower.includes('quota')) {
+    return new GeminiClientError(
+      'quota',
+      'Quota or rate limit reached for this API key. Wait a moment or try another model in Settings.',
+    );
+  }
+  if (status === 404 || lower.includes('not_found')) {
+    return new GeminiClientError(
+      'bad_model',
+      'This model is not available for your API key. Open Settings, press Test, and pick another model.',
+    );
+  }
+  if (status === 400 && lower.includes('key')) {
+    return new GeminiClientError(
+      'wrong_key',
+      'Your Gemini API key was rejected. Double-check it in Settings.',
+    );
+  }
+  return new GeminiClientError(
+    'bad_response',
+    `Gemini returned an error (${status}). Please try again.`,
+  );
+}
+
+/**
+ * Fetches available generateContent models using ONLY the user's own API key from the browser.
+ */
+export async function fetchAvailableModels(rawApiKey: string): Promise<StoredGeminiModel[]> {
+  const apiKey = rawApiKey.trim();
+  if (!apiKey) {
+    throw new GeminiClientError(
+      'no_key',
+      'Enter your Gemini API key first.',
+    );
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${GEMINI_API_BASE}/models?pageSize=100`, {
+      method: 'GET',
+      headers: {
+        'x-goog-api-key': apiKey,
+      },
+    });
+  } catch {
+    throw new GeminiClientError(
+      'network',
+      'Could not reach Gemini. Check your internet connection and try again.',
+    );
+  }
+
+  if (!response.ok) {
+    const text = await response.text().catch(() => '');
+    throw mapHttpError(response.status, text);
+  }
+
+  let json: RawListModelsResponse;
+  try {
+    json = (await response.json()) as RawListModelsResponse;
+  } catch {
+    throw new GeminiClientError(
+      'bad_response',
+      'Received an unreadable model list from Gemini.',
+    );
+  }
+
+  const allModels = Array.isArray(json.models) ? json.models : [];
+  const filtered: StoredGeminiModel[] = [];
+
+  for (const m of allModels) {
+    const rawName = typeof m.name === 'string' ? m.name : '';
+    const id = rawName.startsWith('models/') ? rawName.slice('models/'.length) : rawName;
+    if (!id || !SAFE_MODEL_ID_RE.test(id)) continue;
+    const methods = Array.isArray(m.supportedGenerationMethods)
+      ? m.supportedGenerationMethods
+      : [];
+    if (!methods.includes('generateContent')) continue;
+    if (!isUsefulSceneModel(id)) continue;
+
+    filtered.push({
+      id,
+      displayName: m.displayName?.trim() || id,
+      description: m.description?.trim(),
+    });
+  }
+
+  filtered.sort((a, b) => {
+    const scoreDiff = scoreModelOrder(a.id) - scoreModelOrder(b.id);
+    if (scoreDiff !== 0) return scoreDiff;
+    return a.id.localeCompare(b.id);
+  });
+
+  if (filtered.length === 0) {
+    throw new GeminiClientError(
+      'bad_model',
+      'Your key works, but no compatible Gemini text models were returned.',
+    );
+  }
+
+  return filtered;
+}
+
+const SYSTEM_INSTRUCTION = `You are a 3D scene builder assistant inside ShapeBox.
+The user may write in English or Bangla (বাংলা). Always write your short "reply" in the same language the user used.
+
+Coordinate system and units:
+- Right-handed Y-up coordinates. 1 unit = 1 meter.
+- The ground floor is y = 0. +Y is up, +X is right, +Z is toward the viewer.
+- Base primitive sizes when scale is [1, 1, 1]:
+  * "cube": width 1, height 1, depth 1 (centered at its position, so to sit on ground y = scaleY / 2)
+  * "sphere": diameter 1, radius 0.5 (centered at its position, so to sit on ground y = scaleY / 2)
+  * "cylinder": diameter 1, height 1 (centered at its position, so to sit on ground y = scaleY / 2)
+  * "cone": base diameter 1, height 1 (centered at its position, so to sit on ground y = scaleY / 2)
+  * "plane": width 1, height 1 flat facing +Z; to lie flat on the floor use rotation [-1.5708, 0, 0] and y = 0.01.
+- Objects MUST rest on the ground (y = 0) or neatly on top of another object's top surface (never float or sink below ground).
+- Use ONLY these shape types: "cube", "sphere", "cylinder", "cone", "plane".
+- Build complex things (tables, chairs, houses, trees, cars, lamps, snowmen, beds, sofas) out of multiple well-proportioned primitive shapes.
+- Always set a helpful human-readable "name" (e.g. "Table top", "Table leg 1") and share a common "groupId" (e.g. "table_1", "chair_1") on all parts of the same object so future requests can easily find, move, recolor, or delete "the table" or "the chair".
+- Colors must be valid 6-digit hex strings like "#8B5A2B" or "#2563EB".
+- Rotation is in radians [rx, ry, rz].
+- Scale values must be finite numbers between 0.05 and 20.
+- Keep positions within [-50, 50] on X and Z, and [-5, 50] on Y.
+
+Actions rules:
+- Use "add" to create new objects (include type, position, rotation, scale, color, name, groupId).
+- Use "update" with an exact existing "id" from the scene JSON to change position, rotation, scale, color, name, groupId, or type.
+- Use "delete" with an exact existing "id" from the scene JSON to remove an object.
+- Do not modify or delete unrelated objects unless asked.
+- Return at most ${MAX_ACTIONS_PER_REQUEST} actions per request.
+- If the user asks something you cannot do or just says hello, return an empty "actions" array with a brief helpful "reply".
+- Respond with JSON ONLY matching the provided schema.`;
+
+const RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    reply: {
+      type: 'STRING',
+      description: 'Short friendly reply in the same language as the user (English or Bangla).',
+    },
+    actions: {
+      type: 'ARRAY',
+      description: 'List of scene edits to apply in order.',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          action: {
+            type: 'STRING',
+            enum: ['add', 'update', 'delete'],
+          },
+          id: {
+            type: 'STRING',
+            description: 'Required for update and delete: exact existing object id.',
+          },
+          type: {
+            type: 'STRING',
+            enum: ['cube', 'sphere', 'cylinder', 'cone', 'plane'],
+          },
+          position: {
+            type: 'ARRAY',
+            items: { type: 'NUMBER' },
+            minItems: 3,
+            maxItems: 3,
+          },
+          rotation: {
+            type: 'ARRAY',
+            items: { type: 'NUMBER' },
+            minItems: 3,
+            maxItems: 3,
+          },
+          scale: {
+            type: 'ARRAY',
+            items: { type: 'NUMBER' },
+            minItems: 3,
+            maxItems: 3,
+          },
+          color: {
+            type: 'STRING',
+            description: '6-digit hex color such as #2563EB.',
+          },
+          name: {
+            type: 'STRING',
+            description: 'Short readable label such as Table top or Left leg.',
+          },
+          groupId: {
+            type: 'STRING',
+            description: 'Shared identifier for parts of one multi-shape object, e.g. table_1.',
+          },
+        },
+        required: ['action'],
+      },
+    },
+  },
+  required: ['reply', 'actions'],
+};
+
+export interface AskGeminiParams {
+  apiKey: string;
+  model: string;
+  userMessage: string;
+  objects: SceneObject[];
+  selectedId: string | null;
+}
+
+/**
+ * Sends user message, current scene JSON, and selectedId directly from the browser
+ * to the user's chosen Gemini model using a strict JSON response schema.
+ */
+export async function askGeminiForSceneActions({
+  apiKey,
+  model,
+  userMessage,
+  objects,
+  selectedId,
+}: AskGeminiParams): Promise<unknown> {
+  const cleanKey = apiKey.trim();
+  if (!cleanKey) {
+    throw new GeminiClientError(
+      'no_key',
+      'No Gemini API key saved. Open Settings to add and test your key.',
+    );
+  }
+
+  const cleanModel = model.trim();
+  if (!cleanModel || !SAFE_MODEL_ID_RE.test(cleanModel)) {
+    throw new GeminiClientError(
+      'bad_model',
+      'No valid Gemini model selected. Open Settings, press Test, and pick a model.',
+    );
+  }
+
+  const userPayload = [
+    `User request: ${userMessage.trim()}`,
+    `Selected object id: ${selectedId ?? 'none'}`,
+    `Current scene objects JSON:\n${JSON.stringify(objects)}`,
+  ].join('\n\n');
+
+  let response: Response;
+  try {
+    response = await fetch(
+      `${GEMINI_API_BASE}/models/${encodeURIComponent(cleanModel)}:generateContent`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': cleanKey,
+        },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: SYSTEM_INSTRUCTION }],
+          },
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: userPayload }],
+            },
+          ],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            responseSchema: RESPONSE_SCHEMA,
+          },
+        }),
+      },
+    );
+  } catch {
+    throw new GeminiClientError(
+      'network',
+      'Network error while contacting Gemini. Check your connection and try again.',
+    );
+  }
+
+  if (!response.ok) {
+    const errBody = await response.text().catch(() => '');
+    throw mapHttpError(response.status, errBody);
+  }
+
+  let data: {
+    candidates?: {
+      finishReason?: string;
+      content?: { parts?: { text?: string }[] };
+    }[];
+  };
+  try {
+    data = await response.json();
+  } catch {
+    throw new GeminiClientError(
+      'bad_response',
+      'Gemini returned unreadable data. Scene unchanged.',
+    );
+  }
+
+  const textPart = data.candidates?.[0]?.content?.parts?.find(
+    (p) => typeof p.text === 'string' && p.text.trim().length > 0,
+  )?.text;
+
+  if (!textPart) {
+    const finish = data.candidates?.[0]?.finishReason;
+    throw new GeminiClientError(
+      'bad_response',
+      finish === 'SAFETY'
+        ? 'Gemini blocked this request for safety reasons. Scene unchanged.'
+        : 'Gemini returned an empty response. Scene unchanged.',
+    );
+  }
+
+  // Strip optional accidental markdown fences if a model adds them
+  const cleanedJson = textPart
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+
+  try {
+    return JSON.parse(cleanedJson);
+  } catch {
+    throw new GeminiClientError(
+      'bad_response',
+      'Gemini did not return valid JSON. Scene unchanged.',
+    );
+  }
+}
