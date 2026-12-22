@@ -1,18 +1,57 @@
-import { StudioSettings } from '@/types/scene';
+import { QualityLevel, StudioSettings } from '@/types/scene';
 
 const SETTINGS_KEY = 'shapebox-settings-v1';
+
+export const QUALITY_LEVELS: { id: QualityLevel; label: string; description: string }[] = [
+  { id: 'low', label: 'Low', description: 'Fastest for phones and older devices' },
+  { id: 'medium', label: 'Medium', description: 'Balanced textures and soft shadows' },
+  { id: 'high', label: 'High', description: 'Sharpest shadows and ambient occlusion' },
+];
+
+export function detectDefaultQuality(): QualityLevel {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return 'medium';
+  }
+  const nav = navigator as Navigator & { deviceMemory?: number };
+  const cores = typeof nav.hardwareConcurrency === 'number' ? nav.hardwareConcurrency : 4;
+  const memory = typeof nav.deviceMemory === 'number' ? nav.deviceMemory : 4;
+  const isSmallTouch =
+    Math.min(window.screen?.width || 1024, window.screen?.height || 768) <= 500 &&
+    nav.maxTouchPoints > 0;
+
+  if (memory <= 3 || cores <= 4 && isSmallTouch) {
+    return 'low';
+  }
+  if (memory <= 4 && isSmallTouch) {
+    return 'low';
+  }
+  if (cores >= 8 && memory >= 8 && !isSmallTouch) {
+    return 'high';
+  }
+  return 'medium';
+}
+
+function isValidQuality(value: unknown): value is QualityLevel {
+  return value === 'low' || value === 'medium' || value === 'high';
+}
 
 export const DEFAULT_SETTINGS: StudioSettings = {
   showGrid: true,
   snapToGrid: false,
   showShadows: true,
+  quality: 'medium',
 };
 
 export function loadStudioSettings(): StudioSettings {
   if (typeof window === 'undefined') return DEFAULT_SETTINGS;
   try {
     const raw = window.localStorage.getItem(SETTINGS_KEY);
-    if (!raw) return DEFAULT_SETTINGS;
+    if (!raw) {
+      return {
+        ...DEFAULT_SETTINGS,
+        quality: detectDefaultQuality(),
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<StudioSettings>;
     return {
       showGrid: typeof parsed.showGrid === 'boolean' ? parsed.showGrid : DEFAULT_SETTINGS.showGrid,
@@ -22,9 +61,13 @@ export function loadStudioSettings(): StudioSettings {
         typeof parsed.showShadows === 'boolean'
           ? parsed.showShadows
           : DEFAULT_SETTINGS.showShadows,
+      quality: isValidQuality(parsed.quality) ? parsed.quality : detectDefaultQuality(),
     };
   } catch {
-    return DEFAULT_SETTINGS;
+    return {
+      ...DEFAULT_SETTINGS,
+      quality: detectDefaultQuality(),
+    };
   }
 }
 

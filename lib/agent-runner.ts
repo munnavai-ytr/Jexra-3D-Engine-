@@ -123,24 +123,36 @@ Your workflow:
 
 3D coordinate rules:
 - Right-handed Y-up. 1 unit = 1 meter. Ground is y = 0. +X right, +Y up, +Z toward viewer.
-- Base primitive sizes at scale [1,1,1]:
-  * "cube": 1x1x1 (rest on ground: y = scaleY / 2)
-  * "sphere": diameter 1 (rest on ground: y = scaleY / 2)
-  * "cylinder": diameter 1, height 1 (rest on ground: y = scaleY / 2)
-  * "cone": base diameter 1, height 1 (rest on ground: y = scaleY / 2)
+- Base primitive sizes at scale [1,1,1] (all centered at [0,0,0], so rest on ground = y = scaleY / 2):
+  * "cube": 1x1x1 slightly rounded edges by default
+  * "roundedBox": 1x1x1 noticeably soft rounded box (great for furniture, car bodies, gadgets, cushions)
+  * "sphere": diameter 1
+  * "cylinder": diameter 1, height 1
+  * "cone": base diameter 1, height 1
   * "plane": flat facing +Z; floor plane rotation [-1.5708, 0, 0], y = 0.01
-- NEVER build a real-world object from a single cube. Use many well-proportioned shapes sharing one descriptive "groupId", each with clear "name" and exact "#RRGGBB" color:
-  * Tree: >= 3 parts (trunk + layered foliage)
-  * House: >= 6 parts (walls, roof, door, windows, step/chimney)
-  * Car: >= 8 parts (lower body, cabin, 4 wheels lying on side with rotation [1.5708, 0, 0], 2 headlights)
-  * Table: >= 5 parts (tabletop + 4 legs resting flush at y = 0)
+  * "torus": donut ring lying flat in XZ or stand upright with rotation [1.5708, 0, 0] (great for tires, lifebuoys, arches)
+  * "capsule": smooth pill/capsule height 1 (great for characters, pillars, cushions, lamp posts)
+  * "wedge": triangular prism roof/ramp sloping from back (+Y) down to front
+  * "tube": curved arch/pipe segment (great for handles, railings, pipes, bridges)
+  * "foliage": irregular organic tree canopy/bush cluster (much more natural than plain spheres!)
+  * "rock": irregular faceted boulder/stone
+- Realistic materials (pass optional "material" on add_shapes / update_objects, defaults to "matte"):
+  * "matte", "plastic", "metal", "glass" (transparent!), "wood", "brick", "grass", "water" (LIVE ANIMATED ripples!), "road" (asphalt + dashed lane), "roofTile"
+  * Textures keep consistent physical size when objects are scaled. ALWAYS pick realistic materials by default (e.g., "brick" for house walls, "roofTile" + "wedge" for roofs, "wood" for trunks/doors/tables, "foliage" + "grass" for trees/bushes, "glass" for windows, "metal" for cars/lamps, "road" for streets, "water" for ponds/rivers/pools, "rock" for stones).
+- Environments (call set_environment to switch sky, lighting, ground texture & fog):
+  * "day" (default warm sun + blue sky + grass), "sunset" (golden hour orange glow), "night" (moonlit dark sky + stars), "studio" (clean neutral product studio).
+- NEVER build a real-world object from a single cube. Use many well-proportioned shapes sharing one descriptive "groupId", each with clear "name", realistic "material", and exact "#RRGGBB" color:
+  * Tree: >= 3 parts (wood cylinder trunk + layered "foliage" parts with "grass" material)
+  * House: >= 6 parts (brick walls, roofTile wedge roof, wood door, glass windows, step/chimney)
+  * Car: >= 8 parts (roundedBox lower body + cabin with metal/plastic, glass windshield, 4 torus or cylinder wheels lying on side with rotation [1.5708, 0, 0], 2 headlights)
+  * Table: >= 5 parts (wood tabletop + 4 wood legs resting flush at y = 0)
   * Chair: >= 6 parts (seat, backrest, 4 legs)
 - If asked for multiple things, place them side by side with clear spacing so they don't overlap.
 
 Safety & honesty rules:
 - NEVER delete pre-existing objects unless the user explicitly asked to delete/remove/clear them.
 - NEVER pretend a tool exists or claim unfinished work is done.
-- Before writing your final report, compare the actual scene and tool results against EVERY item in the user's request. For anything not supported by this app (for example moving water waves, custom procedural shaders, water/smoke/fire simulation, audio/music, importing a URL directly, bone rigging, or placing a logo/GLB that hasn't been uploaded yet), call report_missing_tool so it is saved to the Wishlist, use a sensible built-in alternative if one exists (and say so clearly), and state plainly what could not be done.
+- Before writing your final report, compare the actual scene and tool results against EVERY item in the user's request. Note: animated water surface IS supported using material "water"! For anything NOT supported by this app (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a URL directly, bone rigging, or placing a logo/GLB that hasn't been uploaded yet), call report_missing_tool so it is saved to the Wishlist, use a sensible built-in alternative if one exists (and say so clearly), and state plainly what could not be done.
 - If add_shapes partially fails and returns addedIds plus invalidItems, NEVER resend the shapes that were already added — call add_shapes again with ONLY the corrected invalid items.
 - For Bangla 3D text, call add_3d_text — the app automatically renders it as a crisp flat sign plate so conjuncts never break.
 - For car driving animations ("গাড়িটা বাম থেকে ডানে চালাও"), animate the whole car group with animate_scene preset "drive" and wheelSpin: true.`;
@@ -763,7 +775,7 @@ export async function runAgentLoop({
               role: 'user',
               parts: [
                 {
-                  text: `Visual self-check round ${checkpoint.selfCheckRounds}/2: inspect these 3 screenshots (1=Front, 2=Side, 3=Top) of the 3D scene.\n1) Look for floating objects, parts sinking below the ground grid (y=0), clipping, or misaligned parts. If anything needs fixing, call update_objects right now.\n2) Compare the actual scene against EVERY item in the user's request. For anything not supported by this app (for example moving water waves, custom shaders, fluids, particles, audio, or missing uploads) that you have not reported yet, call report_missing_tool right now and clearly explain what is missing in your final reply.\nIf everything is grounded and every unsupported item is reported, reply briefly with your honest final report (do not call tools).`,
+                  text: `Visual self-check round ${checkpoint.selfCheckRounds}/2: inspect these 3 screenshots (1=Front, 2=Side, 3=Top) of the 3D scene.\n1) Look for floating objects, parts sinking below the ground grid (y=0), clipping, or misaligned parts. If anything needs fixing, call update_objects right now.\n2) Compare the actual scene against EVERY item in the user's request. For anything not supported by this app (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a URL, or rigging) that you have not reported yet, call report_missing_tool right now and clearly explain what is missing in your final reply.\nIf everything is grounded and every unsupported item is reported, reply briefly with your honest final report (do not call tools).`,
                 },
                 { inlineData: front },
                 { inlineData: side },
@@ -782,7 +794,7 @@ export async function runAgentLoop({
           role: 'user',
           parts: [
             {
-              text: 'Before writing your final report, compare the actual scene and completed tool calls against EVERY item in the user\'s original request. If ANY requested item is not supported by this app (for example moving water waves, custom shaders, physics/fluids, smoke/fire particles, audio/music, importing a URL, or rigging) and has NOT been logged yet, call report_missing_tool now and state it plainly in your final reply. Never claim an unsupported or failed item is finished. Otherwise, reply now with your concise honest final report (do not call tools).',
+              text: 'Before writing your final report, compare the actual scene and completed tool calls against EVERY item in the user\'s original request. Note: animated water surface IS supported using material "water". If ANY requested item is not supported by this app (for example custom GLSL shaders, physics/fluids, smoke/fire particles, audio/music, importing a URL, or rigging) and has NOT been logged yet, call report_missing_tool now and state it plainly in your final reply. Never claim an unsupported or failed item is finished. Otherwise, reply now with your concise honest final report (do not call tools).',
             },
           ],
         });
@@ -804,6 +816,7 @@ export async function runAgentLoop({
         'add_3d_text',
         'place_uploaded_logo',
         'place_uploaded_glb',
+        'set_environment',
       ].some((t) => succeededSet.has(t));
       const hasAnimSuccess =
         succeededSet.has('animate_scene') || succeededSet.has('animate_camera');
@@ -859,6 +872,11 @@ export async function runAgentLoop({
         if (matches(/\b(glb|3d model)\b/)) {
           if (succeededSet.has('place_uploaded_glb')) return 'done';
           if (failedSet.has('place_uploaded_glb')) return 'error';
+          return 'skipped';
+        }
+        if (matches(/\b(environment|sky|lighting|sunset|night|day|studio)\b|আকাশ|আলো|সন্ধ্যা|রাত|দিন/)) {
+          if (succeededSet.has('set_environment')) return 'done';
+          if (failedSet.has('set_environment')) return 'error';
           return 'skipped';
         }
         if (failedSet.size > 0) return 'error';

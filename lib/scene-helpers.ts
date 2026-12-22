@@ -14,11 +14,33 @@ export const DEFAULT_COLOR_PALETTE: { label: string; hex: string }[] = [
   { label: 'White', hex: '#F8FAFC' },
 ];
 
+export const PRIMITIVE_SHAPE_TYPES: readonly PrimitiveShapeType[] = [
+  'cube',
+  'roundedBox',
+  'sphere',
+  'cylinder',
+  'cone',
+  'capsule',
+  'torus',
+  'wedge',
+  'tube',
+  'foliage',
+  'rock',
+  'plane',
+] as const;
+
 export const SHAPE_LABELS: Record<SceneObjectType, string> = {
   cube: 'Cube',
+  roundedBox: 'Round Box',
   sphere: 'Sphere',
   cylinder: 'Cylinder',
   cone: 'Cone',
+  capsule: 'Capsule',
+  torus: 'Torus',
+  wedge: 'Wedge',
+  tube: 'Tube',
+  foliage: 'Foliage',
+  rock: 'Rock',
   plane: 'Plane',
   text: '3D Text',
   svg: 'SVG Logo',
@@ -35,9 +57,16 @@ export function hasBanglaText(text: string): boolean {
 export function isPrimitiveType(type: SceneObjectType): type is PrimitiveShapeType {
   return (
     type === 'cube' ||
+    type === 'roundedBox' ||
     type === 'sphere' ||
     type === 'cylinder' ||
     type === 'cone' ||
+    type === 'capsule' ||
+    type === 'torus' ||
+    type === 'wedge' ||
+    type === 'tube' ||
+    type === 'foliage' ||
+    type === 'rock' ||
     type === 'plane'
   );
 }
@@ -132,6 +161,7 @@ export function cloneSceneObject(obj: SceneObject): SceneObject {
     rotation: [obj.rotation[0], obj.rotation[1], obj.rotation[2]],
     scale: [obj.scale[0], obj.scale[1], obj.scale[2]],
     color: obj.color,
+    ...(obj.material !== undefined ? { material: obj.material } : {}),
     ...(obj.name !== undefined ? { name: obj.name } : {}),
     ...(obj.groupId !== undefined ? { groupId: obj.groupId } : {}),
     ...(obj.text !== undefined ? { text: obj.text } : {}),
@@ -213,6 +243,7 @@ export function serializeForAi(objects: SceneObject[]) {
     rotation: obj.rotation,
     scale: obj.scale,
     color: obj.color,
+    ...(obj.material ? { material: obj.material } : {}),
     ...(obj.name ? { name: obj.name } : {}),
     ...(obj.groupId ? { groupId: obj.groupId } : {}),
     ...(obj.type === 'text' && obj.text ? { text: obj.text } : {}),

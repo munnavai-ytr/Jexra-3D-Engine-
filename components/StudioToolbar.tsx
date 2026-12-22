@@ -20,13 +20,16 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import { PrimitiveShapeType, TransformMode } from '@/types/scene';
-import { DEFAULT_COLOR_PALETTE, SHAPE_LABELS } from '@/lib/scene-helpers';
+import { MaterialPresetId, PrimitiveShapeType, TransformMode } from '@/types/scene';
+import {
+  DEFAULT_COLOR_PALETTE,
+  PRIMITIVE_SHAPE_TYPES,
+  SHAPE_LABELS,
+} from '@/lib/scene-helpers';
+import { MATERIAL_PRESETS } from '@/lib/pbr-materials';
 import { ShapeIcon } from '@/components/ShapeIcon';
 
 export type ActivePopover = 'add' | 'color' | null;
-
-const SHAPE_TYPES: PrimitiveShapeType[] = ['cube', 'sphere', 'cylinder', 'cone', 'plane'];
 
 interface StudioToolbarProps {
   activePopover: ActivePopover;
@@ -36,7 +39,9 @@ interface StudioToolbarProps {
   onSetTransformMode: (mode: TransformMode) => void;
   hasSelection: boolean;
   canColorSelection: boolean;
+  canMaterialSelection: boolean;
   selectedColor: string | null;
+  selectedMaterial: MaterialPresetId | null;
   onAddShape: (type: PrimitiveShapeType) => void;
   onOpenAddText: () => void;
   onPickSvg: () => void;
@@ -45,6 +50,7 @@ interface StudioToolbarProps {
   onOpenAi: () => void;
   aiOpen: boolean;
   onChangeColor: (hex: string) => void;
+  onChangeMaterial: (material: MaterialPresetId) => void;
   onDuplicate: () => void;
   onDelete: () => void;
   onUndo: () => void;
@@ -64,7 +70,9 @@ export function StudioToolbar({
   onSetTransformMode,
   hasSelection,
   canColorSelection,
+  canMaterialSelection,
   selectedColor,
+  selectedMaterial,
   onAddShape,
   onOpenAddText,
   onPickSvg,
@@ -73,6 +81,7 @@ export function StudioToolbar({
   onOpenAi,
   aiOpen,
   onChangeColor,
+  onChangeMaterial,
   onDuplicate,
   onDelete,
   onUndo,
@@ -107,18 +116,22 @@ export function StudioToolbar({
               </button>
             </div>
 
-            <div className="grid grid-cols-5 gap-2">
-              {SHAPE_TYPES.map((type) => (
-                <button
-                  key={type}
-                  type="button"
-                  onClick={() => onAddShape(type)}
-                  className="flex min-h-[62px] flex-col items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-1 py-2 text-xs font-medium text-slate-800 transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 active:scale-[0.97] cursor-pointer"
-                >
-                  <ShapeIcon type={type} className="h-5 w-5" />
-                  <span className="whitespace-nowrap">{SHAPE_LABELS[type]}</span>
-                </button>
-              ))}
+            <div className="max-h-[42vh] overflow-y-auto pr-0.5">
+              <div className="grid grid-cols-4 gap-2">
+                {PRIMITIVE_SHAPE_TYPES.map((type) => (
+                  <button
+                    key={type}
+                    type="button"
+                    onClick={() => onAddShape(type)}
+                    className="flex min-h-[60px] flex-col items-center justify-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-1 py-2 text-[11px] font-medium text-slate-800 transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 active:scale-[0.97] cursor-pointer"
+                  >
+                    <ShapeIcon type={type} className="h-5 w-5" />
+                    <span className="max-w-full truncate whitespace-nowrap">
+                      {SHAPE_LABELS[type]}
+                    </span>
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="mt-3 border-t border-slate-100 pt-3">
@@ -173,11 +186,11 @@ export function StudioToolbar({
             className="pointer-events-auto mb-2 w-full max-w-md rounded-2xl border border-slate-200 bg-white p-3.5 shadow-lg shadow-slate-900/8"
           >
             <div className="mb-3 flex items-center justify-between px-0.5">
-              <span className="text-sm font-semibold text-slate-900">Color</span>
+              <span className="text-sm font-semibold text-slate-900">Color &amp; Material</span>
               <button
                 type="button"
                 onClick={onClosePopover}
-                aria-label="Close Color panel"
+                aria-label="Close Color and Material panel"
                 className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
               >
                 <X className="h-4 w-4" />
@@ -226,6 +239,40 @@ export function StudioToolbar({
                 />
               </label>
             </div>
+
+            {canMaterialSelection && (
+              <div className="mt-3.5 border-t border-slate-100 pt-3">
+                <p className="mb-2 px-0.5 text-xs font-semibold text-slate-600">
+                  Material
+                </p>
+                <div className="grid grid-cols-5 gap-1.5">
+                  {MATERIAL_PRESETS.map((preset) => {
+                    const active = (selectedMaterial ?? 'matte') === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => onChangeMaterial(preset.id)}
+                        className={`flex min-h-[44px] flex-col items-center justify-center gap-1 rounded-xl border px-1 py-1.5 text-[10px] font-semibold transition-colors active:scale-95 cursor-pointer ${
+                          active
+                            ? 'border-blue-600 bg-blue-50 text-blue-700 ring-1 ring-inset ring-blue-200'
+                            : 'border-slate-200 bg-white text-slate-700 hover:border-blue-300 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span
+                          className="h-3 w-3 rounded-full border border-black/15"
+                          style={{ backgroundColor: preset.swatchColor }}
+                          aria-hidden="true"
+                        />
+                        <span className="max-w-full truncate whitespace-nowrap">
+                          {preset.label}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </motion.div>
         )}
       </AnimatePresence>

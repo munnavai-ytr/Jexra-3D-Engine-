@@ -1,10 +1,38 @@
 import type { SceneAnimation } from '@/types/animation';
 
-export type PrimitiveShapeType = 'cube' | 'sphere' | 'cylinder' | 'cone' | 'plane';
+export type PrimitiveShapeType =
+  | 'cube'
+  | 'sphere'
+  | 'cylinder'
+  | 'cone'
+  | 'plane'
+  | 'roundedBox'
+  | 'torus'
+  | 'capsule'
+  | 'wedge'
+  | 'tube'
+  | 'foliage'
+  | 'rock';
 
 export type CustomObjectType = 'text' | 'svg' | 'image' | 'glb';
 
 export type SceneObjectType = PrimitiveShapeType | CustomObjectType;
+
+export type MaterialPresetId =
+  | 'matte'
+  | 'plastic'
+  | 'metal'
+  | 'glass'
+  | 'wood'
+  | 'brick'
+  | 'grass'
+  | 'water'
+  | 'road'
+  | 'roofTile';
+
+export type EnvironmentPresetId = 'day' | 'sunset' | 'night' | 'studio';
+
+export type QualityLevel = 'low' | 'medium' | 'high';
 
 export type Vec3Tuple = [number, number, number];
 
@@ -21,6 +49,7 @@ export interface SceneObject {
   rotation: Vec3Tuple;
   scale: Vec3Tuple;
   color: string;
+  material?: MaterialPresetId;
   name?: string;
   groupId?: string;
   // Optional fields for 3D text, logos, and imported GLB models
@@ -50,10 +79,12 @@ export interface SceneProject {
   objects: SceneObject[];
   thumbnail?: string;
   animation?: SceneAnimation;
+  environment?: EnvironmentPresetId;
 }
 
 export interface StudioSettings {
   showGrid: boolean;
   snapToGrid: boolean;
   showShadows: boolean;
+  quality: QualityLevel;
 }

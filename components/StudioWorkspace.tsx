@@ -5,15 +5,21 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
   ArrowLeft,
+  CloudSun,
   Download,
   FileBox,
   Film,
   Image as ImageIcon,
   Layers,
+  Moon,
   RotateCcw,
   SlidersHorizontal,
+  Sun,
+  Sunset,
 } from 'lucide-react';
 import {
+  EnvironmentPresetId,
+  MaterialPresetId,
   PrimitiveShapeType,
   SceneObject,
   SceneProject,
@@ -21,6 +27,7 @@ import {
   TransformMode,
   Vec3Tuple,
 } from '@/types/scene';
+import { ENVIRONMENT_PRESETS } from '@/lib/environment-presets';
 import {
   AnimationPresetId,
   AnimationTargetKind,
@@ -98,6 +105,7 @@ const MAX_HISTORY = 50;
 interface SceneSnapshot {
   objects: SceneObject[];
   animation: SceneAnimation;
+  environment: EnvironmentPresetId;
 }
 
 export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
@@ -121,6 +129,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
   const [objects, setObjects] = useState<SceneObject[]>([]);
   const [animation, setAnimation] = useState<SceneAnimation>(() => createEmptyAnimation());
+  const [environment, setEnvironment] = useState<EnvironmentPresetId>('day');
   const [past, setPast] = useState<SceneSnapshot[]>([]);
   const [future, setFuture] = useState<SceneSnapshot[]>([]);
 
@@ -129,6 +138,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const [transformMode, setTransformMode] = useState<TransformMode>('translate');
   const [activePopover, setActivePopover] = useState<ActivePopover>(null);
   const [objectsOpen, setObjectsOpen] = useState(false);
+  const [envOpen, setEnvOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportingGlb, setExportingGlb] = useState(false);
   const [videoExportOpen, setVideoExportOpen] = useState(false);
@@ -174,6 +184,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const noticeTimerRef = useRef<number | null>(null);
   const objectsRef = useRef<SceneObject[]>(objects);
   const animationRef = useRef<SceneAnimation>(animation);
+  const environmentRef = useRef<EnvironmentPresetId>(environment);
   const playheadRef = useRef<number>(playheadTime);
   const selectedIdRef = useRef<string | null>(selectedId);
 
@@ -193,6 +204,10 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   useEffect(() => {
     animationRef.current = animation;
   }, [animation]);
+
+  useEffect(() => {
+    environmentRef.current = environment;
+  }, [environment]);
 
   useEffect(() => {
     playheadRef.current = playheadTime;
@@ -263,6 +278,14 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     });
   }, [objects, selectionInfo.selectedIds]);
 
+  const canMaterialSelection = useMemo(() => {
+    if (selectionInfo.selectedIds.length === 0) return false;
+    return selectionInfo.selectedIds.some((id) => {
+      const o = objects.find((item) => item.id === id);
+      return Boolean(o && isPrimitiveType(o.type));
+    });
+  }, [objects, selectionInfo.selectedIds]);
+
   // Load studio preferences and project from IndexedDB
   useEffect(() => {
     let cancelled = false;
@@ -286,10 +309,13 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setNameDraft(found.name);
         const loadedObjects = cloneSceneObjects(found.objects);
         const loadedAnim = cloneAnimation(found.animation);
+        const loadedEnv: EnvironmentPresetId = found.environment ?? 'day';
         setObjects(loadedObjects);
         setAnimation(loadedAnim);
+        setEnvironment(loadedEnv);
         objectsRef.current = loadedObjects;
         animationRef.current = loadedAnim;
+        environmentRef.current = loadedEnv;
         setPast([]);
         setFuture([]);
         setIsDirty(false);
@@ -341,10 +367,15 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   }, [animateMode, isPlaying]);
 
   const commitSceneState = useCallback(
-    (nextObjects: SceneObject[], nextAnimation?: SceneAnimation) => {
+    (
+      nextObjects: SceneObject[],
+      nextAnimation?: SceneAnimation,
+      nextEnvironment?: EnvironmentPresetId,
+    ) => {
       const prevSnapshot: SceneSnapshot = {
         objects: cloneSceneObjects(objectsRef.current),
         animation: cloneAnimation(animationRef.current),
+        environment: environmentRef.current,
       };
       setPast((h) => {
         const updated = [...h, prevSnapshot];
@@ -356,10 +387,13 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         cloneAnimation(nextAnimation ?? animationRef.current),
         nextObjects,
       );
+      const resolvedEnv = nextEnvironment ?? environmentRef.current;
       objectsRef.current = nextObjects;
       animationRef.current = resolvedAnim;
+      environmentRef.current = resolvedEnv;
       setObjects(nextObjects);
       setAnimation(resolvedAnim);
+      setEnvironment(resolvedEnv);
       setFuture([]);
       setIsDirty(true);
       setSaveStatus('idle');
@@ -805,6 +839,37 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     [selectionInfo.selectedIds, commitObjects],
   );
 
+  const handleChangeMaterial = useCallback(
+    (material: MaterialPresetId) => {
+      if (selectionInfo.selectedIds.length === 0) return;
+      const targetSet = new Set(selectionInfo.selectedIds);
+      const list = objectsRef.current;
+      let changed = false;
+
+      const next = list.map((obj) => {
+        if (!targetSet.has(obj.id)) return obj;
+        if (!isPrimitiveType(obj.type)) return obj;
+        if ((obj.material ?? 'matte') === material) return obj;
+        changed = true;
+        return { ...obj, material };
+      });
+
+      if (changed) {
+        commitObjects(next);
+      }
+    },
+    [selectionInfo.selectedIds, commitObjects],
+  );
+
+  const handleChangeEnvironment = useCallback(
+    (nextEnv: EnvironmentPresetId) => {
+      setEnvOpen(false);
+      if (nextEnv === environmentRef.current) return;
+      commitSceneState(objectsRef.current, animationRef.current, nextEnv);
+    },
+    [commitSceneState],
+  );
+
   const handleDuplicate = useCallback(() => {
     const ids = selectionInfo.selectedIds;
     if (ids.length === 0) return;
@@ -869,15 +934,19 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       {
         objects: cloneSceneObjects(objectsRef.current),
         animation: cloneAnimation(animationRef.current),
+        environment: environmentRef.current,
       },
       ...prevFuture,
     ]);
     const restoredObjs = cloneSceneObjects(previous.objects);
     const restoredAnim = cloneAnimation(previous.animation);
+    const restoredEnv = previous.environment ?? 'day';
     objectsRef.current = restoredObjs;
     animationRef.current = restoredAnim;
+    environmentRef.current = restoredEnv;
     setObjects(restoredObjs);
     setAnimation(restoredAnim);
+    setEnvironment(restoredEnv);
     setSelectedId((curr) =>
       curr && restoredObjs.some((o) => o.id === curr) ? curr : null,
     );
@@ -895,14 +964,18 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       {
         objects: cloneSceneObjects(objectsRef.current),
         animation: cloneAnimation(animationRef.current),
+        environment: environmentRef.current,
       },
     ]);
     const restoredObjs = cloneSceneObjects(nextState.objects);
     const restoredAnim = cloneAnimation(nextState.animation);
+    const restoredEnv = nextState.environment ?? 'day';
     objectsRef.current = restoredObjs;
     animationRef.current = restoredAnim;
+    environmentRef.current = restoredEnv;
     setObjects(restoredObjs);
     setAnimation(restoredAnim);
+    setEnvironment(restoredEnv);
     setSelectedId((curr) =>
       curr && restoredObjs.some((o) => o.id === curr) ? curr : null,
     );
@@ -924,6 +997,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         updatedAt: Date.now(),
         objects: cloneSceneObjects(objectsRef.current),
         animation: cloneAnimation(animationRef.current),
+        environment: environmentRef.current,
         thumbnail,
       };
       await saveProject(record);
@@ -948,6 +1022,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   // Animation timeline actions
   const handleToggleAnimateMode = useCallback(() => {
     setActivePopover(null);
+    setEnvOpen(false);
     setExportOpen(false);
     setIsPlaying(false);
     setSelectedKeyframe(null);
@@ -1187,6 +1262,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   }, [nameDraft, projectMeta]);
 
   const handleTogglePopover = useCallback((popover: Exclude<ActivePopover, null>) => {
+    setEnvOpen(false);
     setExportOpen(false);
     setActivePopover((curr) => (curr === popover ? null : popover));
   }, []);
@@ -1199,6 +1275,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const handleOpenAi = useCallback(() => {
     setActivePopover(null);
     setObjectsOpen(false);
+    setEnvOpen(false);
     setExportOpen(false);
     const fresh = loadAiConfig();
     setAiConfig(fresh);
@@ -1272,6 +1349,14 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         createdObjectIdsInTask: aiCreatedIdsRef.current,
         getObjects: () => objectsRef.current,
         getAnimation: () => animationRef.current,
+        getEnvironment: () => environmentRef.current,
+        setEnvironment: (nextEnv) => {
+          environmentRef.current = nextEnv;
+          setEnvironment(nextEnv);
+          setIsDirty(true);
+          setSaveStatus('idle');
+          aiTaskMutatedRef.current = true;
+        },
         getCameraPose: () =>
           canvasRef.current?.getCameraPose() ?? {
             position: [7, 5.5, 9],
@@ -1451,6 +1536,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       aiTaskStartRef.current = {
         objects: cloneSceneObjects(objectsRef.current),
         animation: cloneAnimation(animationRef.current),
+        environment: environmentRef.current,
       };
       aiTaskMutatedRef.current = false;
       aiCreatedIdsRef.current = new Set();
@@ -1551,6 +1637,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         } else {
           setAiOpen(false);
         }
+        setEnvOpen(false);
         setExportOpen(false);
         setTextSheetOpen(false);
         setDepthTarget(null);
@@ -1644,6 +1731,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         selectedIds={selectionInfo.selectedIds}
         transformMode={selectionInfo.selectedIds.length > 0 ? transformMode : null}
         settings={settings}
+        environment={environment}
         animateMode={animateMode}
         animation={animation}
         playheadTime={playheadTime}
@@ -1713,6 +1801,33 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
           <button
             type="button"
+            onClick={() => {
+              setActivePopover(null);
+              setExportOpen(false);
+              setEnvOpen((prev) => !prev);
+            }}
+            aria-label="Change environment lighting"
+            title={`Environment: ${environment}`}
+            className={`inline-flex h-11 items-center gap-1.5 rounded-xl px-2.5 text-sm font-semibold whitespace-nowrap transition-colors sm:px-3 cursor-pointer ${
+              envOpen
+                ? 'bg-blue-50 text-blue-700'
+                : 'text-slate-800 hover:bg-slate-100'
+            }`}
+          >
+            {environment === 'sunset' ? (
+              <Sunset className="h-4 w-4 text-blue-600" />
+            ) : environment === 'night' ? (
+              <Moon className="h-4 w-4 text-blue-600" />
+            ) : environment === 'studio' ? (
+              <CloudSun className="h-4 w-4 text-blue-600" />
+            ) : (
+              <Sun className="h-4 w-4 text-blue-600" />
+            )}
+            <span className="hidden md:inline capitalize">{environment}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => canvasRef.current?.resetCamera()}
             aria-label="Reset camera view"
             title="Reset view"
@@ -1726,6 +1841,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
             disabled={objects.length === 0 || exportingGlb}
             onClick={() => {
               setActivePopover(null);
+              setEnvOpen(false);
               setExportOpen((prev) => !prev);
             }}
             aria-label="Export scene"
@@ -1742,6 +1858,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
             type="button"
             onClick={() => {
               setActivePopover(null);
+              setEnvOpen(false);
               setExportOpen(false);
               setObjectsOpen(true);
             }}
@@ -1750,6 +1867,37 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
             <Layers className="h-4 w-4 text-blue-600" />
             <span className="tabular-nums">({objects.length})</span>
           </button>
+
+          {envOpen && (
+            <div className="absolute top-14 right-24 w-44 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lg shadow-slate-900/10">
+              {ENVIRONMENT_PRESETS.map((preset) => {
+                const active = environment === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => handleChangeEnvironment(preset.id)}
+                    className={`flex h-11 w-full items-center gap-2.5 rounded-xl px-3 text-sm font-medium transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-blue-50 text-blue-700 font-semibold'
+                        : 'text-slate-800 hover:bg-slate-50'
+                    }`}
+                  >
+                    {preset.id === 'sunset' ? (
+                      <Sunset className="h-4 w-4 text-blue-600" />
+                    ) : preset.id === 'night' ? (
+                      <Moon className="h-4 w-4 text-blue-600" />
+                    ) : preset.id === 'studio' ? (
+                      <CloudSun className="h-4 w-4 text-blue-600" />
+                    ) : (
+                      <Sun className="h-4 w-4 text-blue-600" />
+                    )}
+                    <span>{preset.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           {exportOpen && (
             <div className="absolute top-14 right-0 w-52 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lg shadow-slate-900/10">
@@ -1913,7 +2061,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           onSetTransformMode={handleSetTransformMode}
           hasSelection={selectionInfo.selectedIds.length > 0}
           canColorSelection={canColorSelection}
+          canMaterialSelection={canMaterialSelection}
           selectedColor={selectionInfo.primary?.color ?? null}
+          selectedMaterial={selectionInfo.primary?.material ?? 'matte'}
           onAddShape={handleAddShape}
           onOpenAddText={() => {
             setActivePopover(null);
@@ -1925,6 +2075,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           onOpenAi={handleOpenAi}
           aiOpen={aiOpen}
           onChangeColor={handleChangeColor}
+          onChangeMaterial={handleChangeMaterial}
           onDuplicate={handleDuplicate}
           onDelete={handleDeleteSelected}
           onUndo={handleUndo}

@@ -6,8 +6,15 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import {
+  EnvironmentPresetId,
+  MaterialPresetId,
   PrimitiveShapeType,
+  QualityLevel,
   SceneObject,
   StudioSettings,
   TransformMode,
@@ -24,6 +31,17 @@ import {
 } from '@/lib/animation-engine';
 import { getAsset } from '@/lib/db';
 import { hasBanglaText, isPrimitiveType, roundVec3 } from '@/lib/scene-helpers';
+import {
+  MaterialLibrary,
+  applyConsistentWorldUvs,
+  createMaterialLibrary,
+  getMaterialTileSize,
+} from '@/lib/pbr-materials';
+import { createProceduralGeometry } from '@/lib/procedural-shapes';
+import {
+  createGradientSkyTexture,
+  getEnvironmentPreset,
+} from '@/lib/environment-presets';
 import {
   buildBanglaTextSignGroup,
   buildEnglishTextGroup,
@@ -61,6 +79,7 @@ interface SceneCanvasProps {
   selectedIds: string[];
   transformMode: TransformMode | null;
   settings: StudioSettings;
+  environment?: EnvironmentPresetId;
   animateMode?: boolean;
   animation?: SceneAnimation | null;
   playheadTime?: number;
@@ -83,37 +102,125 @@ const _tmpQuatMember = new THREE.Quaternion();
 const _tmpQuatWheel = new THREE.Quaternion();
 const _wheelLocalAxis = new THREE.Vector3(0, 1, 0);
 
-function createGeometryForPrimitive(type: PrimitiveShapeType): THREE.BufferGeometry {
-  switch (type) {
-    case 'cube':
-      return new THREE.BoxGeometry(1, 1, 1);
-    case 'sphere':
-      return new THREE.SphereGeometry(0.5, 36, 24);
-    case 'cylinder':
-      return new THREE.CylinderGeometry(0.5, 0.5, 1, 32);
-    case 'cone':
-      return new THREE.ConeGeometry(0.5, 1, 32);
-    case 'plane':
-      return new THREE.PlaneGeometry(1, 1);
-  }
-}
+const TEXTURED_MATERIALS: ReadonlySet<MaterialPresetId> = new Set([
+  'wood',
+  'brick',
+  'grass',
+  'water',
+  'road',
+  'roofTile',
+]);
 
-function createPrimitiveMesh(item: SceneObject): THREE.Mesh {
-  const geo = createGeometryForPrimitive(item.type as PrimitiveShapeType);
-  const mat = new THREE.MeshStandardMaterial({
-    color: new THREE.Color(item.color),
-    roughness: 0.54,
-    metalness: 0.04,
-    side: item.type === 'plane' ? THREE.DoubleSide : THREE.FrontSide,
-  });
+// Compact 8-tap Poisson screen-space depth ambient occlusion shader for High quality GPUs
+const AO_COMPOSITE_SHADER = {
+  uniforms: {
+    tDiffuse: { value: null },
+    tDepth: { value: null },
+    resolution: { value: new THREE.Vector2(1, 1) },
+    cameraNear: { value: 0.1 },
+    cameraFar: { value: 140 },
+    aoStrength: { value: 0.34 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    #include <packing>
+    uniform sampler2D tDiffuse;
+    uniform sampler2D tDepth;
+    uniform vec2 resolution;
+    uniform float cameraNear;
+    uniform float cameraFar;
+    uniform float aoStrength;
+    varying vec2 vUv;
+
+    float readLinearDepth(vec2 coord) {
+      float fragCoordZ = unpackRGBAToDepth(texture2D(tDepth, coord));
+      float viewZ = perspectiveDepthToViewZ(fragCoordZ, cameraNear, cameraFar);
+      return -viewZ;
+    }
+
+    void main() {
+      vec4 baseColor = texture2D(tDiffuse, vUv);
+      float centerDepth = readLinearDepth(vUv);
+
+      // Leave sky / very distant horizon untouched
+      if (centerDepth > 58.0 || centerDepth <= cameraNear + 0.05) {
+        gl_FragColor = baseColor;
+        return;
+      }
+
+      vec2 texel = 1.0 / max(resolution, vec2(1.0));
+      float radiusPx = clamp(24.0 / max(centerDepth, 1.5), 2.5, 9.0);
+      vec2 stepUv = texel * radiusPx;
+
+      vec2 offsets[8];
+      offsets[0] = vec2( 0.707,  0.707);
+      offsets[1] = vec2(-0.707,  0.707);
+      offsets[2] = vec2( 0.707, -0.707);
+      offsets[3] = vec2(-0.707, -0.707);
+      offsets[4] = vec2( 1.0,    0.0);
+      offsets[5] = vec2(-1.0,    0.0);
+      offsets[6] = vec2( 0.0,    1.0);
+      offsets[7] = vec2( 0.0,   -1.0);
+
+      float occ = 0.0;
+      float rangeScale = 0.55 + centerDepth * 0.03;
+      for (int i = 0; i < 8; i++) {
+        float sampleDepth = readLinearDepth(vUv + offsets[i] * stepUv);
+        float diff = centerDepth - sampleDepth;
+        if (diff > 0.03 && diff < rangeScale * 2.2) {
+          occ += smoothstep(0.03, 0.25, diff) * (1.0 - smoothstep(rangeScale, rangeScale * 2.2, diff));
+        }
+      }
+
+      float fade = 1.0 - smoothstep(32.0, 58.0, centerDepth);
+      float ao = 1.0 - clamp((occ / 8.0) * 1.45 * aoStrength * fade, 0.0, 0.48);
+      gl_FragColor = vec4(baseColor.rgb * ao, baseColor.a);
+    }
+  `,
+};
+
+function createPrimitiveMesh(
+  item: SceneObject,
+  matLib: MaterialLibrary,
+  quality: QualityLevel,
+): THREE.Mesh {
+  const matPreset: MaterialPresetId = item.material ?? 'matte';
+  const geo = createProceduralGeometry(item.type as PrimitiveShapeType, quality);
+  if (TEXTURED_MATERIALS.has(matPreset)) {
+    applyConsistentWorldUvs(
+      geo,
+      item.type as PrimitiveShapeType,
+      item.scale,
+      getMaterialTileSize(matPreset),
+    );
+  }
+  const side =
+    item.type === 'plane' || matPreset === 'water' || matPreset === 'glass'
+      ? THREE.DoubleSide
+      : THREE.FrontSide;
+  const mat = matLib.createMaterial(matPreset, item.color, side, quality);
   const mesh = new THREE.Mesh(geo, mat);
   mesh.userData.colorable = true;
-  tagObjectSubtree(mesh, item.id, item.type !== 'plane');
+  const castsShadow =
+    item.type !== 'plane' && matPreset !== 'glass' && matPreset !== 'water';
+  tagObjectSubtree(mesh, item.id, castsShadow);
   return mesh;
 }
 
-function getBuildSignature(item: SceneObject): string {
-  if (isPrimitiveType(item.type)) return `prim:${item.type}`;
+function getBuildSignature(item: SceneObject, quality: QualityLevel): string {
+  if (isPrimitiveType(item.type)) {
+    const matPreset: MaterialPresetId = item.material ?? 'matte';
+    const scaleKey = TEXTURED_MATERIALS.has(matPreset)
+      ? `${Math.round(item.scale[0] * 10)}_${Math.round(item.scale[1] * 10)}_${Math.round(item.scale[2] * 10)}`
+      : '';
+    return `prim:${item.type}:${matPreset}:${quality}:${scaleKey}`;
+  }
   if (item.type === 'text') {
     const bangla = Boolean(item.isBangla || (item.text && hasBanglaText(item.text)));
     // Bangla sign color is baked into its canvas texture; English text color updates live
@@ -170,6 +277,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       selectedIds,
       transformMode,
       settings,
+      environment = 'day',
       animateMode = false,
       animation = null,
       playheadTime = 0,
@@ -188,6 +296,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     const selectedIdsRef = useRef(selectedIds);
     const transformModeRef = useRef(transformMode);
     const settingsRef = useRef(settings);
+    const environmentRef = useRef<EnvironmentPresetId>(environment);
     const animateModeRef = useRef(animateMode);
     const animationRef = useRef(animation);
     const playheadTimeRef = useRef(playheadTime);
@@ -199,6 +308,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     selectedIdsRef.current = selectedIds;
     transformModeRef.current = transformMode;
     settingsRef.current = settings;
+    environmentRef.current = environment;
     animateModeRef.current = animateMode;
     animationRef.current = animation;
     playheadTimeRef.current = playheadTime;
@@ -208,6 +318,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       syncObjects: () => void;
       syncSelection: () => void;
       syncSettings: () => void;
+      syncEnvironment: () => void;
       resetCamera: () => void;
       captureThumbnail: () => string | null;
       exportPng: (fileName: string) => void;
@@ -253,28 +364,38 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
       const isSoftwareGl = detectSoftwareGl();
 
+      const initialQuality: QualityLevel = settingsRef.current.quality ?? 'medium';
+      const initialEnv = getEnvironmentPreset(environmentRef.current);
+
       const scene = new THREE.Scene();
-      const studioBgColor = new THREE.Color('#f4f6f9');
-      scene.background = studioBgColor;
-      scene.fog = new THREE.Fog('#f4f6f9', 42, 110);
+      let currentSkyTex: THREE.CanvasTexture | null = createGradientSkyTexture(initialEnv);
+      scene.background = currentSkyTex;
+      scene.fog = new THREE.Fog(initialEnv.fogColor, initialEnv.fogNear, initialEnv.fogFar);
 
       const width = container.clientWidth || window.innerWidth;
       const height = container.clientHeight || window.innerHeight;
 
-      const camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 120);
+      const camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 140);
       camera.position.copy(DEFAULT_CAM_POS);
 
+      const getTargetPixelRatio = (q: QualityLevel): number => {
+        if (isSoftwareGl || q === 'low') return 1;
+        if (q === 'medium') return Math.min(window.devicePixelRatio, 1.5);
+        return Math.min(window.devicePixelRatio, 2);
+      };
+
       const renderer = new THREE.WebGLRenderer({
-        antialias: !isSoftwareGl,
+        antialias: !isSoftwareGl && initialQuality !== 'low',
         powerPreference: 'high-performance',
       });
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 0.92;
-      renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+      renderer.toneMappingExposure = initialEnv.exposure;
+      renderer.setPixelRatio(getTargetPixelRatio(initialQuality));
       renderer.setSize(width, height);
       renderer.shadowMap.enabled = !isSoftwareGl && settingsRef.current.showShadows;
-      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.shadowMap.type =
+        initialQuality === 'low' ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
 
       renderer.domElement.style.display = 'block';
       renderer.domElement.style.width = '100%';
@@ -283,41 +404,141 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       container.appendChild(renderer.domElement);
 
       const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
+      let activeQuality: QualityLevel = initialQuality;
+      let matLib: MaterialLibrary = createMaterialLibrary(maxAnisotropy, activeQuality);
 
       // Studio PBR Environment reflection
       const pmremGenerator = new THREE.PMREMGenerator(renderer);
       const envTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
       scene.environment = envTarget.texture;
-      scene.environmentIntensity = 0.3;
+      scene.environmentIntensity = initialEnv.envIntensity;
       pmremGenerator.dispose();
 
-      // Balanced studio lighting rig tuned to keep colors rich without washing out
-      const hemiLight = new THREE.HemisphereLight('#f8fafc', '#8fa1b5', 0.42);
+      // Half-res Depth AO pipeline for High quality real GPUs
+      let composer: EffectComposer | null = null;
+      let aoPass: ShaderPass | null = null;
+      let depthTarget: THREE.WebGLRenderTarget | null = null;
+      const depthOverrideMat = new THREE.MeshDepthMaterial({
+        depthPacking: THREE.RGBADepthPacking,
+      });
+
+      const ensureAoPipeline = (w: number, h: number) => {
+        if (isSoftwareGl || activeQuality !== 'high') return;
+        const safeW = Math.max(1, Math.round(w));
+        const safeH = Math.max(1, Math.round(h));
+        const dw = Math.max(1, Math.round(safeW * 0.5));
+        const dh = Math.max(1, Math.round(safeH * 0.5));
+
+        if (!composer) {
+          composer = new EffectComposer(renderer);
+          composer.setPixelRatio(renderer.getPixelRatio());
+          composer.setSize(safeW, safeH);
+          const renderPass = new RenderPass(scene, camera);
+          aoPass = new ShaderPass(AO_COMPOSITE_SHADER);
+          const outputPass = new OutputPass();
+          composer.addPass(renderPass);
+          composer.addPass(aoPass);
+          composer.addPass(outputPass);
+        } else {
+          composer.setPixelRatio(renderer.getPixelRatio());
+          composer.setSize(safeW, safeH);
+        }
+
+        if (!depthTarget || depthTarget.width !== dw || depthTarget.height !== dh) {
+          depthTarget?.dispose();
+          depthTarget = new THREE.WebGLRenderTarget(dw, dh, {
+            minFilter: THREE.NearestFilter,
+            magFilter: THREE.NearestFilter,
+          });
+        }
+        if (aoPass) {
+          aoPass.uniforms.tDepth.value = depthTarget.texture;
+          aoPass.uniforms.resolution.value.set(dw, dh);
+        }
+      };
+
+      const disposeAoPipeline = () => {
+        depthTarget?.dispose();
+        depthTarget = null;
+        composer?.dispose();
+        composer = null;
+        aoPass = null;
+      };
+
+      const getShadowMapSize = (q: QualityLevel): number =>
+        q === 'high' ? 2048 : q === 'medium' ? 1024 : 512;
+
+      // Realistic warm sun + balanced hemisphere + subtle rim lighting rig
+      const hemiLight = new THREE.HemisphereLight(
+        initialEnv.hemiSky,
+        initialEnv.hemiGround,
+        initialEnv.hemiIntensity,
+      );
       scene.add(hemiLight);
 
-      const keyLight = new THREE.DirectionalLight('#fff8ee', 2.2);
-      keyLight.position.set(8, 12, 7);
-      keyLight.castShadow = !isSoftwareGl;
-      keyLight.shadow.mapSize.width = 1024;
-      keyLight.shadow.mapSize.height = 1024;
+      const keyLight = new THREE.DirectionalLight(
+        initialEnv.sunColor,
+        initialEnv.sunIntensity,
+      );
+      keyLight.position.set(...initialEnv.sunPosition);
+      keyLight.castShadow = !isSoftwareGl && settingsRef.current.showShadows;
+      const initShadowSize = getShadowMapSize(activeQuality);
+      keyLight.shadow.mapSize.width = initShadowSize;
+      keyLight.shadow.mapSize.height = initShadowSize;
       keyLight.shadow.camera.near = 1;
-      keyLight.shadow.camera.far = 36;
-      const d = 10;
-      keyLight.shadow.camera.left = -d;
-      keyLight.shadow.camera.right = d;
-      keyLight.shadow.camera.top = d;
-      keyLight.shadow.camera.bottom = -d;
-      keyLight.shadow.bias = -0.0005;
-      keyLight.shadow.normalBias = 0.025;
+      keyLight.shadow.camera.far = 48;
+      const shadowExtent = 14;
+      keyLight.shadow.camera.left = -shadowExtent;
+      keyLight.shadow.camera.right = shadowExtent;
+      keyLight.shadow.camera.top = shadowExtent;
+      keyLight.shadow.camera.bottom = -shadowExtent;
+      keyLight.shadow.bias = -0.0004;
+      keyLight.shadow.normalBias = 0.03;
+      keyLight.shadow.radius = activeQuality === 'low' ? 1.5 : 3;
       scene.add(keyLight);
 
-      const rimLight = new THREE.DirectionalLight('#cfe2ff', 0.38);
-      rimLight.position.set(-7, 6, -8);
+      const rimLight = new THREE.DirectionalLight(
+        initialEnv.rimColor,
+        initialEnv.rimIntensity,
+      );
+      rimLight.position.set(...initialEnv.rimPosition);
       scene.add(rimLight);
 
-      // Subtle shadow-receiving floor plane
+      // Textured world ground plane that blends cleanly into horizon fog
+      const groundGeo = new THREE.PlaneGeometry(140, 140);
+      const groundPair = matLib.getGroundTexture(initialEnv.groundKind);
+      const groundMap = groundPair.map ? groundPair.map.clone() : null;
+      const groundBump = groundPair.bumpMap ? groundPair.bumpMap.clone() : null;
+      if (groundMap) {
+        groundMap.needsUpdate = true;
+        groundMap.wrapS = THREE.RepeatWrapping;
+        groundMap.wrapT = THREE.RepeatWrapping;
+        groundMap.repeat.set(initialEnv.groundRepeat, initialEnv.groundRepeat);
+      }
+      if (groundBump) {
+        groundBump.needsUpdate = true;
+        groundBump.wrapS = THREE.RepeatWrapping;
+        groundBump.wrapT = THREE.RepeatWrapping;
+        groundBump.repeat.set(initialEnv.groundRepeat, initialEnv.groundRepeat);
+      }
+      const groundMat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(initialEnv.groundTint),
+        map: groundMap,
+        bumpMap: groundBump,
+        bumpScale: initialEnv.groundKind === 'concrete' ? 0.015 : 0.06,
+        roughness: 0.96,
+        metalness: 0.0,
+      });
+      const groundMesh = new THREE.Mesh(groundGeo, groundMat);
+      groundMesh.rotation.x = -Math.PI / 2;
+      groundMesh.position.y = -0.006;
+      groundMesh.receiveShadow = true;
+      groundMesh.name = '__env_ground';
+      scene.add(groundMesh);
+
+      // Subtle shadow-receiving layer right on ground for crisp contact shadows
       const floorGeo = new THREE.PlaneGeometry(80, 80);
-      const floorMat = new THREE.ShadowMaterial({ opacity: 0.22 });
+      const floorMat = new THREE.ShadowMaterial({ opacity: initialEnv.shadowOpacity });
       const floorMesh = new THREE.Mesh(floorGeo, floorMat);
       floorMesh.rotation.x = -Math.PI / 2;
       floorMesh.position.y = -0.002;
@@ -325,25 +546,26 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       floorMesh.name = '__studio_floor';
       scene.add(floorMesh);
 
-      // Clean blue-slate studio grid
-      const gridHelper = new THREE.GridHelper(24, 24, '#94a3b8', '#cbd5e1');
+      // Clean studio reference grid (tinted per environment)
+      let gridHelper = new THREE.GridHelper(24, 24, initialEnv.gridMain, initialEnv.gridSub);
       gridHelper.position.y = 0;
-      const gridMats = Array.isArray(gridHelper.material)
-        ? gridHelper.material
-        : [gridHelper.material];
-      gridMats.forEach((mat) => {
-        mat.polygonOffset = true;
-        mat.polygonOffsetFactor = -1;
-        mat.polygonOffsetUnits = -1;
-        mat.transparent = true;
-        mat.opacity = 0.72;
-      });
+      const styleGrid = (gh: THREE.GridHelper) => {
+        const mats = Array.isArray(gh.material) ? gh.material : [gh.material];
+        mats.forEach((mat) => {
+          mat.polygonOffset = true;
+          mat.polygonOffsetFactor = -1;
+          mat.polygonOffsetUnits = -1;
+          mat.transparent = true;
+          mat.opacity = 0.55;
+        });
+      };
+      styleGrid(gridHelper);
       gridHelper.visible = settingsRef.current.showGrid;
       scene.add(gridHelper);
 
       const originGroup = new THREE.Group();
-      const xMat = new THREE.LineBasicMaterial({ color: '#93c5fd', transparent: true, opacity: 0.85 });
-      const zMat = new THREE.LineBasicMaterial({ color: '#60a5fa', transparent: true, opacity: 0.85 });
+      const xMat = new THREE.LineBasicMaterial({ color: '#93c5fd', transparent: true, opacity: 0.72 });
+      const zMat = new THREE.LineBasicMaterial({ color: '#60a5fa', transparent: true, opacity: 0.72 });
       const xGeo = new THREE.BufferGeometry().setFromPoints([
         new THREE.Vector3(-12, 0.003, 0),
         new THREE.Vector3(12, 0.003, 0),
@@ -356,6 +578,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       originGroup.add(new THREE.Line(zGeo, zMat));
       originGroup.visible = settingsRef.current.showGrid;
       scene.add(originGroup);
+
+      ensureAoPipeline(width, height);
 
       // OrbitControls
       const orbitControls = new OrbitControls(camera, renderer.domElement);
@@ -468,6 +692,49 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         frameId = window.setTimeout(poll, 5);
       }
 
+      let hasWaterObjects = false;
+      const waterStartMs = performance.now();
+
+      function renderActiveFrame() {
+        if (!isSoftwareGl && activeQuality === 'high' && composer && depthTarget && aoPass) {
+          const prevGrid = gridHelper.visible;
+          const prevOrigin = originGroup.visible;
+          const prevBox = selectionBox.visible;
+          const prevGizmo = transformHelper.visible;
+          const prevFloor = floorMesh.visible;
+          const prevBg = scene.background;
+
+          // Depth pre-pass for contact & crevice AO (only solid scene objects + ground)
+          gridHelper.visible = false;
+          originGroup.visible = false;
+          selectionBox.visible = false;
+          transformHelper.visible = false;
+          floorMesh.visible = false;
+          scene.background = null;
+          scene.overrideMaterial = depthOverrideMat;
+
+          renderer.setRenderTarget(depthTarget);
+          renderer.setClearColor(0xffffff, 1);
+          renderer.clear();
+          renderer.render(scene, camera);
+
+          scene.overrideMaterial = null;
+          renderer.setRenderTarget(null);
+          scene.background = prevBg;
+          gridHelper.visible = prevGrid;
+          originGroup.visible = prevOrigin;
+          selectionBox.visible = prevBox;
+          transformHelper.visible = prevGizmo;
+          floorMesh.visible = prevFloor;
+
+          aoPass.uniforms.cameraNear.value = camera.near;
+          aoPass.uniforms.cameraFar.value = camera.far;
+          composer.render();
+          return;
+        }
+        renderer.render(scene, camera);
+      }
+
       function requestRender() {
         if (disposed) return;
         if (renderBusy) {
@@ -508,12 +775,22 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             }
           }
 
+          if (hasWaterObjects && !videoExportBackup) {
+            const t = animateModeRef.current
+              ? playheadTimeRef.current
+              : (performance.now() - waterStartMs) / 1000;
+            matLib.updateWater(t);
+            if (!animateModeRef.current || isPlayingRef.current) {
+              renderDirty = true;
+            }
+          }
+
           orbitControls.update();
           if (selectionBox.visible) {
             updateSelectionBounds();
           }
 
-          renderer.render(scene, camera);
+          renderActiveFrame();
 
           const done = () => {
             renderBusy = false;
@@ -737,10 +1014,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const list = objectsRef.current;
         const aliveIds = new Set<string>();
         const activeSet = new Set(selectedIdsRef.current);
+        let sawWater = false;
 
         for (const item of list) {
           aliveIds.add(item.id);
-          const signature = getBuildSignature(item);
+          if (item.material === 'water') sawWater = true;
+          const signature = getBuildSignature(item, activeQuality);
           const existing = objectMap.get(item.id);
           const currentSig = signatureMap.get(item.id);
 
@@ -751,7 +1030,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
                 if (existing.parent) existing.parent.remove(existing);
                 disposeObjectSubtree(existing);
               }
-              const mesh = createPrimitiveMesh(item);
+              const mesh = createPrimitiveMesh(item, matLib, activeQuality);
               scene.add(mesh);
               objectMap.set(item.id, mesh);
               signatureMap.set(item.id, signature);
@@ -793,6 +1072,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             loadingSignatureMap.delete(id);
           }
         }
+
+        hasWaterObjects = sawWater;
 
         if (animateModeRef.current) {
           applyAnimationPose(playheadTimeRef.current, isPlayingRef.current);
@@ -863,13 +1144,108 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         requestRender();
       }
 
+      function syncEnvironment() {
+        const preset = getEnvironmentPreset(environmentRef.current);
+
+        const nextSky = createGradientSkyTexture(preset);
+        currentSkyTex?.dispose();
+        currentSkyTex = nextSky;
+        scene.background = currentSkyTex;
+        scene.fog = new THREE.Fog(preset.fogColor, preset.fogNear, preset.fogFar);
+
+        renderer.toneMappingExposure = preset.exposure;
+        scene.environmentIntensity = preset.envIntensity;
+
+        hemiLight.color.set(preset.hemiSky);
+        hemiLight.groundColor.set(preset.hemiGround);
+        hemiLight.intensity = preset.hemiIntensity;
+
+        keyLight.color.set(preset.sunColor);
+        keyLight.intensity = preset.sunIntensity;
+        keyLight.position.set(...preset.sunPosition);
+
+        rimLight.color.set(preset.rimColor);
+        rimLight.intensity = preset.rimIntensity;
+        rimLight.position.set(...preset.rimPosition);
+
+        floorMat.opacity = preset.shadowOpacity;
+
+        // Swap procedural ground texture cleanly
+        const gPair = matLib.getGroundTexture(preset.groundKind);
+        groundMat.map?.dispose();
+        groundMat.bumpMap?.dispose();
+        const nextMap = gPair.map ? gPair.map.clone() : null;
+        const nextBump = gPair.bumpMap ? gPair.bumpMap.clone() : null;
+        if (nextMap) {
+          nextMap.needsUpdate = true;
+          nextMap.wrapS = THREE.RepeatWrapping;
+          nextMap.wrapT = THREE.RepeatWrapping;
+          nextMap.repeat.set(preset.groundRepeat, preset.groundRepeat);
+        }
+        if (nextBump) {
+          nextBump.needsUpdate = true;
+          nextBump.wrapS = THREE.RepeatWrapping;
+          nextBump.wrapT = THREE.RepeatWrapping;
+          nextBump.repeat.set(preset.groundRepeat, preset.groundRepeat);
+        }
+        groundMat.color.set(preset.groundTint);
+        groundMat.map = nextMap;
+        groundMat.bumpMap = nextBump;
+        groundMat.bumpScale = preset.groundKind === 'concrete' ? 0.015 : 0.06;
+        groundMat.needsUpdate = true;
+
+        // Rebuild reference grid colors to match environment
+        scene.remove(gridHelper);
+        gridHelper.geometry.dispose();
+        (Array.isArray(gridHelper.material) ? gridHelper.material : [gridHelper.material]).forEach(
+          (m) => m.dispose(),
+        );
+        gridHelper = new THREE.GridHelper(24, 24, preset.gridMain, preset.gridSub);
+        gridHelper.position.y = 0;
+        styleGrid(gridHelper);
+        gridHelper.visible = settingsRef.current.showGrid;
+        scene.add(gridHelper);
+
+        requestRender();
+      }
+
       function syncSettings() {
         const s = settingsRef.current;
         gridHelper.visible = s.showGrid;
         originGroup.visible = s.showGrid;
         floorMesh.receiveShadow = s.showShadows;
+        groundMesh.receiveShadow = s.showShadows;
         renderer.shadowMap.enabled = !isSoftwareGl && s.showShadows;
         keyLight.castShadow = !isSoftwareGl && s.showShadows;
+
+        const nextQ: QualityLevel = s.quality ?? 'medium';
+        if (nextQ !== activeQuality) {
+          activeQuality = nextQ;
+          const prevLib = matLib;
+          matLib = createMaterialLibrary(maxAnisotropy, activeQuality);
+          renderer.setPixelRatio(getTargetPixelRatio(activeQuality));
+          const w = container?.clientWidth || window.innerWidth;
+          const h = container?.clientHeight || window.innerHeight;
+          renderer.setSize(w, h);
+          renderer.shadowMap.type =
+            activeQuality === 'low' ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
+          const sm = getShadowMapSize(activeQuality);
+          keyLight.shadow.mapSize.width = sm;
+          keyLight.shadow.mapSize.height = sm;
+          keyLight.shadow.radius = activeQuality === 'low' ? 1.5 : 3;
+          keyLight.shadow.map?.dispose();
+          keyLight.shadow.map = null;
+
+          if (activeQuality === 'high' && !isSoftwareGl) {
+            ensureAoPipeline(w, h);
+          } else {
+            disposeAoPipeline();
+          }
+
+          syncObjects();
+          syncEnvironment();
+          prevLib.dispose();
+        }
 
         if (s.snapToGrid) {
           transformControls.setTranslationSnap(0.5);
@@ -894,14 +1270,20 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         try {
           const prevBoxVis = selectionBox.visible;
           const prevGizmoVis = transformHelper.visible;
+          const prevGridVis = gridHelper.visible;
+          const prevOriginVis = originGroup.visible;
           selectionBox.visible = false;
           transformHelper.visible = false;
+          gridHelper.visible = false;
+          originGroup.visible = false;
 
-          renderer.render(scene, camera);
-          const dataUrl = renderer.domElement.toDataURL('image/jpeg', 0.72);
+          renderActiveFrame();
+          const dataUrl = renderer.domElement.toDataURL('image/jpeg', 0.74);
 
           selectionBox.visible = prevBoxVis;
           transformHelper.visible = prevGizmoVis;
+          gridHelper.visible = prevGridVis;
+          originGroup.visible = prevOriginVis;
           requestRender();
           return dataUrl;
         } catch {
@@ -915,28 +1297,27 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           const prevGizmoVis = transformHelper.visible;
           const prevGridVis = gridHelper.visible;
           const prevOriginVis = originGroup.visible;
-          const prevFloorVis = floorMesh.visible;
-          const prevBg = scene.background;
-          const prevFog = scene.fog;
 
+          // Hide only editor overlays so PNG matches the editor's sky, ground, lighting, shadows, water & AO
           selectionBox.visible = false;
           transformHelper.visible = false;
           gridHelper.visible = false;
           originGroup.visible = false;
-          floorMesh.visible = false;
-          scene.background = new THREE.Color('#ffffff');
-          scene.fog = null;
 
-          renderer.render(scene, camera);
+          if (hasWaterObjects) {
+            const t = animateModeRef.current
+              ? playheadTimeRef.current
+              : (performance.now() - waterStartMs) / 1000;
+            matLib.updateWater(t);
+          }
+
+          renderActiveFrame();
           const dataUrl = renderer.domElement.toDataURL('image/png');
 
           selectionBox.visible = prevBoxVis;
           transformHelper.visible = prevGizmoVis;
           gridHelper.visible = prevGridVis;
           originGroup.visible = prevOriginVis;
-          floorMesh.visible = prevFloorVis;
-          scene.background = prevBg;
-          scene.fog = prevFog;
           requestRender();
 
           const link = document.createElement('a');
@@ -1078,14 +1459,15 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         transformHelper.visible = false;
         gridHelper.visible = false;
         originGroup.visible = false;
-        floorMesh.visible = false;
-        scene.background = new THREE.Color('#f8fafc');
-        scene.fog = null;
 
+        // Keep environment sky, textured ground, fog, lighting, shadows & AO identical to editor
         renderer.setPixelRatio(1);
         renderer.setSize(targetWidth, targetHeight, false);
         camera.aspect = targetWidth / targetHeight;
         camera.updateProjectionMatrix();
+        if (activeQuality === 'high' && !isSoftwareGl) {
+          ensureAoPipeline(targetWidth, targetHeight);
+        }
       }
 
       function renderVideoFrame(
@@ -1097,7 +1479,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           prepareVideoExport(targetWidth, targetHeight);
         }
         applyAnimationPose(timeSeconds, true, true);
-        renderer.render(scene, camera);
+        if (hasWaterObjects) {
+          matLib.updateWater(timeSeconds);
+        }
+        renderActiveFrame();
         return renderer.domElement;
       }
 
@@ -1121,6 +1506,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         orbitControls.target.copy(b.camTarget);
         camera.updateProjectionMatrix();
         orbitControls.update();
+        if (activeQuality === 'high' && !isSoftwareGl) {
+          ensureAoPipeline(b.width, b.height);
+        }
 
         applyAnimationPose(playheadTimeRef.current, false);
         syncSelection();
@@ -1238,6 +1626,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         syncObjects,
         syncSelection,
         syncSettings,
+        syncEnvironment,
         resetCamera,
         captureThumbnail,
         exportPng,
@@ -1437,6 +1826,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         camera.aspect = nextW / nextH;
         camera.updateProjectionMatrix();
         renderer.setSize(nextW, nextH);
+        if (activeQuality === 'high' && !isSoftwareGl) {
+          ensureAoPipeline(nextW, nextH);
+        }
         requestRender();
       });
       resizeObserver.observe(container);
@@ -1469,6 +1861,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         signatureMap.clear();
         loadingSignatureMap.clear();
 
+        groundGeo.dispose();
+        groundMat.map?.dispose();
+        groundMat.bumpMap?.dispose();
+        groundMat.dispose();
         floorGeo.dispose();
         floorMat.dispose();
         xGeo.dispose();
@@ -1477,7 +1873,13 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         zMat.dispose();
         (selectionBox.material as THREE.Material).dispose();
         gridHelper.geometry.dispose();
-        gridMats.forEach((m) => m.dispose());
+        (Array.isArray(gridHelper.material) ? gridHelper.material : [gridHelper.material]).forEach(
+          (m) => m.dispose(),
+        );
+        currentSkyTex?.dispose();
+        disposeAoPipeline();
+        depthOverrideMat.dispose();
+        matLib.dispose();
         envTarget.dispose();
 
         renderer.dispose();
@@ -1499,6 +1901,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     useEffect(() => {
       apiRef.current?.syncSettings();
     }, [settings]);
+
+    useEffect(() => {
+      apiRef.current?.syncEnvironment();
+    }, [environment]);
 
     useEffect(() => {
       if (animateMode) {

@@ -1,4 +1,12 @@
-import { PrimitiveShapeType, SceneObject, Vec3Tuple } from '@/types/scene';
+import {
+  EnvironmentPresetId,
+  MaterialPresetId,
+  PrimitiveShapeType,
+  SceneObject,
+  Vec3Tuple,
+} from '@/types/scene';
+import { ALLOWED_MATERIALS, isValidMaterial } from '@/lib/pbr-materials';
+import { ALLOWED_ENVIRONMENTS, isValidEnvironment } from '@/lib/environment-presets';
 import {
   AnimationPresetId,
   AnimationTargetKind,
@@ -42,6 +50,13 @@ const ALLOWED_SHAPES: readonly PrimitiveShapeType[] = [
   'cylinder',
   'cone',
   'plane',
+  'roundedBox',
+  'torus',
+  'capsule',
+  'wedge',
+  'tube',
+  'foliage',
+  'rock',
 ];
 const ALLOWED_PRESETS: readonly AnimationPresetId[] = [
   'spin',
@@ -67,6 +82,8 @@ export interface AgentToolContext {
   createdObjectIdsInTask: Set<string>;
   getObjects: () => SceneObject[];
   getAnimation: () => SceneAnimation;
+  getEnvironment?: () => EnvironmentPresetId;
+  setEnvironment?: (env: EnvironmentPresetId) => void;
   getCameraPose: () => { position: Vec3Tuple; target: Vec3Tuple };
   getSceneBounds?: () => SceneBounds | null;
   applyObjectsAndAnimation: (nextObjects: SceneObject[], nextAnimation?: SceneAnimation) => void;
@@ -117,7 +134,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'add_shapes',
     description:
-      'Add 1 to 30 primitive 3D shapes (cube, sphere, cylinder, cone, plane). Every shape must include all 7 fields: type, position, rotation, scale, color (#RRGGBB), name, groupId. Ground is y=0.',
+      'Add 1 to 30 primitive 3D shapes (cube, sphere, cylinder, cone, plane, roundedBox, torus, capsule, wedge, tube, foliage, rock). Every shape must include type, position, rotation, scale, color (#RRGGBB), name, and groupId. Optionally set material (matte, plastic, metal, glass, wood, brick, grass, water, road, roofTile) for realistic surfaces — water is animated! Ground is y=0.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -126,11 +143,33 @@ export const AGENT_FUNCTION_DECLARATIONS = [
           items: {
             type: 'OBJECT',
             properties: {
-              type: { type: 'STRING', enum: ['cube', 'sphere', 'cylinder', 'cone', 'plane'] },
+              type: {
+                type: 'STRING',
+                enum: [
+                  'cube',
+                  'sphere',
+                  'cylinder',
+                  'cone',
+                  'plane',
+                  'roundedBox',
+                  'torus',
+                  'capsule',
+                  'wedge',
+                  'tube',
+                  'foliage',
+                  'rock',
+                ],
+              },
               position: { type: 'ARRAY', items: { type: 'NUMBER' }, minItems: 3, maxItems: 3 },
               rotation: { type: 'ARRAY', items: { type: 'NUMBER' }, minItems: 3, maxItems: 3 },
               scale: { type: 'ARRAY', items: { type: 'NUMBER' }, minItems: 3, maxItems: 3 },
               color: { type: 'STRING', description: 'Exact #RRGGBB hex color.' },
+              material: {
+                type: 'STRING',
+                enum: [...ALLOWED_MATERIALS],
+                description:
+                  'Optional surface material preset. Defaults to matte if omitted. Use water for animated ripples.',
+              },
               name: { type: 'STRING' },
               groupId: { type: 'STRING' },
             },
@@ -144,7 +183,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'update_objects',
     description:
-      'Update position, rotation, scale, color, name, or groupId of existing objects (including text, svg, image, glb) by exact id.',
+      'Update position, rotation, scale, color, material, name, or groupId of existing objects (including text, svg, image, glb) by exact id.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -158,6 +197,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
               rotation: { type: 'ARRAY', items: { type: 'NUMBER' }, minItems: 3, maxItems: 3 },
               scale: { type: 'ARRAY', items: { type: 'NUMBER' }, minItems: 3, maxItems: 3 },
               color: { type: 'STRING' },
+              material: { type: 'STRING', enum: [...ALLOWED_MATERIALS] },
               name: { type: 'STRING' },
               groupId: { type: 'STRING' },
             },
@@ -166,6 +206,18 @@ export const AGENT_FUNCTION_DECLARATIONS = [
         },
       },
       required: ['updates'],
+    },
+  },
+  {
+    name: 'set_environment',
+    description:
+      'Change the scene lighting, sky gradient, ground texture, and fog preset. Choose day, sunset, night, or studio.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        environment: { type: 'STRING', enum: [...ALLOWED_ENVIRONMENTS] },
+      },
+      required: ['environment'],
     },
   },
   {
@@ -352,7 +404,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'report_missing_tool',
     description:
-      'Log a missing app capability to the Wishlist page whenever the user asks for something no tool supports (for example realistic water shaders, custom textures from scratch, audio/music, importing a web URL directly, skeletal rigging, or un-uploaded logos/GLB files). Never pretend it was done.',
+      'Log a missing app capability to the Wishlist page whenever the user asks for something no tool supports (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a web URL directly, skeletal rigging, or un-uploaded logos/GLB files). Note: animated water surface IS supported via the "water" material preset. Never pretend an unsupported feature was done.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -459,6 +511,8 @@ export function describeToolCall(name: string, args: Record<string, unknown>): s
       return `Rename to ${String(args.name ?? 'item')}`;
     case 'color_objects':
       return `Recolor ${String(args.targetId ?? 'object')}`;
+    case 'set_environment':
+      return `Set lighting: ${String(args.environment ?? 'day')}`;
     case 'add_3d_text':
       return `Add 3D text "${String(args.text ?? '').slice(0, 20)}"`;
     case 'place_uploaded_logo':
@@ -509,6 +563,7 @@ export async function executeAgentTool(
           label,
           response: {
             selectedId: ctx.selectedId,
+            environment: ctx.getEnvironment?.() ?? 'day',
             objectCount: objects.length,
             objects: serializeForAi(objects),
             groups: Array.from(new Set(objects.map((o) => o.groupId).filter(Boolean))),
@@ -597,6 +652,17 @@ export async function executeAgentTool(
           const groupId = sanitizeGroupId(item.groupId);
           if (!groupId) shapeIssues.push('missing groupId');
 
+          let material: MaterialPresetId | undefined;
+          if (item.material !== undefined && item.material !== null && item.material !== '') {
+            if (!isValidMaterial(item.material)) {
+              shapeIssues.push(
+                `invalid material "${String(item.material)}" (use one of: ${ALLOWED_MATERIALS.join(', ')})`,
+              );
+            } else {
+              material = item.material;
+            }
+          }
+
           if (shapeIssues.length > 0) {
             issues.push(`shapes[${i}]: ${shapeIssues.join(', ')}`);
             invalidItems.push({
@@ -618,6 +684,7 @@ export async function executeAgentTool(
             rotation: rot as Vec3Tuple,
             scale: sc as Vec3Tuple,
             color: color as string,
+            ...(material ? { material } : {}),
             name: objName,
             groupId,
           });
@@ -723,6 +790,11 @@ export async function executeAgentTool(
           if (patch.color !== undefined) {
             const c = normalizeColor(patch.color);
             if (c) target.color = c;
+          }
+          if (patch.material !== undefined && isValidMaterial(patch.material)) {
+            if (isPrimitiveType(target.type)) {
+              target.material = patch.material;
+            }
           }
           if (patch.name !== undefined) {
             const nm = sanitizeText(patch.name, 60);
@@ -992,6 +1064,36 @@ export async function executeAgentTool(
           label,
           mutated: true,
           response: { coloredCount: count, color },
+        };
+      }
+
+      case 'set_environment': {
+        const env = args.environment;
+        if (!isValidEnvironment(env)) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: {
+              error: `Invalid environment "${String(env ?? '')}". Use one of: ${ALLOWED_ENVIRONMENTS.join(', ')}.`,
+            },
+          };
+        }
+        if (!ctx.setEnvironment) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: 'Environment switching is unavailable right now.' },
+          };
+        }
+        ctx.setEnvironment(env);
+        return {
+          ok: true,
+          toolName: name,
+          label: `Set lighting: ${env}`,
+          mutated: true,
+          response: { environment: env },
         };
       }
 

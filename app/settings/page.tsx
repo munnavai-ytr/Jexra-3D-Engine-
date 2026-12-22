@@ -7,6 +7,7 @@ import {
   Database,
   Eye,
   EyeOff,
+  Gauge,
   Grid3X3,
   KeyRound,
   Loader2,
@@ -23,6 +24,7 @@ import { countProjects, saveProject } from '@/lib/db';
 import { createId } from '@/lib/scene-helpers';
 import {
   DEFAULT_SETTINGS,
+  QUALITY_LEVELS,
   loadStudioSettings,
   saveStudioSettings,
 } from '@/lib/settings';
@@ -309,6 +311,42 @@ export default function SettingsPage() {
               checked={settings.showShadows}
               onChange={(value) => updateSetting('showShadows', value)}
             />
+
+            <div className="px-4 py-4 sm:px-5">
+              <div className="flex items-start gap-3.5">
+                <div className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50">
+                  <Gauge className="h-5 w-5 text-blue-600" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-semibold text-slate-900">Graphics quality</p>
+                  <p className="mt-0.5 text-sm text-slate-600">
+                    Low is chosen automatically on slower phones. High adds ambient shading and sharper shadows.
+                  </p>
+                  <div className="mt-3 grid grid-cols-3 gap-2">
+                    {QUALITY_LEVELS.map((opt) => {
+                      const active = settings.quality === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => updateSetting('quality', opt.id)}
+                          className={`flex min-h-[54px] flex-col items-start justify-center rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer ${
+                            active
+                              ? 'border-blue-600 bg-blue-50 text-blue-900 ring-1 ring-inset ring-blue-200'
+                              : 'border-slate-200 bg-white text-slate-800 hover:bg-slate-50'
+                          }`}
+                        >
+                          <span className="text-sm font-semibold">{opt.label}</span>
+                          <span className="mt-0.5 line-clamp-1 text-[11px] text-slate-600">
+                            {opt.description}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         </section>
 

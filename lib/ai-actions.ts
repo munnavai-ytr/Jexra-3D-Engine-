@@ -19,6 +19,7 @@ import {
   setAnimationDuration,
 } from '@/lib/animation-engine';
 import { createId, roundVec3 } from '@/lib/scene-helpers';
+import { isValidMaterial } from '@/lib/pbr-materials';
 
 export const ALLOWED_SHAPE_TYPES: readonly SceneObjectType[] = [
   'cube',
@@ -26,6 +27,13 @@ export const ALLOWED_SHAPE_TYPES: readonly SceneObjectType[] = [
   'cylinder',
   'cone',
   'plane',
+  'roundedBox',
+  'torus',
+  'capsule',
+  'wedge',
+  'tube',
+  'foliage',
+  'rock',
 ] as const;
 
 const ALLOWED_PRESETS: readonly AnimationPresetId[] = [
@@ -447,6 +455,7 @@ export function validateAndApplyAiResponse(
       rotation: rotation as Vec3Tuple,
       scale: scale as Vec3Tuple,
       color: normalizedColor as string,
+      ...(isValidMaterial(obj.material) ? { material: obj.material } : {}),
       name,
       groupId,
     });
@@ -512,6 +521,10 @@ export function validateAndApplyAiResponse(
       if (normalizedColor) {
         target.color = normalizedColor;
       }
+    }
+
+    if (obj.material !== undefined && isValidMaterial(obj.material)) {
+      target.material = obj.material;
     }
 
     if (obj.name !== undefined) {

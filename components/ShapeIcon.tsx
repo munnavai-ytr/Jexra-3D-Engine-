@@ -1,6 +1,23 @@
 'use client';
 
-import { Box, Circle, Cone, Cylinder, FileBox, Image as ImageIcon, Shapes, Square, Type } from 'lucide-react';
+import {
+  Box,
+  Circle,
+  Cone,
+  Cylinder,
+  Donut,
+  FileBox,
+  Image as ImageIcon,
+  Mountain,
+  Pill,
+  Shapes,
+  Square,
+  SquareRoundCorner,
+  Spline,
+  Trees,
+  TriangleRight,
+  Type,
+} from 'lucide-react';
 import { SceneObjectType } from '@/types/scene';
 
 interface ShapeIconProps {
@@ -12,12 +29,26 @@ export function ShapeIcon({ type, className = 'w-5 h-5' }: ShapeIconProps) {
   switch (type) {
     case 'cube':
       return <Box className={className} />;
+    case 'roundedBox':
+      return <SquareRoundCorner className={className} />;
     case 'sphere':
       return <Circle className={className} />;
     case 'cylinder':
       return <Cylinder className={className} />;
     case 'cone':
       return <Cone className={className} />;
+    case 'capsule':
+      return <Pill className={className} />;
+    case 'torus':
+      return <Donut className={className} />;
+    case 'wedge':
+      return <TriangleRight className={className} />;
+    case 'tube':
+      return <Spline className={className} />;
+    case 'foliage':
+      return <Trees className={className} />;
+    case 'rock':
+      return <Mountain className={className} />;
     case 'plane':
       return <Square className={className} />;
     case 'text':
