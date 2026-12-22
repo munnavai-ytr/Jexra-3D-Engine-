@@ -32,6 +32,7 @@ export class AgentError extends Error {
 }
 
 export interface GeminiFunctionCall {
+  id?: string;
   name: string;
   args?: Record<string, unknown>;
 }
@@ -40,6 +41,7 @@ export interface GeminiPart {
   text?: string;
   functionCall?: GeminiFunctionCall;
   functionResponse?: {
+    id?: string;
     name: string;
     response: Record<string, unknown>;
   };
@@ -47,11 +49,12 @@ export interface GeminiPart {
     mimeType: string;
     data: string;
   };
+  thoughtSignature?: string;
   [key: string]: unknown;
 }
 
 export interface GeminiContent {
-  role: 'user' | 'model' | 'function';
+  role: 'user' | 'model';
   parts: GeminiPart[];
 }
 
@@ -148,8 +151,51 @@ function stripDataUrlBase64(dataUrl: string): { mimeType: string; data: string }
   return { mimeType: match[1], data: match[2] };
 }
 
-function mapAgentHttpError(status: number, bodyText: string): AgentError {
-  const lower = bodyText.toLowerCase();
+function sanitizeErrorDetail(raw: string, apiKey?: string): string {
+  let clean = raw.trim();
+  if (!clean) return '';
+
+  const trimmedKey = apiKey?.trim();
+  if (trimmedKey) {
+    clean = clean.split(trimmedKey).join('[redacted]');
+  }
+  clean = clean.replace(/AIza[A-Za-z0-9_-]{10,}/g, '[redacted]');
+  clean = clean.replace(/([?&]key=)[^&\s"']+/gi, '$1[redacted]');
+
+  if (clean.length > 420) {
+    clean = `${clean.slice(0, 420)}…`;
+  }
+  return clean;
+}
+
+function extractGeminiErrorMessage(bodyText: string, apiKey?: string): string {
+  const raw = bodyText.trim();
+  if (!raw) return '';
+  try {
+    const parsed = JSON.parse(raw) as {
+      error?: { message?: unknown; status?: unknown };
+      message?: unknown;
+    };
+    const msg =
+      typeof parsed?.error?.message === 'string'
+        ? parsed.error.message
+        : typeof parsed?.message === 'string'
+          ? parsed.message
+          : '';
+    if (msg.trim()) {
+      return sanitizeErrorDetail(msg, apiKey);
+    }
+  } catch {
+    // Non-JSON error body; fall through to raw snippet
+  }
+  return sanitizeErrorDetail(raw, apiKey);
+}
+
+function mapAgentHttpError(status: number, bodyText: string, apiKey?: string): AgentError {
+  const detail = extractGeminiErrorMessage(bodyText, apiKey);
+  const lower = `${bodyText}\n${detail}`.toLowerCase();
+  const withDetail = (headline: string) => (detail ? `${headline}\n${detail}` : headline);
+
   if (
     status === 401 ||
     status === 403 ||
@@ -159,13 +205,17 @@ function mapAgentHttpError(status: number, bodyText: string): AgentError {
   ) {
     return new AgentError(
       'wrong_key',
-      'Your Gemini API key looks invalid or lacks access. Check it in Settings.',
+      withDetail(
+        `Your Gemini API key looks invalid or lacks access (${status}). Check it in Settings.`,
+      ),
     );
   }
   if (status === 429 || lower.includes('resource_exhausted') || lower.includes('quota')) {
     return new AgentError(
       'quota',
-      'Quota or rate limit reached. Finished work is kept — tap Continue when ready.',
+      withDetail(
+        `Quota or rate limit reached (${status}). Finished work is kept — tap Continue when ready.`,
+      ),
     );
   }
   if (
@@ -177,24 +227,30 @@ function mapAgentHttpError(status: number, bodyText: string): AgentError {
   ) {
     return new AgentError(
       'no_tools',
-      'This model does not support function calling. Open Settings and pick a Gemini Flash model (such as gemini-2.5-flash).',
+      withDetail(
+        `This model does not support function calling (${status}). Open Settings and pick a Gemini Flash model (such as gemini-2.5-flash).`,
+      ),
     );
   }
   if (status === 404 || lower.includes('not_found')) {
     return new AgentError(
       'bad_model',
-      'This model is not available for your key. Open Settings, tap Test, and choose another model.',
+      withDetail(
+        `This model is not available for your key (${status}). Open Settings, tap Test, and choose another model.`,
+      ),
     );
   }
   if (status === 500 || status === 503) {
     return new AgentError(
       'busy',
-      'The model is busy right now. Finished work is kept — tap Continue to resume.',
+      withDetail(
+        `The model is busy right now (${status}). Finished work is kept — tap Continue to resume.`,
+      ),
     );
   }
   return new AgentError(
     'bad_response',
-    `Gemini returned an error (${status}). Finished work is kept.`,
+    withDetail(`Gemini returned an error (${status}).`),
   );
 }
 
@@ -217,6 +273,10 @@ async function callGeminiWithTools(params: {
   signal: AbortSignal;
 }): Promise<{ parts: GeminiPart[]; rawErrorText?: string; imageRejected?: boolean }> {
   const endpoint = `${GEMINI_API_BASE}/models/${encodeURIComponent(params.model)}:generateContent`;
+  const lastContent = params.contents[params.contents.length - 1];
+  const sentInlineImages = Boolean(
+    lastContent?.parts?.some((p) => Boolean(p.inlineData?.data)),
+  );
   const body = JSON.stringify({
     systemInstruction: {
       parts: [{ text: AGENT_SYSTEM_PROMPT }],
@@ -275,10 +335,10 @@ async function callGeminiWithTools(params: {
 
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
-    if (isImageUnsupportedError(response.status, errText)) {
+    if (sentInlineImages && isImageUnsupportedError(response.status, errText)) {
       return { parts: [], imageRejected: true, rawErrorText: errText };
     }
-    throw mapAgentHttpError(response.status, errText);
+    throw mapAgentHttpError(response.status, errText, params.apiKey);
   }
 
   let json: {
@@ -470,6 +530,7 @@ export async function runAgentLoop({
       pushCheck(stepId, res.label, res.ok ? 'done' : 'error', fc.name);
       responseParts.push({
         functionResponse: {
+          ...(fc.id ? { id: fc.id } : {}),
           name: fc.name,
           response: res.response,
         },
@@ -488,6 +549,7 @@ export async function runAgentLoop({
           pushCheck(`skip_${checkpoint.requestsUsed}_${i}`, `Skipped ${describeToolCall(fc.name, fc.args ?? {})}`, 'skipped', fc.name);
           return {
             functionResponse: {
+              ...(fc.id ? { id: fc.id } : {}),
               name: fc.name,
               response: { skippedByUser: true, note: 'User skipped this step.' },
             },
@@ -495,12 +557,12 @@ export async function runAgentLoop({
         });
         checkpoint.pendingCalls = null;
         checkpoint.awaitingPhase = null;
-        checkpoint.contents.push({ role: 'function', parts: skippedParts });
+        checkpoint.contents.push({ role: 'user', parts: skippedParts });
       } else if (checkpoint.planApproved || approvePlan || stepDecision === 'approve') {
         checkpoint.pendingCalls = null;
         checkpoint.awaitingPhase = null;
         const toolRespParts = await executeBatch(pending);
-        checkpoint.contents.push({ role: 'function', parts: toolRespParts });
+        checkpoint.contents.push({ role: 'user', parts: toolRespParts });
       }
     }
 
@@ -576,7 +638,7 @@ export async function runAgentLoop({
         if (mode === 'guide' && !checkpoint.planApproved) {
           if (hasReadOnlyCalls) {
             const respParts = await executeBatch(calls);
-            checkpoint.contents.push({ role: 'function', parts: respParts });
+            checkpoint.contents.push({ role: 'user', parts: respParts });
             if (hasPlanCall && checkpoint.planSteps.length > 0) {
               checkpoint.awaitingPhase = 'plan';
               return {
@@ -626,7 +688,7 @@ export async function runAgentLoop({
 
         // Execute batch directly (Flow mode, approved Guide mode, or read-only calls)
         const respParts = await executeBatch(calls);
-        checkpoint.contents.push({ role: 'function', parts: respParts });
+        checkpoint.contents.push({ role: 'user', parts: respParts });
         continue;
       }
 
