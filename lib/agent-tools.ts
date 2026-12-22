@@ -8,6 +8,7 @@ import {
   SceneAnimation,
 } from '@/types/animation';
 import {
+  SceneBounds,
   applyPresetToAnimation,
   buildCameraPresetKeyframes,
   clampDuration,
@@ -67,6 +68,7 @@ export interface AgentToolContext {
   getObjects: () => SceneObject[];
   getAnimation: () => SceneAnimation;
   getCameraPose: () => { position: Vec3Tuple; target: Vec3Tuple };
+  getSceneBounds?: () => SceneBounds | null;
   applyObjectsAndAnimation: (nextObjects: SceneObject[], nextAnimation?: SceneAnimation) => void;
   setSelectedId: (id: string | null) => void;
   saveProjectNow: () => Promise<boolean>;
@@ -551,7 +553,7 @@ export async function executeAgentTool(
           return {
             ok: false,
             toolName: name,
-            label,
+            label: 'Add shapes failed: shapes must be a non-empty array',
             response: { error: 'shapes must be a non-empty array.' },
           };
         }
@@ -559,7 +561,7 @@ export async function executeAgentTool(
           return {
             ok: false,
             toolName: name,
-            label,
+            label: `Add ${shapes.length} shapes failed: max 30 shapes per call`,
             response: { error: 'Maximum 30 shapes per add_shapes call.' },
           };
         }
@@ -568,11 +570,13 @@ export async function executeAgentTool(
         const usedIds = new Set(current.map((o) => o.id));
         const newObjs: SceneObject[] = [];
         const issues: string[] = [];
+        const invalidItems: { index: number; name?: string; issues: string[] }[] = [];
 
         for (let i = 0; i < shapes.length; i++) {
           const item = shapes[i] as Record<string, unknown>;
           if (!item || typeof item !== 'object') {
             issues.push(`shapes[${i}] must be an object`);
+            invalidItems.push({ index: i, issues: ['must be an object'] });
             continue;
           }
           const shapeIssues: string[] = [];
@@ -595,6 +599,11 @@ export async function executeAgentTool(
 
           if (shapeIssues.length > 0) {
             issues.push(`shapes[${i}]: ${shapeIssues.join(', ')}`);
+            invalidItems.push({
+              index: i,
+              ...(objName ? { name: objName } : {}),
+              issues: shapeIssues,
+            });
             continue;
           }
 
@@ -614,18 +623,45 @@ export async function executeAgentTool(
           });
         }
 
-        if (issues.length > 0) {
+        // Apply valid shapes right away even if some items in the batch failed
+        if (newObjs.length > 0) {
+          for (const o of newObjs) ctx.createdObjectIdsInTask.add(o.id);
+          const nextObjects = [...cloneSceneObjects(current), ...newObjs];
+          ctx.applyObjectsAndAnimation(nextObjects);
+        }
+
+        if (invalidItems.length > 0) {
+          const summaryReason = issues.slice(0, 2).join('; ');
+          const extra = issues.length > 2 ? ` (+${issues.length - 2} more)` : '';
+          const reasonLabel =
+            newObjs.length > 0
+              ? `Added ${newObjs.length}/${shapes.length} shapes — ${invalidItems.length} failed (${summaryReason}${extra})`
+              : `Add ${shapes.length} ${shapes.length === 1 ? 'shape' : 'shapes'} failed: ${summaryReason}${extra}`;
+
           return {
             ok: false,
             toolName: name,
-            label,
-            response: { error: 'Some shapes were incomplete or invalid.', issues },
+            label: reasonLabel,
+            mutated: newObjs.length > 0,
+            response: {
+              error:
+                newObjs.length > 0
+                  ? `Added ${newObjs.length} valid shape(s). ${invalidItems.length} shape(s) failed validation — resend ONLY the invalid shape(s).`
+                  : `All ${invalidItems.length} shape(s) failed validation — resend ONLY the corrected shape(s).`,
+              addedCount: newObjs.length,
+              addedIds: newObjs.map((o) => ({ id: o.id, name: o.name, groupId: o.groupId })),
+              failedCount: invalidItems.length,
+              invalidIndices: invalidItems.map((x) => x.index),
+              invalidItems,
+              issues,
+              instruction:
+                newObjs.length > 0
+                  ? 'Do NOT resend the shapes already added (listed in addedIds). Call add_shapes again with ONLY the corrected invalid items.'
+                  : 'Fix every issue listed in invalidItems and call add_shapes again.',
+            },
           };
         }
 
-        for (const o of newObjs) ctx.createdObjectIdsInTask.add(o.id);
-        const nextObjects = [...cloneSceneObjects(current), ...newObjs];
-        ctx.applyObjectsAndAnimation(nextObjects);
         return {
           ok: true,
           toolName: name,
@@ -1259,11 +1295,13 @@ export async function executeAgentTool(
         const preset = typeof args.preset === 'string' ? args.preset : '';
 
         if (preset && ALLOWED_CAMERA_PRESETS.includes(preset as CameraPresetId)) {
+          const bounds = ctx.getSceneBounds ? ctx.getSceneBounds() : null;
           nextAnim.cameraKeyframes = buildCameraPresetKeyframes(
             preset as CameraPresetId,
             camPose.position,
             camPose.target,
             nextAnim.duration,
+            bounds,
           );
           ctx.applyObjectsAndAnimation(ctx.getObjects(), nextAnim);
           ctx.onEnterAnimatePreview();

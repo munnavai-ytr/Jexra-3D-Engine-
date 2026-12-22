@@ -15,6 +15,7 @@ import {
 } from '@/types/scene';
 import { SceneAnimation } from '@/types/animation';
 import {
+  SceneBounds,
   computeGroupRestCentroid,
   evaluateCameraAtTime,
   evaluateTrackAtTime,
@@ -47,6 +48,7 @@ export interface SceneCanvasHandle {
   exportGlb: (fileName: string) => Promise<void>;
   getCameraPose: () => { position: Vec3Tuple; target: Vec3Tuple };
   setCameraPose: (position: Vec3Tuple, target: Vec3Tuple) => void;
+  getSceneBounds: () => SceneBounds | null;
   applyPreviewTime: (timeSeconds: number, applyCamera: boolean) => void;
   prepareVideoExport: (width: number, height: number) => void;
   renderVideoFrame: (timeSeconds: number, width: number, height: number) => HTMLCanvasElement | null;
@@ -100,8 +102,8 @@ function createPrimitiveMesh(item: SceneObject): THREE.Mesh {
   const geo = createGeometryForPrimitive(item.type as PrimitiveShapeType);
   const mat = new THREE.MeshStandardMaterial({
     color: new THREE.Color(item.color),
-    roughness: 0.42,
-    metalness: 0.08,
+    roughness: 0.54,
+    metalness: 0.04,
     side: item.type === 'plane' ? THREE.DoubleSide : THREE.FrontSide,
   });
   const mesh = new THREE.Mesh(geo, mat);
@@ -212,6 +214,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       exportGlb: (fileName: string) => Promise<void>;
       getCameraPose: () => { position: Vec3Tuple; target: Vec3Tuple };
       setCameraPose: (position: Vec3Tuple, target: Vec3Tuple) => void;
+      getSceneBounds: () => SceneBounds | null;
       applyPreviewTime: (timeSeconds: number, applyCamera: boolean) => void;
       prepareVideoExport: (width: number, height: number) => void;
       renderVideoFrame: (timeSeconds: number, width: number, height: number) => HTMLCanvasElement | null;
@@ -233,6 +236,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         },
       setCameraPose: (position: Vec3Tuple, target: Vec3Tuple) =>
         apiRef.current?.setCameraPose(position, target),
+      getSceneBounds: () => apiRef.current?.getSceneBounds() ?? null,
       applyPreviewTime: (timeSeconds: number, applyCamera: boolean) =>
         apiRef.current?.applyPreviewTime(timeSeconds, applyCamera),
       prepareVideoExport: (width: number, height: number) =>
@@ -252,7 +256,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       const scene = new THREE.Scene();
       const studioBgColor = new THREE.Color('#f4f6f9');
       scene.background = studioBgColor;
-      scene.fog = new THREE.Fog('#f4f6f9', 20, 52);
+      scene.fog = new THREE.Fog('#f4f6f9', 42, 110);
 
       const width = container.clientWidth || window.innerWidth;
       const height = container.clientHeight || window.innerHeight;
@@ -266,7 +270,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       });
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 1.05;
+      renderer.toneMappingExposure = 0.92;
       renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
       renderer.setSize(width, height);
       renderer.shadowMap.enabled = !isSoftwareGl && settingsRef.current.showShadows;
@@ -284,13 +288,14 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       const pmremGenerator = new THREE.PMREMGenerator(renderer);
       const envTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
       scene.environment = envTarget.texture;
+      scene.environmentIntensity = 0.3;
       pmremGenerator.dispose();
 
-      // Three-point studio lighting rig
-      const hemiLight = new THREE.HemisphereLight('#f0f6ff', '#d5dde7', 0.95);
+      // Balanced studio lighting rig tuned to keep colors rich without washing out
+      const hemiLight = new THREE.HemisphereLight('#f8fafc', '#8fa1b5', 0.42);
       scene.add(hemiLight);
 
-      const keyLight = new THREE.DirectionalLight('#fffaf0', 1.65);
+      const keyLight = new THREE.DirectionalLight('#fff8ee', 2.2);
       keyLight.position.set(8, 12, 7);
       keyLight.castShadow = !isSoftwareGl;
       keyLight.shadow.mapSize.width = 1024;
@@ -306,13 +311,13 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       keyLight.shadow.normalBias = 0.025;
       scene.add(keyLight);
 
-      const rimLight = new THREE.DirectionalLight('#dbeafe', 0.65);
+      const rimLight = new THREE.DirectionalLight('#cfe2ff', 0.38);
       rimLight.position.set(-7, 6, -8);
       scene.add(rimLight);
 
       // Subtle shadow-receiving floor plane
       const floorGeo = new THREE.PlaneGeometry(80, 80);
-      const floorMat = new THREE.ShadowMaterial({ opacity: 0.14 });
+      const floorMat = new THREE.ShadowMaterial({ opacity: 0.22 });
       const floorMesh = new THREE.Mesh(floorGeo, floorMat);
       floorMesh.rotation.x = -Math.PI / 2;
       floorMesh.position.y = -0.002;
@@ -1210,6 +1215,25 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
       }
 
+      function getSceneBounds(): SceneBounds | null {
+        _tmpUnion.makeEmpty();
+        for (const obj of objectMap.values()) {
+          if (!obj.visible) continue;
+          obj.updateMatrixWorld(true);
+          _tmpBox.setFromObject(obj);
+          if (!_tmpBox.isEmpty()) _tmpUnion.union(_tmpBox);
+        }
+        if (_tmpUnion.isEmpty()) return null;
+        _tmpUnion.getCenter(_tmpCenter);
+        _tmpUnion.getSize(_tmpSize);
+        return {
+          min: roundVec3([_tmpUnion.min.x, _tmpUnion.min.y, _tmpUnion.min.z], 3),
+          max: roundVec3([_tmpUnion.max.x, _tmpUnion.max.y, _tmpUnion.max.z], 3),
+          center: roundVec3([_tmpCenter.x, _tmpCenter.y, _tmpCenter.z], 3),
+          size: roundVec3([_tmpSize.x, _tmpSize.y, _tmpSize.z], 3),
+        };
+      }
+
       apiRef.current = {
         syncObjects,
         syncSelection,
@@ -1220,6 +1244,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         exportGlb,
         getCameraPose,
         setCameraPose,
+        getSceneBounds,
         applyPreviewTime,
         prepareVideoExport,
         renderVideoFrame,

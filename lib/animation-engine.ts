@@ -17,6 +17,13 @@ export const MIN_ANIMATION_DURATION = 3;
 export const MAX_ANIMATION_DURATION = 30;
 export const DEFAULT_ANIMATION_DURATION = 5;
 
+export interface SceneBounds {
+  min: Vec3Tuple;
+  max: Vec3Tuple;
+  center: Vec3Tuple;
+  size: Vec3Tuple;
+}
+
 export const EASING_OPTIONS: { id: EasingType; label: string }[] = [
   { id: 'easeInOut', label: 'Smooth' },
   { id: 'easeOut', label: 'Ease Out' },
@@ -680,14 +687,83 @@ export function applyPresetToAnimation(
   return next;
 }
 
+function computeFitDistanceForBox(
+  bounds: SceneBounds,
+  viewDir: Vec3Tuple,
+  fovDeg: number,
+  aspect: number,
+  padding: number,
+): number {
+  const vx = viewDir[0];
+  const vy = viewDir[1];
+  const vz = viewDir[2];
+  // Camera forward points from camera toward target: -viewDir
+  const fx = -vx;
+  const fy = -vy;
+  const fz = -vz;
+
+  // right = normalize(cross(forward, worldUp))
+  let rx = -fz;
+  let ry = 0;
+  let rz = fx;
+  const rLen = Math.hypot(rx, ry, rz);
+  if (rLen < 1e-4) {
+    rx = 1;
+    ry = 0;
+    rz = 0;
+  } else {
+    rx /= rLen;
+    ry /= rLen;
+    rz /= rLen;
+  }
+
+  // up = cross(right, forward)
+  const ux = ry * fz - rz * fy;
+  const uy = rz * fx - rx * fz;
+  const uz = rx * fy - ry * fx;
+
+  const [cx, cy, cz] = bounds.center;
+  const [minX, minY, minZ] = bounds.min;
+  const [maxX, maxY, maxZ] = bounds.max;
+
+  let halfW = 0;
+  let halfH = 0;
+  let halfD = 0;
+  for (const x of [minX, maxX]) {
+    for (const y of [minY, maxY]) {
+      for (const z of [minZ, maxZ]) {
+        const px = x - cx;
+        const py = y - cy;
+        const pz = z - cz;
+        const w = Math.abs(px * rx + py * ry + pz * rz);
+        const h = Math.abs(px * ux + py * uy + pz * uz);
+        const d = px * vx + py * vy + pz * vz;
+        if (w > halfW) halfW = w;
+        if (h > halfH) halfH = h;
+        if (d > halfD) halfD = d;
+      }
+    }
+  }
+
+  const vFov = (fovDeg * Math.PI) / 180;
+  const tanV = Math.tan(vFov / 2);
+  const tanH = tanV * aspect;
+  const distV = halfD + (halfH * padding) / tanV;
+  const distH = halfD + (halfW * padding) / tanH;
+  return Math.max(distV, distH);
+}
+
 /**
  * Generates smooth Orbit or Zoom In camera keyframes starting from the current camera pose.
+ * When scene bounds are supplied, Zoom In keeps every visible object (including signs)
+ * comfortably framed at both start and end for 16:9 and 9:16 exports with a gentle push-in.
  */
 export function buildCameraPresetKeyframes(
   preset: CameraPresetId,
   currentPos: Vec3Tuple,
   currentTarget: Vec3Tuple,
   duration: number,
+  bounds?: SceneBounds | null,
 ): CameraKeyframe[] {
   const d = clampDuration(duration);
   const dx = currentPos[0] - currentTarget[0];
@@ -721,13 +797,73 @@ export function buildCameraPresetKeyframes(
     return result;
   }
 
-  // zoomIn preset
-  const dist = Math.max(2.2, Math.hypot(dx, dy, dz));
+  // Gentle zoomIn preset
+  if (bounds) {
+    const target: Vec3Tuple = roundVec3(bounds.center, 3);
+    const bx = currentPos[0] - target[0];
+    const by = currentPos[1] - target[1];
+    const bz = currentPos[2] - target[2];
+    const rawLen = Math.hypot(bx, by, bz);
+
+    let nx = rawLen > 0.25 ? bx / rawLen : 0.48;
+    let ny = rawLen > 0.25 ? by / rawLen : 0.34;
+    let nz = rawLen > 0.25 ? bz / rawLen : 0.81;
+
+    // Keep camera comfortably above the ground plane without distorting fit math
+    if (ny < 0.16) {
+      ny = 0.16;
+      const horiz = Math.hypot(nx, nz) || 1;
+      const scaleH = Math.sqrt(1 - ny * ny) / horiz;
+      nx *= scaleH;
+      nz *= scaleH;
+    }
+    const viewDir: Vec3Tuple = [nx, ny, nz];
+
+    const fitWide = computeFitDistanceForBox(bounds, viewDir, 45, 16 / 9, 1.18);
+    const fitTall = computeFitDistanceForBox(bounds, viewDir, 45, 9 / 16, 1.18);
+    const safeMinDist = Math.max(fitWide, fitTall, 3.5);
+
+    const nearDist = Math.min(54, safeMinDist * 1.03);
+    const farDist = Math.min(68, nearDist * 1.24);
+
+    return [
+      {
+        id: createId('ckf'),
+        time: 0,
+        position: roundVec3(
+          [
+            target[0] + nx * farDist,
+            Math.max(1.2, target[1] + ny * farDist),
+            target[2] + nz * farDist,
+          ],
+          3,
+        ),
+        target,
+        easing: 'easeInOut',
+      },
+      {
+        id: createId('ckf'),
+        time: d,
+        position: roundVec3(
+          [
+            target[0] + nx * nearDist,
+            Math.max(1.0, target[1] + ny * nearDist),
+            target[2] + nz * nearDist,
+          ],
+          3,
+        ),
+        target,
+        easing: 'easeInOut',
+      },
+    ];
+  }
+
+  const dist = Math.max(2.6, Math.hypot(dx, dy, dz));
   const nx = dx / dist;
   const ny = dy / dist;
   const nz = dz / dist;
-  const farDist = Math.min(28, dist * 1.55);
-  const nearDist = Math.max(2.2, dist * 0.58);
+  const farDist = Math.min(34, dist * 1.22);
+  const nearDist = Math.max(2.6, dist * 0.96);
 
   return [
     {
@@ -750,7 +886,7 @@ export function buildCameraPresetKeyframes(
       position: roundVec3(
         [
           currentTarget[0] + nx * nearDist,
-          Math.max(0.9, currentTarget[1] + ny * nearDist),
+          Math.max(1.0, currentTarget[1] + ny * nearDist),
           currentTarget[2] + nz * nearDist,
         ],
         3,

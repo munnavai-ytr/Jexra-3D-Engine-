@@ -1118,6 +1118,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         pose.position,
         pose.target,
         next.duration,
+        canvasRef.current?.getSceneBounds() ?? null,
       );
       commitAnimation(next);
       setSelectedKeyframe(null);
@@ -1276,6 +1277,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
             position: [7, 5.5, 9],
             target: [0, 0.75, 0],
           },
+        getSceneBounds: () => canvasRef.current?.getSceneBounds() ?? null,
         applyObjectsAndAnimation: applyObjectsAndAnimLive,
         setSelectedId: (id) => {
           selectedIdRef.current = id;

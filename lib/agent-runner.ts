@@ -90,6 +90,9 @@ export interface AgentRunCheckpoint {
   createdObjectIds: string[];
   wishlistAdded: string[];
   planSteps: string[];
+  finalAuditDone?: boolean;
+  failedTools?: string[];
+  succeededTools?: string[];
 }
 
 export type AgentPauseReason =
@@ -137,7 +140,8 @@ Your workflow:
 Safety & honesty rules:
 - NEVER delete pre-existing objects unless the user explicitly asked to delete/remove/clear them.
 - NEVER pretend a tool exists or claim unfinished work is done.
-- If the user asks for something this app does NOT support (for example custom procedural shaders, water/smoke simulation, audio/music, importing a URL directly, rigging, or placing a logo/GLB that hasn't been uploaded yet), call report_missing_tool so it is saved to the Wishlist, use a sensible built-in alternative if one exists (and say so), or clearly explain what is missing and what file the user can upload.
+- Before writing your final report, compare the actual scene and tool results against EVERY item in the user's request. For anything not supported by this app (for example moving water waves, custom procedural shaders, water/smoke/fire simulation, audio/music, importing a URL directly, bone rigging, or placing a logo/GLB that hasn't been uploaded yet), call report_missing_tool so it is saved to the Wishlist, use a sensible built-in alternative if one exists (and say so clearly), and state plainly what could not be done.
+- If add_shapes partially fails and returns addedIds plus invalidItems, NEVER resend the shapes that were already added — call add_shapes again with ONLY the corrected invalid items.
 - For Bangla 3D text, call add_3d_text — the app automatically renders it as a crisp flat sign plate so conjuncts never break.
 - For car driving animations ("গাড়িটা বাম থেকে ডানে চালাও"), animate the whole car group with animate_scene preset "drive" and wheelSpin: true.`;
 
@@ -392,6 +396,9 @@ export function createInitialCheckpoint(userMessage: string, mode: AgentMode): A
     createdObjectIds: [],
     wishlistAdded: [],
     planSteps: [],
+    finalAuditDone: false,
+    failedTools: [],
+    succeededTools: [],
   };
 }
 
@@ -527,7 +534,29 @@ export async function runAgentLoop({
 
       const res = await executeAgentTool(fc.name, fc.args ?? {}, wrappedCtx);
       if (res.mutated) checkpoint.mutatedAny = true;
-      pushCheck(stepId, res.label, res.ok ? 'done' : 'error', fc.name);
+
+      const failed = new Set(checkpoint.failedTools ?? []);
+      const succeeded = new Set(checkpoint.succeededTools ?? []);
+      if (res.ok) {
+        succeeded.add(fc.name);
+        failed.delete(fc.name);
+      } else {
+        failed.add(fc.name);
+      }
+      checkpoint.failedTools = Array.from(failed);
+      checkpoint.succeededTools = Array.from(succeeded);
+
+      let displayLabel = res.label;
+      if (!res.ok) {
+        const errText =
+          typeof res.response.error === 'string' ? res.response.error.trim() : '';
+        if (errText && !displayLabel.toLowerCase().includes(errText.slice(0, 20).toLowerCase())) {
+          const shortErr = errText.length > 140 ? `${errText.slice(0, 140)}…` : errText;
+          displayLabel = `${displayLabel} — ${shortErr}`;
+        }
+      }
+
+      pushCheck(stepId, displayLabel, res.ok ? 'done' : 'error', fc.name);
       responseParts.push({
         functionResponse: {
           ...(fc.id ? { id: fc.id } : {}),
@@ -724,6 +753,7 @@ export async function runAgentLoop({
           const top = stripDataUrlBase64(views.top);
           if (front && side && top) {
             checkpoint.selfCheckRounds += 1;
+            checkpoint.finalAuditDone = true;
             pushCheck(
               `self_check_${checkpoint.selfCheckRounds}`,
               `Visual check (round ${checkpoint.selfCheckRounds}/2: front, side, top)`,
@@ -733,7 +763,7 @@ export async function runAgentLoop({
               role: 'user',
               parts: [
                 {
-                  text: `Visual self-check round ${checkpoint.selfCheckRounds}/2: inspect these 3 screenshots (1=Front, 2=Side, 3=Top) of the 3D scene. Look for floating objects, parts sinking below the ground grid (y=0), clipping, or misaligned parts. If anything needs fixing, call update_objects right now. If everything looks clean and grounded, reply briefly with your final report (do not call tools).`,
+                  text: `Visual self-check round ${checkpoint.selfCheckRounds}/2: inspect these 3 screenshots (1=Front, 2=Side, 3=Top) of the 3D scene.\n1) Look for floating objects, parts sinking below the ground grid (y=0), clipping, or misaligned parts. If anything needs fixing, call update_objects right now.\n2) Compare the actual scene against EVERY item in the user's request. For anything not supported by this app (for example moving water waves, custom shaders, fluids, particles, audio, or missing uploads) that you have not reported yet, call report_missing_tool right now and clearly explain what is missing in your final reply.\nIf everything is grounded and every unsupported item is reported, reply briefly with your honest final report (do not call tools).`,
                 },
                 { inlineData: front },
                 { inlineData: side },
@@ -745,10 +775,101 @@ export async function runAgentLoop({
         }
       }
 
-      // Mark any remaining pending plan items done cleanly
+      // Ensure every item in the user's request is compared with the real result before final report
+      if (!checkpoint.finalAuditDone && checkpoint.requestsUsed < maxRequests) {
+        checkpoint.finalAuditDone = true;
+        checkpoint.contents.push({
+          role: 'user',
+          parts: [
+            {
+              text: 'Before writing your final report, compare the actual scene and completed tool calls against EVERY item in the user\'s original request. If ANY requested item is not supported by this app (for example moving water waves, custom shaders, physics/fluids, smoke/fire particles, audio/music, importing a URL, or rigging) and has NOT been logged yet, call report_missing_tool now and state it plainly in your final reply. Never claim an unsupported or failed item is finished. Otherwise, reply now with your concise honest final report (do not call tools).',
+            },
+          ],
+        });
+        continue;
+      }
+
+      // Mark plan steps done ONLY when their corresponding work really succeeded
+      const succeededSet = new Set(checkpoint.succeededTools ?? []);
+      const failedSet = new Set(checkpoint.failedTools ?? []);
+      const hasSkippedSteps = items.some((i) => i.status === 'skipped');
+      const hasBuildSuccess = [
+        'add_shapes',
+        'update_objects',
+        'delete_objects',
+        'duplicate_objects',
+        'group_objects',
+        'rename_object',
+        'color_objects',
+        'add_3d_text',
+        'place_uploaded_logo',
+        'place_uploaded_glb',
+      ].some((t) => succeededSet.has(t));
+      const hasAnimSuccess =
+        succeededSet.has('animate_scene') || succeededSet.has('animate_camera');
+      const hasAnySuccess =
+        checkpoint.mutatedAny ||
+        succeededSet.has('save_project') ||
+        succeededSet.has('export_scene') ||
+        succeededSet.has('report_missing_tool') ||
+        hasBuildSuccess ||
+        hasAnimSuccess;
+
+      const evaluatePlanStepStatus = (stepText: string): ChecklistItem['status'] => {
+        const t = stepText.toLowerCase();
+        const matches = (re: RegExp) => re.test(t);
+
+        if (matches(/\b(read|inspect|check scene|get scene)\b|পড়|দেখ/)) {
+          if (succeededSet.has('get_scene')) return 'done';
+          if (failedSet.has('get_scene')) return 'error';
+          return 'skipped';
+        }
+        if (matches(/\b(save)\b|সংরক্ষণ/) && !matches(/\b(camera)\b|ক্যামেরা/)) {
+          if (succeededSet.has('save_project')) return 'done';
+          if (failedSet.has('save_project')) return 'error';
+          return 'skipped';
+        }
+        if (matches(/\b(export|png|glb|mp4)\b|রপ্তানি/)) {
+          if (succeededSet.has('export_scene')) return 'done';
+          if (failedSet.has('export_scene')) return 'error';
+          return 'skipped';
+        }
+        if (matches(/\b(wishlist|missing|unsupported)\b|নেই|সমর্থিত নয়|উইশলিস্ট/)) {
+          if (succeededSet.has('report_missing_tool')) return 'done';
+          if (failedSet.has('report_missing_tool')) return 'error';
+          return 'skipped';
+        }
+        if (matches(/\b(animate|animation|drive|spin|bounce|float|camera|zoom|orbit)\b|অ্যানিমেট|ক্যামেরা|চালা/)) {
+          if (failedSet.has('animate_scene') || failedSet.has('animate_camera')) {
+            return 'error';
+          }
+          if (hasAnimSuccess) return 'done';
+          return 'skipped';
+        }
+        if (matches(/\b(text|bangla|sign)\b|লেখা|টেক্সট|সাইন/)) {
+          if (succeededSet.has('add_3d_text')) return 'done';
+          if (failedSet.has('add_3d_text')) return 'error';
+          return 'skipped';
+        }
+        if (matches(/\b(logo|svg|image)\b|লোগো/)) {
+          if (succeededSet.has('place_uploaded_logo')) return 'done';
+          if (failedSet.has('place_uploaded_logo')) return 'error';
+          return 'skipped';
+        }
+        if (matches(/\b(glb|3d model)\b/)) {
+          if (succeededSet.has('place_uploaded_glb')) return 'done';
+          if (failedSet.has('place_uploaded_glb')) return 'error';
+          return 'skipped';
+        }
+        if (failedSet.size > 0) return 'error';
+        if (hasSkippedSteps && !checkpoint.mutatedAny) return 'skipped';
+        if (hasAnySuccess && checkpoint.mutatedAny) return 'done';
+        return 'skipped';
+      };
+
       items = items.map((item) =>
         item.status === 'pending' && item.id.startsWith('plan_')
-          ? { ...item, status: 'done' }
+          ? { ...item, status: evaluatePlanStepStatus(item.text) }
           : item,
       );
       callbacks.onChecklistUpdate([...items]);
