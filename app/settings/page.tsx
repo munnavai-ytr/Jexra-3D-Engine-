@@ -293,7 +293,7 @@ export default function SettingsPage() {
             <ToggleRow
               icon={<Grid3X3 className="h-5 w-5 text-blue-600" />}
               title="Show floor grid"
-              description="Display the reference grid on the studio floor."
+              description="Display the reference grid in the Studio environment (hidden in Day, Sunset, and Night)."
               checked={settings.showGrid}
               onChange={(value) => updateSetting('showGrid', value)}
             />

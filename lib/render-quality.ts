@@ -1,0 +1,518 @@
+import * as THREE from 'three';
+import { EnvironmentPresetConfig } from '@/lib/environment-presets';
+import { SceneObject } from '@/types/scene';
+
+export interface TexturePairLike {
+  map?: THREE.CanvasTexture;
+  bumpMap?: THREE.CanvasTexture;
+  roughnessMap?: THREE.CanvasTexture;
+}
+
+const _boxA = new THREE.Box3();
+const _boxB = new THREE.Box3();
+const _sizeA = new THREE.Vector3();
+const _sizeB = new THREE.Vector3();
+const _centerA = new THREE.Vector3();
+const _centerB = new THREE.Vector3();
+const _tmpCorner = new THREE.Vector3();
+const _tmpCenter = new THREE.Vector3();
+const _tmpSize = new THREE.Vector3();
+
+interface ObjectBoundsEntry {
+  id: string;
+  item: SceneObject;
+  obj: THREE.Object3D;
+  box: THREE.Box3;
+  size: THREE.Vector3;
+  volume: number;
+  isGlass: boolean;
+  isWater: boolean;
+  isPlane: boolean;
+}
+
+function overlap1D(minA: number, maxA: number, minB: number, maxB: number): number {
+  return Math.min(maxA, maxB) - Math.max(minA, minB);
+}
+
+function getDetailPriority(entry: ObjectBoundsEntry, axisThickness: number): number {
+  // Higher score => pushed IN FRONT of lower score when faces are coplanar
+  let score = 0;
+  if (entry.isGlass) score += 20;
+  else if (entry.isWater) score += 16;
+  else if (entry.isPlane) score += 14;
+  // Thinner along the normal axis sits in front of thick wall/body
+  score -= Math.min(axisThickness, 10) * 1.5;
+  // Smaller overall volume generally means trim/frame/door/panel detail
+  score -= Math.log10(Math.max(entry.volume, 0.001) + 1) * 0.4;
+  return score;
+}
+
+/**
+ * Detects coplanar overlapping faces between scene objects (e.g., glass, frames,
+ * wall panels, doors, headlights, road/pond overlays) and computes non-destructive
+ * world-space offsets (>= 0.014, >= 0.018 for glass) so thin details sit cleanly in
+ * front with zero Z-fighting.
+ */
+export function computeCoplanarOffsets(
+  items: SceneObject[],
+  objectMap: Map<string, THREE.Object3D>,
+  excludeIds?: ReadonlySet<string>,
+): Map<string, THREE.Vector3> {
+  const entries: ObjectBoundsEntry[] = [];
+
+  for (const item of items) {
+    if (excludeIds?.has(item.id)) continue;
+    const obj = objectMap.get(item.id);
+    if (!obj || !obj.visible) continue;
+    obj.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(obj);
+    if (box.isEmpty()) continue;
+    const size = box.getSize(new THREE.Vector3());
+    entries.push({
+      id: item.id,
+      item,
+      obj,
+      box,
+      size,
+      volume: Math.max(size.x, 0.01) * Math.max(size.y, 0.01) * Math.max(size.z, 0.01),
+      isGlass: item.material === 'glass',
+      isWater: item.material === 'water',
+      isPlane: item.type === 'plane',
+    });
+  }
+
+  const offsets = new Map<string, THREE.Vector3>();
+  const ensureOffset = (id: string): THREE.Vector3 => {
+    let v = offsets.get(id);
+    if (!v) {
+      v = new THREE.Vector3();
+      offsets.set(id, v);
+    }
+    return v;
+  };
+
+  const coplanarEps = 0.013;
+  const minTangentOverlap = 0.025;
+
+  // Two relaxation passes handle stacked details (wall -> frame -> glass)
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < entries.length; i++) {
+      const a = entries[i];
+      const offA = offsets.get(a.id);
+      _boxA.copy(a.box);
+      if (offA) _boxA.translate(offA);
+      _sizeA.copy(a.size);
+      _boxA.getCenter(_centerA);
+
+      for (let j = i + 1; j < entries.length; j++) {
+        const b = entries[j];
+        const offB = offsets.get(b.id);
+        _boxB.copy(b.box);
+        if (offB) _boxB.translate(offB);
+        _sizeB.copy(b.size);
+        _boxB.getCenter(_centerB);
+
+        const ovX = overlap1D(_boxA.min.x, _boxA.max.x, _boxB.min.x, _boxB.max.x);
+        const ovY = overlap1D(_boxA.min.y, _boxA.max.y, _boxB.min.y, _boxB.max.y);
+        const ovZ = overlap1D(_boxA.min.z, _boxA.max.z, _boxB.min.z, _boxB.max.z);
+
+        const checkFace = (
+          axis: 'x' | 'y' | 'z',
+          side: 1 | -1,
+          tangent1: number,
+          tangent2: number,
+          faceA: number,
+          faceB: number,
+        ) => {
+          if (tangent1 < minTangentOverlap || tangent2 < minTangentOverlap) return;
+          const diff = Math.abs(faceA - faceB);
+          if (diff >= coplanarEps) return;
+
+          // Avoid shifting ground-resting bases down below terrain on -Y
+          if (axis === 'y' && side === -1 && Math.min(faceA, faceB) <= 0.05) return;
+
+          const pA = getDetailPriority(a, _sizeA[axis]);
+          const pB = getDetailPriority(b, _sizeB[axis]);
+          let winner = a;
+          let loser = b;
+          if (pB > pA || (Math.abs(pA - pB) < 0.001 && b.id > a.id)) {
+            winner = b;
+            loser = a;
+          }
+
+          // Never push the larger wall/body when the other part is much thinner; push winner outward
+          const minSep = winner.isGlass ? 0.018 : winner.isWater ? 0.016 : 0.014;
+          const pushNeeded = Math.max(minSep - diff, 0.011);
+          const targetVec = ensureOffset(winner.id);
+
+          // Cap cumulative automatic shift so objects never drift noticeably from user layout
+          const maxShift = 0.08;
+          const nextVal = targetVec[axis] + side * pushNeeded;
+          if (Math.abs(nextVal) <= maxShift) {
+            targetVec[axis] = nextVal;
+          } else {
+            // If winner is already shifted, gently nudge loser backward if needed
+            const loserVec = ensureOffset(loser.id);
+            loserVec[axis] = THREE.MathUtils.clamp(
+              loserVec[axis] - side * (pushNeeded * 0.5),
+              -maxShift,
+              maxShift,
+            );
+          }
+
+          // Update working box of A if A moved
+          if (winner === a) {
+            _boxA.translate(
+              new THREE.Vector3(
+                axis === 'x' ? side * pushNeeded : 0,
+                axis === 'y' ? side * pushNeeded : 0,
+                axis === 'z' ? side * pushNeeded : 0,
+              ),
+            );
+          }
+        };
+
+        // Check all 6 world face planes
+        checkFace('z', 1, ovX, ovY, _boxA.max.z, _boxB.max.z);
+        checkFace('z', -1, ovX, ovY, _boxA.min.z, _boxB.min.z);
+        checkFace('x', 1, ovY, ovZ, _boxA.max.x, _boxB.max.x);
+        checkFace('x', -1, ovY, ovZ, _boxA.min.x, _boxB.min.x);
+        checkFace('y', 1, ovX, ovZ, _boxA.max.y, _boxB.max.y);
+        checkFace('y', -1, ovX, ovZ, _boxA.min.y, _boxB.min.y);
+      }
+    }
+  }
+
+  return offsets;
+}
+
+/**
+ * Fits a directional light's orthographic shadow frustum tightly to the scene bounds
+ * in light view space, snaps to shadow-map texel increments (eliminating shimmer),
+ * and tunes bias & normalBias to prevent both acne and floating shadows.
+ */
+export function fitShadowCameraToBounds(
+  keyLight: THREE.DirectionalLight,
+  sunDirectionOffset: [number, number, number],
+  sceneBox: THREE.Box3 | null,
+  shadowMapSize: number,
+): void {
+  const dir = new THREE.Vector3(...sunDirectionOffset).normalize();
+
+  if (!sceneBox || sceneBox.isEmpty()) {
+    _tmpCenter.set(0, 0.5, 0);
+    _tmpSize.set(8, 4, 8);
+  } else {
+    sceneBox.getCenter(_tmpCenter);
+    sceneBox.getSize(_tmpSize);
+  }
+
+  // Clamp center near world ground so light follows scene cleanly
+  const targetX = _tmpCenter.x;
+  const targetY = Math.max(0, _tmpCenter.y * 0.45);
+  const targetZ = _tmpCenter.z;
+
+  const boundingRadius = Math.max(
+    2.6,
+    Math.min(44, Math.hypot(_tmpSize.x, _tmpSize.y, _tmpSize.z) * 0.62 + 1.8),
+  );
+  const lightDist = Math.max(18, boundingRadius * 2.2);
+
+  keyLight.target.position.set(targetX, targetY, targetZ);
+  keyLight.target.updateMatrixWorld(true);
+
+  keyLight.position.set(
+    targetX + dir.x * lightDist,
+    targetY + dir.y * lightDist,
+    targetZ + dir.z * lightDist,
+  );
+  keyLight.target.updateMatrixWorld(true);
+  keyLight.updateMatrixWorld(true);
+
+  const shadowCam = keyLight.shadow.camera;
+  shadowCam.position.copy(keyLight.position);
+  shadowCam.up.set(0, 1, 0);
+  if (Math.abs(dir.y) > 0.98) {
+    shadowCam.up.set(0, 0, 1);
+  }
+  shadowCam.lookAt(keyLight.target.position);
+  shadowCam.updateMatrixWorld(true);
+  shadowCam.matrixWorldInverse.copy(shadowCam.matrixWorld).invert();
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+
+  const fitBox =
+    sceneBox && !sceneBox.isEmpty()
+      ? sceneBox
+      : new THREE.Box3(new THREE.Vector3(-4, 0, -4), new THREE.Vector3(4, 3, 4));
+
+  const xs = [fitBox.min.x, fitBox.max.x];
+  const ys = [Math.min(0, fitBox.min.y), fitBox.max.y];
+  const zs = [fitBox.min.z, fitBox.max.z];
+
+  for (const x of xs) {
+    for (const y of ys) {
+      for (const z of zs) {
+        _tmpCorner.set(x, y, z).applyMatrix4(shadowCam.matrixWorldInverse);
+        if (_tmpCorner.x < minX) minX = _tmpCorner.x;
+        if (_tmpCorner.x > maxX) maxX = _tmpCorner.x;
+        if (_tmpCorner.y < minY) minY = _tmpCorner.y;
+        if (_tmpCorner.y > maxY) maxY = _tmpCorner.y;
+        // In camera space looking down -Z, distance is -z
+        const depth = -_tmpCorner.z;
+        if (depth < minZ) minZ = depth;
+        if (depth > maxZ) maxZ = depth;
+      }
+    }
+  }
+
+  // Generous shadow-run padding on ground without sacrificing texel sharpness
+  const spanX = Math.max(4.5, maxX - minX);
+  const spanY = Math.max(4.5, maxY - minY);
+  const padX = Math.min(10, Math.max(1.6, spanX * 0.24));
+  const padY = Math.min(10, Math.max(1.8, spanY * 0.26));
+
+  let left = minX - padX;
+  let right = maxX + padX;
+  let bottom = minY - padY;
+  let top = maxY + padY;
+
+  // Enforce square world texels & snap center to texel grid to prevent edge swimming
+  const frustumSize = Math.min(84, Math.max(right - left, top - bottom));
+  const texelSize = frustumSize / Math.max(256, shadowMapSize);
+  const cx = Math.round(((left + right) * 0.5) / texelSize) * texelSize;
+  const cy = Math.round(((bottom + top) * 0.5) / texelSize) * texelSize;
+
+  left = cx - frustumSize * 0.5;
+  right = cx + frustumSize * 0.5;
+  bottom = cy - frustumSize * 0.5;
+  top = cy + frustumSize * 0.5;
+
+  shadowCam.left = left;
+  shadowCam.right = right;
+  shadowCam.bottom = bottom;
+  shadowCam.top = top;
+  shadowCam.near = Math.max(1, minZ - Math.max(4, boundingRadius * 0.6));
+  shadowCam.far = Math.max(shadowCam.near + 8, maxZ + Math.max(8, boundingRadius * 1.1));
+  shadowCam.updateProjectionMatrix();
+
+  // Scale biases tightly from shadow texel size to avoid both acne & floating shadows
+  keyLight.shadow.normalBias = THREE.MathUtils.clamp(texelSize * 1.35, 0.008, 0.04);
+  keyLight.shadow.bias = THREE.MathUtils.clamp(-0.00018 - frustumSize * 0.000004, -0.0005, -0.00016);
+}
+
+/**
+ * Generates a soft radial ambient contact-shadow texture used beneath grounded objects.
+ */
+export function createSoftContactShadowTexture(): THREE.CanvasTexture {
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const half = size * 0.5;
+  const grad = ctx.createRadialGradient(half, half, size * 0.04, half, half, half);
+  grad.addColorStop(0.0, 'rgba(15, 23, 42, 0.52)');
+  grad.addColorStop(0.42, 'rgba(15, 23, 42, 0.28)');
+  grad.addColorStop(0.75, 'rgba(15, 23, 42, 0.08)');
+  grad.addColorStop(1.0, 'rgba(15, 23, 42, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+export interface TerrainUniformRefs {
+  fogColor: { value: THREE.Color };
+  fadeStart: { value: number };
+  fadeEnd: { value: number };
+  macroScale: { value: number };
+  macroStrength: { value: number };
+}
+
+/**
+ * Creates an organic, non-repeating terrain material that mixes procedural texture
+ * at two rotated world scales, adds subtle macro color variation, and smoothly fades
+ * edges into the horizon fog (zero square edges, zero obvious tile grid).
+ */
+export function createAntiTilingTerrainMaterial(
+  preset: EnvironmentPresetConfig,
+  groundPair: TexturePairLike,
+  uniformsOut?: { current: TerrainUniformRefs | null },
+): THREE.MeshStandardMaterial {
+  const repeat = preset.groundKind === 'concrete' ? 28 : 42;
+  const map = groundPair.map ? groundPair.map.clone() : null;
+  const bump = groundPair.bumpMap ? groundPair.bumpMap.clone() : null;
+  if (map) {
+    map.needsUpdate = true;
+    map.wrapS = THREE.RepeatWrapping;
+    map.wrapT = THREE.RepeatWrapping;
+    map.repeat.set(repeat, repeat);
+  }
+  if (bump) {
+    bump.needsUpdate = true;
+    bump.wrapS = THREE.RepeatWrapping;
+    bump.wrapT = THREE.RepeatWrapping;
+    bump.repeat.set(repeat, repeat);
+  }
+
+  const mat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(preset.groundTint),
+    map,
+    bumpMap: bump,
+    bumpScale: preset.groundKind === 'concrete' ? 0.012 : 0.038,
+    roughness: 0.96,
+    metalness: 0.0,
+  });
+
+  const refs: TerrainUniformRefs = {
+    fogColor: { value: new THREE.Color(preset.fogColor) },
+    fadeStart: { value: 28.0 },
+    fadeEnd: { value: 120.0 },
+    macroScale: { value: preset.groundKind === 'concrete' ? 0.06 : 0.11 },
+    macroStrength: { value: preset.groundKind === 'concrete' ? 0.05 : 0.17 },
+  };
+  if (uniformsOut) uniformsOut.current = refs;
+
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uTerrainFogColor = refs.fogColor;
+    shader.uniforms.uTerrainFadeStart = refs.fadeStart;
+    shader.uniforms.uTerrainFadeEnd = refs.fadeEnd;
+    shader.uniforms.uTerrainMacroScale = refs.macroScale;
+    shader.uniforms.uTerrainMacroStrength = refs.macroStrength;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying vec3 vTerrainWorldPos;
+        `,
+      )
+      .replace(
+        '#include <worldpos_vertex>',
+        /* glsl */ `
+        #include <worldpos_vertex>
+        vTerrainWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+        `,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying vec3 vTerrainWorldPos;
+        uniform vec3 uTerrainFogColor;
+        uniform float uTerrainFadeStart;
+        uniform float uTerrainFadeEnd;
+        uniform float uTerrainMacroScale;
+        uniform float uTerrainMacroStrength;
+
+        float terrainHash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+
+        float terrainNoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(terrainHash(i + vec2(0.0, 0.0)), terrainHash(i + vec2(1.0, 0.0)), u.x),
+            mix(terrainHash(i + vec2(0.0, 1.0)), terrainHash(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+        `,
+      )
+      .replace(
+        '#include <map_fragment>',
+        /* glsl */ `
+        #ifdef USE_MAP
+          vec2 tUvA = vTerrainWorldPos.xz * 0.24;
+          float c = 0.809;
+          float s = 0.587;
+          mat2 tRot = mat2(c, -s, s, c);
+          vec2 tUvB = tRot * (vTerrainWorldPos.xz * 0.095) + vec2(13.7, 7.3);
+          float blendN = terrainNoise(vTerrainWorldPos.xz * 0.085);
+          vec4 sampleA = texture2D(map, tUvA);
+          vec4 sampleB = texture2D(map, tUvB);
+          vec4 sampledDiffuseColor = mix(sampleA, sampleB, 0.35 + blendN * 0.32);
+
+          // Dual-frequency organic macro tint removes visible repetition from far away
+          float m1 = terrainNoise(vTerrainWorldPos.xz * uTerrainMacroScale);
+          float m2 = terrainNoise(vTerrainWorldPos.xz * (uTerrainMacroScale * 2.4) + vec2(4.2, 9.1));
+          float macro = (m1 * 0.65 + m2 * 0.35 - 0.5) * 2.0;
+          sampledDiffuseColor.rgb *= (1.0 + macro * uTerrainMacroStrength);
+          diffuseColor *= sampledDiffuseColor;
+        #endif
+        `,
+      )
+      .replace(
+        '#include <dithering_fragment>',
+        /* glsl */ `
+        #include <dithering_fragment>
+        float distR = length(vTerrainWorldPos.xz);
+        float edgeFade = smoothstep(uTerrainFadeStart, uTerrainFadeEnd, distR);
+        gl_FragColor.rgb = mix(gl_FragColor.rgb, uTerrainFogColor, edgeFade);
+        `,
+      );
+  };
+  mat.customProgramCacheKey = () => `shapebox-terrain-v1-${preset.groundKind}`;
+  return mat;
+}
+
+/**
+ * Applies soft organic alpha feathering around the edges of large flat grass patches
+ * so they blend smoothly into the surrounding endless terrain instead of showing hard seams.
+ */
+export function applyGrassPatchBlend(mat: THREE.MeshStandardMaterial): void {
+  mat.transparent = true;
+  mat.depthWrite = false;
+  mat.polygonOffset = true;
+  mat.polygonOffsetFactor = -1;
+  mat.polygonOffsetUnits = -1;
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying vec2 vPatchUv;
+        `,
+      )
+      .replace(
+        '#include <begin_vertex>',
+        /* glsl */ `
+        #include <begin_vertex>
+        vPatchUv = position.xy + 0.5;
+        `,
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying vec2 vPatchUv;
+        `,
+      )
+      .replace(
+        '#include <dithering_fragment>',
+        /* glsl */ `
+        #include <dithering_fragment>
+        vec2 edgeDist = min(vPatchUv, 1.0 - vPatchUv);
+        float softMask = smoothstep(0.0, 0.16, min(edgeDist.x, edgeDist.y));
+        gl_FragColor.a *= softMask;
+        `,
+      );
+  };
+  mat.customProgramCacheKey = () => 'shapebox-grass-blend-v1';
+  mat.needsUpdate = true;
+}

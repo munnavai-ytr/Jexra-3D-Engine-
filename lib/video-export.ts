@@ -19,6 +19,7 @@ const H264_CODEC_CANDIDATES = [
 export interface Mp4SupportResult {
   supported: boolean;
   codec?: string;
+  bitrate?: number;
   reason?: string;
 }
 
@@ -42,34 +43,36 @@ export async function checkMp4ExportSupport(
   }
 
   const { width, height } = getExportDimensions(aspect);
-  const bitrate = 5_000_000;
+  const bitrates = [8_000_000, 5_000_000];
 
-  for (const codec of H264_CODEC_CANDIDATES) {
-    try {
-      const support = await VideoEncoder.isConfigSupported({
-        codec,
-        width,
-        height,
-        bitrate,
-        framerate: EXPORT_FPS,
-        hardwareAcceleration: 'prefer-hardware',
-      });
-      if (support.supported) {
-        return { supported: true, codec };
+  for (const bitrate of bitrates) {
+    for (const codec of H264_CODEC_CANDIDATES) {
+      try {
+        const support = await VideoEncoder.isConfigSupported({
+          codec,
+          width,
+          height,
+          bitrate,
+          framerate: EXPORT_FPS,
+          hardwareAcceleration: 'prefer-hardware',
+        });
+        if (support.supported) {
+          return { supported: true, codec, bitrate };
+        }
+        const swSupport = await VideoEncoder.isConfigSupported({
+          codec,
+          width,
+          height,
+          bitrate,
+          framerate: EXPORT_FPS,
+          hardwareAcceleration: 'prefer-software',
+        });
+        if (swSupport.supported) {
+          return { supported: true, codec, bitrate };
+        }
+      } catch {
+        // Try next candidate
       }
-      const swSupport = await VideoEncoder.isConfigSupported({
-        codec,
-        width,
-        height,
-        bitrate,
-        framerate: EXPORT_FPS,
-        hardwareAcceleration: 'prefer-software',
-      });
-      if (swSupport.supported) {
-        return { supported: true, codec };
-      }
-    } catch {
-      // Try next candidate
     }
   }
 
@@ -164,7 +167,7 @@ export async function exportSceneToMp4({
       codec: support.codec,
       width,
       height,
-      bitrate: 5_000_000,
+      bitrate: support.bitrate ?? 8_000_000,
       framerate: fps,
       latencyMode: 'quality',
     });

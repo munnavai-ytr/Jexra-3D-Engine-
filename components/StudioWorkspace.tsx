@@ -21,6 +21,7 @@ import {
   EnvironmentPresetId,
   MaterialPresetId,
   PrimitiveShapeType,
+  QualityLevel,
   SceneObject,
   SceneProject,
   StudioSettings,
@@ -63,7 +64,12 @@ import {
   saveAsset,
   saveProject,
 } from '@/lib/db';
-import { DEFAULT_SETTINGS, loadStudioSettings } from '@/lib/settings';
+import {
+  DEFAULT_SETTINGS,
+  QUALITY_LEVELS,
+  loadStudioSettings,
+  saveStudioSettings,
+} from '@/lib/settings';
 import {
   cloneSceneObjects,
   createId,
@@ -1869,7 +1875,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           </button>
 
           {envOpen && (
-            <div className="absolute top-14 right-24 w-44 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lg shadow-slate-900/10">
+            <div className="absolute top-14 right-24 w-56 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lg shadow-slate-900/10">
               {ENVIRONMENT_PRESETS.map((preset) => {
                 const active = environment === preset.id;
                 return (
@@ -1896,6 +1902,39 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                   </button>
                 );
               })}
+
+              <div className="my-1.5 border-t border-slate-100" />
+              <div className="px-2 pb-1">
+                <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                  Quality
+                </p>
+                <div className="grid grid-cols-3 gap-1">
+                  {QUALITY_LEVELS.map((opt) => {
+                    const active = (settings.quality ?? 'medium') === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          const next: StudioSettings = {
+                            ...settings,
+                            quality: opt.id as QualityLevel,
+                          };
+                          setSettings(next);
+                          saveStudioSettings(next);
+                        }}
+                        className={`flex h-11 items-center justify-center rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           )}
 

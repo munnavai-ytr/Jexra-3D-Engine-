@@ -148,6 +148,7 @@ Your workflow:
   * Table: >= 5 parts (wood tabletop + 4 wood legs resting flush at y = 0)
   * Chair: >= 6 parts (seat, backrest, 4 legs)
 - If asked for multiple things, place them side by side with clear spacing so they don't overlap.
+- NEVER place two faces on the exact same plane (causes Z-fighting/flickering). Layer surface details (doors, wall panels, window frames, glass panes, trim, signs, headlights) at least 0.02 units apart along the face normal: e.g. wall front at z = +0.50 -> frame at z = +0.52 -> glass pane at z = +0.54 (each proud by 0.02). Place ground overlays (roads, ponds, rugs) at y = 0.01–0.02 so they sit cleanly above y = 0.
 
 Safety & honesty rules:
 - NEVER delete pre-existing objects unless the user explicitly asked to delete/remove/clear them.

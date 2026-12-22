@@ -3,9 +3,9 @@ import { QualityLevel, StudioSettings } from '@/types/scene';
 const SETTINGS_KEY = 'shapebox-settings-v1';
 
 export const QUALITY_LEVELS: { id: QualityLevel; label: string; description: string }[] = [
-  { id: 'low', label: 'Low', description: 'Fastest for phones and older devices' },
-  { id: 'medium', label: 'Medium', description: 'Balanced textures and soft shadows' },
-  { id: 'high', label: 'High', description: 'Sharpest shadows and ambient occlusion' },
+  { id: 'low', label: 'Low', description: 'AA & sharp edges, lighter shadows' },
+  { id: 'medium', label: 'Medium', description: 'Crisp 2048 shadows & soft lighting' },
+  { id: 'high', label: 'High', description: 'Sharpest MSAA, AO & 2048 shadows' },
 ];
 
 export function detectDefaultQuality(): QualityLevel {
@@ -19,10 +19,7 @@ export function detectDefaultQuality(): QualityLevel {
     Math.min(window.screen?.width || 1024, window.screen?.height || 768) <= 500 &&
     nav.maxTouchPoints > 0;
 
-  if (memory <= 3 || cores <= 4 && isSmallTouch) {
-    return 'low';
-  }
-  if (memory <= 4 && isSmallTouch) {
+  if (memory <= 3 || (cores <= 4 && isSmallTouch)) {
     return 'low';
   }
   if (cores >= 8 && memory >= 8 && !isSmallTouch) {

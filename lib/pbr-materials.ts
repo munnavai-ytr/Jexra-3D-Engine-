@@ -250,41 +250,60 @@ function buildGrassTextures(size: number, anisotropy: number): TexturePair {
   bctx.fillStyle = '#808080';
   bctx.fillRect(0, 0, size, size);
 
-  // Soft patchy variation
-  for (let i = 0; i < 42; i++) {
+  // Toroidally wrapped patchy variation (zero tile seams!)
+  for (let i = 0; i < 46; i++) {
     const px = rand() * size;
     const py = rand() * size;
-    const rad = size * (0.08 + rand() * 0.16);
+    const rad = size * (0.09 + rand() * 0.16);
     const bright = rand() > 0.48;
-    const g = actx.createRadialGradient(px, py, 2, px, py, rad);
-    g.addColorStop(0, bright ? 'rgba(242,250,230,0.22)' : 'rgba(130,150,115,0.22)');
-    g.addColorStop(1, 'rgba(0,0,0,0)');
-    actx.fillStyle = g;
-    actx.fillRect(px - rad, py - rad, rad * 2, rad * 2);
+    const inner = bright ? 'rgba(242,250,230,0.18)' : 'rgba(130,150,115,0.18)';
+    for (let ox = -size; ox <= size; ox += size) {
+      for (let oy = -size; oy <= size; oy += size) {
+        const cx = px + ox;
+        const cy = py + oy;
+        if (cx + rad < 0 || cx - rad > size || cy + rad < 0 || cy - rad > size) continue;
+        const g = actx.createRadialGradient(cx, cy, 2, cx, cy, rad);
+        g.addColorStop(0, inner);
+        g.addColorStop(1, 'rgba(0,0,0,0)');
+        actx.fillStyle = g;
+        actx.fillRect(cx - rad, cy - rad, rad * 2, rad * 2);
+      }
+    }
   }
 
-  // Fine blade strokes
-  const bladeCount = Math.round(size * 6.5);
+  // Toroidally wrapped fine grass blades
+  const bladeCount = Math.round(size * 6.0);
   for (let i = 0; i < bladeCount; i++) {
     const x = rand() * size;
     const y = rand() * size;
     const len = 4 + rand() * 9;
     const tilt = (rand() - 0.5) * 5;
     const v = 165 + Math.floor(rand() * 88);
-    actx.strokeStyle = `rgba(${v - 8},${v},${v - 18},0.55)`;
-    actx.lineWidth = 1 + rand() * 1.1;
-    actx.beginPath();
-    actx.moveTo(x, y);
-    actx.lineTo(x + tilt, y - len);
-    actx.stroke();
-
+    const strokeA = `rgba(${v - 8},${v},${v - 18},0.5)`;
     const bv = Math.floor(95 + rand() * 125);
-    bctx.strokeStyle = `rgb(${bv},${bv},${bv})`;
-    bctx.lineWidth = 1.2;
-    bctx.beginPath();
-    bctx.moveTo(x, y);
-    bctx.lineTo(x + tilt, y - len);
-    bctx.stroke();
+    const strokeB = `rgb(${bv},${bv},${bv})`;
+    const lw = 1 + rand() * 1.1;
+
+    for (let ox = -size; ox <= size; ox += size) {
+      for (let oy = -size; oy <= size; oy += size) {
+        const sx = x + ox;
+        const sy = y + oy;
+        if (sx < -12 || sx > size + 12 || sy < -12 || sy > size + 12) continue;
+        actx.strokeStyle = strokeA;
+        actx.lineWidth = lw;
+        actx.beginPath();
+        actx.moveTo(sx, sy);
+        actx.lineTo(sx + tilt, sy - len);
+        actx.stroke();
+
+        bctx.strokeStyle = strokeB;
+        bctx.lineWidth = 1.15;
+        bctx.beginPath();
+        bctx.moveTo(sx, sy);
+        bctx.lineTo(sx + tilt, sy - len);
+        bctx.stroke();
+      }
+    }
   }
 
   return {
@@ -441,16 +460,25 @@ function buildConcreteTextures(size: number, anisotropy: number): TexturePair {
   bctx.fillStyle = '#808080';
   bctx.fillRect(0, 0, size, size);
 
+  // Toroidally wrapped concrete blotches
   for (let i = 0; i < 36; i++) {
     const px = rand() * size;
     const py = rand() * size;
-    const r = size * (0.08 + rand() * 0.22);
-    const g = actx.createRadialGradient(px, py, 2, px, py, r);
-    const alpha = 0.04 + rand() * 0.05;
-    g.addColorStop(0, rand() > 0.5 ? `rgba(255,255,255,${alpha})` : `rgba(148,163,184,${alpha})`);
-    g.addColorStop(1, 'rgba(0,0,0,0)');
-    actx.fillStyle = g;
-    actx.fillRect(px - r, py - r, r * 2, r * 2);
+    const r = size * (0.09 + rand() * 0.22);
+    const alpha = 0.035 + rand() * 0.045;
+    const inner = rand() > 0.5 ? `rgba(255,255,255,${alpha})` : `rgba(148,163,184,${alpha})`;
+    for (let ox = -size; ox <= size; ox += size) {
+      for (let oy = -size; oy <= size; oy += size) {
+        const cx = px + ox;
+        const cy = py + oy;
+        if (cx + r < 0 || cx - r > size || cy + r < 0 || cy - r > size) continue;
+        const g = actx.createRadialGradient(cx, cy, 2, cx, cy, r);
+        g.addColorStop(0, inner);
+        g.addColorStop(1, 'rgba(0,0,0,0)');
+        actx.fillStyle = g;
+        actx.fillRect(cx - r, cy - r, r * 2, r * 2);
+      }
+    }
   }
 
   const bImg = bctx.getImageData(0, 0, size, size);
@@ -479,15 +507,24 @@ function buildEarthTextures(size: number, anisotropy: number): TexturePair {
   bctx.fillStyle = '#808080';
   bctx.fillRect(0, 0, size, size);
 
+  // Toroidally wrapped earth variation (zero tile seams!)
   for (let i = 0; i < 60; i++) {
     const px = rand() * size;
     const py = rand() * size;
-    const r = size * (0.04 + rand() * 0.14);
-    const g = actx.createRadialGradient(px, py, 2, px, py, r);
-    g.addColorStop(0, rand() > 0.45 ? 'rgba(218,195,168,0.22)' : 'rgba(110,92,72,0.22)');
-    g.addColorStop(1, 'rgba(0,0,0,0)');
-    actx.fillStyle = g;
-    actx.fillRect(px - r, py - r, r * 2, r * 2);
+    const r = size * (0.06 + rand() * 0.14);
+    const inner = rand() > 0.45 ? 'rgba(218,195,168,0.18)' : 'rgba(110,92,72,0.18)';
+    for (let ox = -size; ox <= size; ox += size) {
+      for (let oy = -size; oy <= size; oy += size) {
+        const cx = px + ox;
+        const cy = py + oy;
+        if (cx + r < 0 || cx - r > size || cy + r < 0 || cy - r > size) continue;
+        const g = actx.createRadialGradient(cx, cy, 2, cx, cy, r);
+        g.addColorStop(0, inner);
+        g.addColorStop(1, 'rgba(0,0,0,0)');
+        actx.fillStyle = g;
+        actx.fillRect(cx - r, cy - r, r * 2, r * 2);
+      }
+    }
   }
 
   for (let i = 0; i < size * 2; i++) {
@@ -503,7 +540,7 @@ function buildEarthTextures(size: number, anisotropy: number): TexturePair {
 }
 
 export function createMaterialLibrary(anisotropy: number, quality: QualityLevel): MaterialLibrary {
-  const texSize = quality === 'low' ? 128 : 256;
+  const texSize = quality === 'low' ? 256 : 512;
   const cache = new Map<string, TexturePair>();
   const waterTexRefs: THREE.CanvasTexture[] = [];
 
@@ -566,14 +603,17 @@ export function createMaterialLibrary(anisotropy: number, quality: QualityLevel)
           if (usePhysical) {
             return new THREE.MeshPhysicalMaterial({
               color,
-              roughness: 0.06,
+              roughness: 0.05,
               metalness: 0.08,
               transparent: true,
               opacity: 0.42,
               clearcoat: 1.0,
-              clearcoatRoughness: 0.06,
-              envMapIntensity: 1.5,
+              clearcoatRoughness: 0.05,
+              envMapIntensity: 1.55,
               depthWrite: false,
+              polygonOffset: true,
+              polygonOffsetFactor: -2,
+              polygonOffsetUnits: -2,
               side,
             });
           }
@@ -582,8 +622,11 @@ export function createMaterialLibrary(anisotropy: number, quality: QualityLevel)
             roughness: 0.08,
             metalness: 0.12,
             transparent: true,
-            opacity: 0.45,
+            opacity: 0.44,
             depthWrite: false,
+            polygonOffset: true,
+            polygonOffsetFactor: -2,
+            polygonOffsetUnits: -2,
             side,
           });
         }
@@ -620,6 +663,9 @@ export function createMaterialLibrary(anisotropy: number, quality: QualityLevel)
             bumpScale: 0.04,
             roughness: 0.94,
             metalness: 0.0,
+            polygonOffset: true,
+            polygonOffsetFactor: -1,
+            polygonOffsetUnits: -1,
             side,
           });
         }
@@ -633,13 +679,17 @@ export function createMaterialLibrary(anisotropy: number, quality: QualityLevel)
               map,
               bumpMap,
               bumpScale: 0.055,
-              roughness: 0.1,
-              metalness: 0.12,
-              clearcoat: 0.85,
-              clearcoatRoughness: 0.08,
+              roughness: 0.09,
+              metalness: 0.14,
+              clearcoat: 0.88,
+              clearcoatRoughness: 0.07,
               transparent: true,
               opacity: 0.82,
-              envMapIntensity: 1.35,
+              depthWrite: false,
+              polygonOffset: true,
+              polygonOffsetFactor: -1,
+              polygonOffsetUnits: -1,
+              envMapIntensity: 1.4,
               side: THREE.DoubleSide,
             });
           }
@@ -652,6 +702,10 @@ export function createMaterialLibrary(anisotropy: number, quality: QualityLevel)
             metalness: 0.12,
             transparent: true,
             opacity: 0.84,
+            depthWrite: false,
+            polygonOffset: true,
+            polygonOffsetFactor: -1,
+            polygonOffsetUnits: -1,
             side: THREE.DoubleSide,
           });
         }
@@ -664,6 +718,9 @@ export function createMaterialLibrary(anisotropy: number, quality: QualityLevel)
             bumpScale: 0.03,
             roughness: 0.86,
             metalness: 0.02,
+            polygonOffset: true,
+            polygonOffsetFactor: -1,
+            polygonOffsetUnits: -1,
             side,
           });
         }

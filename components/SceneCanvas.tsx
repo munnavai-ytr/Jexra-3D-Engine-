@@ -43,6 +43,14 @@ import {
   getEnvironmentPreset,
 } from '@/lib/environment-presets';
 import {
+  TerrainUniformRefs,
+  applyGrassPatchBlend,
+  computeCoplanarOffsets,
+  createAntiTilingTerrainMaterial,
+  createSoftContactShadowTexture,
+  fitShadowCameraToBounds,
+} from '@/lib/render-quality';
+import {
   buildBanglaTextSignGroup,
   buildEnglishTextGroup,
   buildGlbModelGroup,
@@ -205,8 +213,27 @@ function createPrimitiveMesh(
       ? THREE.DoubleSide
       : THREE.FrontSide;
   const mat = matLib.createMaterial(matPreset, item.color, side, quality);
+  const isLargeGrassPatch =
+    item.type === 'plane' &&
+    matPreset === 'grass' &&
+    Math.max(Math.abs(item.scale[0]), Math.abs(item.scale[1])) >= 3.5;
+  if (isLargeGrassPatch && mat instanceof THREE.MeshStandardMaterial) {
+    applyGrassPatchBlend(mat);
+  }
+
   const mesh = new THREE.Mesh(geo, mat);
   mesh.userData.colorable = true;
+  mesh.userData.matPreset = matPreset;
+  mesh.userData.isTransparent = matPreset === 'glass' || matPreset === 'water' || isLargeGrassPatch;
+
+  // Explicit renderOrder guarantees glass & water always sort cleanly over frames/solids
+  if (matPreset === 'glass') mesh.renderOrder = 20;
+  else if (matPreset === 'water') mesh.renderOrder = 10;
+  else if (isLargeGrassPatch) mesh.renderOrder = 1;
+  else if (item.type === 'plane' && matPreset === 'road') mesh.renderOrder = 2;
+  else if (item.type === 'plane') mesh.renderOrder = 2;
+  else mesh.renderOrder = 0;
+
   const castsShadow =
     item.type !== 'plane' && matPreset !== 'glass' && matPreset !== 'water';
   tagObjectSubtree(mesh, item.id, castsShadow);
@@ -379,13 +406,16 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       camera.position.copy(DEFAULT_CAM_POS);
 
       const getTargetPixelRatio = (q: QualityLevel): number => {
-        if (isSoftwareGl || q === 'low') return 1;
-        if (q === 'medium') return Math.min(window.devicePixelRatio, 1.5);
-        return Math.min(window.devicePixelRatio, 2);
+        if (isSoftwareGl) return 1;
+        const deviceDpr = window.devicePixelRatio || 1;
+        if (q === 'low') return Math.max(1.5, Math.min(deviceDpr, 1.5));
+        if (q === 'medium') return Math.max(1.5, Math.min(deviceDpr, 1.75));
+        return Math.max(1.5, Math.min(deviceDpr, 2));
       };
 
+      // Always keep hardware antialiasing ON (even in Low quality)
       const renderer = new THREE.WebGLRenderer({
-        antialias: !isSoftwareGl && initialQuality !== 'low',
+        antialias: true,
         powerPreference: 'high-performance',
       });
       renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -394,8 +424,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       renderer.setPixelRatio(getTargetPixelRatio(initialQuality));
       renderer.setSize(width, height);
       renderer.shadowMap.enabled = !isSoftwareGl && settingsRef.current.showShadows;
-      renderer.shadowMap.type =
-        initialQuality === 'low' ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
+      // PCFShadowMap respects shadow.radius cleanly in Three.js 0.188+
+      renderer.shadowMap.type = THREE.PCFShadowMap;
 
       renderer.domElement.style.display = 'block';
       renderer.domElement.style.width = '100%';
@@ -403,8 +433,16 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       renderer.domElement.style.touchAction = 'none';
       container.appendChild(renderer.domElement);
 
-      const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
+      const maxAnisotropy = Math.min(16, renderer.capabilities.getMaxAnisotropy());
+      const maxTexSize = renderer.capabilities.maxTextureSize || 2048;
+      const canUse2048Shadows = !isSoftwareGl && maxTexSize >= 4096;
+      const isWebGL2 = Boolean(renderer.capabilities.isWebGL2);
+      const maxSamples = isWebGL2
+        ? Math.min(4, (renderer.capabilities as { maxSamples?: number }).maxSamples ?? 0)
+        : 0;
+
       let activeQuality: QualityLevel = initialQuality;
+      let userQualityOverride: QualityLevel = initialQuality;
       let matLib: MaterialLibrary = createMaterialLibrary(maxAnisotropy, activeQuality);
 
       // Studio PBR Environment reflection
@@ -414,8 +452,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       scene.environmentIntensity = initialEnv.envIntensity;
       pmremGenerator.dispose();
 
-      // Half-res Depth AO pipeline for High quality real GPUs
+      // Half-res Depth AO pipeline with WebGL2 MSAA render target (keeps edges razor sharp!)
       let composer: EffectComposer | null = null;
+      let composerTarget: THREE.WebGLRenderTarget | null = null;
       let aoPass: ShaderPass | null = null;
       let depthTarget: THREE.WebGLRenderTarget | null = null;
       const depthOverrideMat = new THREE.MeshDepthMaterial({
@@ -428,10 +467,19 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const safeH = Math.max(1, Math.round(h));
         const dw = Math.max(1, Math.round(safeW * 0.5));
         const dh = Math.max(1, Math.round(safeH * 0.5));
+        const pr = renderer.getPixelRatio();
 
         if (!composer) {
-          composer = new EffectComposer(renderer);
-          composer.setPixelRatio(renderer.getPixelRatio());
+          composerTarget = new THREE.WebGLRenderTarget(
+            Math.max(1, Math.round(safeW * pr)),
+            Math.max(1, Math.round(safeH * pr)),
+            {
+              type: THREE.HalfFloatType,
+              samples: maxSamples,
+            },
+          );
+          composer = new EffectComposer(renderer, composerTarget);
+          composer.setPixelRatio(pr);
           composer.setSize(safeW, safeH);
           const renderPass = new RenderPass(scene, camera);
           aoPass = new ShaderPass(AO_COMPOSITE_SHADER);
@@ -440,7 +488,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           composer.addPass(aoPass);
           composer.addPass(outputPass);
         } else {
-          composer.setPixelRatio(renderer.getPixelRatio());
+          composer.setPixelRatio(pr);
           composer.setSize(safeW, safeH);
         }
 
@@ -462,11 +510,16 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         depthTarget = null;
         composer?.dispose();
         composer = null;
+        composerTarget?.dispose();
+        composerTarget = null;
         aoPass = null;
       };
 
-      const getShadowMapSize = (q: QualityLevel): number =>
-        q === 'high' ? 2048 : q === 'medium' ? 1024 : 512;
+      const getShadowMapSize = (q: QualityLevel): number => {
+        if (q === 'high') return canUse2048Shadows ? 2048 : 1024;
+        if (q === 'medium') return canUse2048Shadows ? 2048 : 1024;
+        return 1024;
+      };
 
       // Realistic warm sun + balanced hemisphere + subtle rim lighting rig
       const hemiLight = new THREE.HemisphereLight(
@@ -485,17 +538,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       const initShadowSize = getShadowMapSize(activeQuality);
       keyLight.shadow.mapSize.width = initShadowSize;
       keyLight.shadow.mapSize.height = initShadowSize;
-      keyLight.shadow.camera.near = 1;
-      keyLight.shadow.camera.far = 48;
-      const shadowExtent = 14;
-      keyLight.shadow.camera.left = -shadowExtent;
-      keyLight.shadow.camera.right = shadowExtent;
-      keyLight.shadow.camera.top = shadowExtent;
-      keyLight.shadow.camera.bottom = -shadowExtent;
-      keyLight.shadow.bias = -0.0004;
-      keyLight.shadow.normalBias = 0.03;
-      keyLight.shadow.radius = activeQuality === 'low' ? 1.5 : 3;
+      keyLight.shadow.radius = activeQuality === 'low' ? 1.8 : 2.8;
       scene.add(keyLight);
+      scene.add(keyLight.target);
+      fitShadowCameraToBounds(keyLight, initialEnv.sunPosition, null, initShadowSize);
 
       const rimLight = new THREE.DirectionalLight(
         initialEnv.rimColor,
@@ -504,49 +550,43 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       rimLight.position.set(...initialEnv.rimPosition);
       scene.add(rimLight);
 
-      // Textured world ground plane that blends cleanly into horizon fog
-      const groundGeo = new THREE.PlaneGeometry(140, 140);
+      // Large circular anti-tiling terrain disc that dissolves seamlessly into horizon fog
+      const groundGeo = new THREE.CircleGeometry(190, 96);
+      const terrainUniformsRef: { current: TerrainUniformRefs | null } = { current: null };
       const groundPair = matLib.getGroundTexture(initialEnv.groundKind);
-      const groundMap = groundPair.map ? groundPair.map.clone() : null;
-      const groundBump = groundPair.bumpMap ? groundPair.bumpMap.clone() : null;
-      if (groundMap) {
-        groundMap.needsUpdate = true;
-        groundMap.wrapS = THREE.RepeatWrapping;
-        groundMap.wrapT = THREE.RepeatWrapping;
-        groundMap.repeat.set(initialEnv.groundRepeat, initialEnv.groundRepeat);
-      }
-      if (groundBump) {
-        groundBump.needsUpdate = true;
-        groundBump.wrapS = THREE.RepeatWrapping;
-        groundBump.wrapT = THREE.RepeatWrapping;
-        groundBump.repeat.set(initialEnv.groundRepeat, initialEnv.groundRepeat);
-      }
-      const groundMat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(initialEnv.groundTint),
-        map: groundMap,
-        bumpMap: groundBump,
-        bumpScale: initialEnv.groundKind === 'concrete' ? 0.015 : 0.06,
-        roughness: 0.96,
-        metalness: 0.0,
-      });
+      let groundMat = createAntiTilingTerrainMaterial(initialEnv, groundPair, terrainUniformsRef);
       const groundMesh = new THREE.Mesh(groundGeo, groundMat);
       groundMesh.rotation.x = -Math.PI / 2;
-      groundMesh.position.y = -0.006;
-      groundMesh.receiveShadow = true;
+      groundMesh.position.y = -0.008;
+      groundMesh.receiveShadow = settingsRef.current.showShadows;
+      groundMesh.renderOrder = -3;
       groundMesh.name = '__env_ground';
       scene.add(groundMesh);
 
-      // Subtle shadow-receiving layer right on ground for crisp contact shadows
+      // Keep floorMesh hidden so directional shadows never double-darken over terrain
       const floorGeo = new THREE.PlaneGeometry(80, 80);
       const floorMat = new THREE.ShadowMaterial({ opacity: initialEnv.shadowOpacity });
       const floorMesh = new THREE.Mesh(floorGeo, floorMat);
       floorMesh.rotation.x = -Math.PI / 2;
-      floorMesh.position.y = -0.002;
-      floorMesh.receiveShadow = true;
+      floorMesh.position.y = -0.004;
+      floorMesh.receiveShadow = false;
+      floorMesh.visible = false;
+      floorMesh.renderOrder = -1;
       floorMesh.name = '__studio_floor';
       scene.add(floorMesh);
 
-      // Clean studio reference grid (tinted per environment)
+      // Soft contact shadow decals beneath grounded solid objects
+      const contactShadowGeo = new THREE.PlaneGeometry(1, 1);
+      const contactShadowTex = createSoftContactShadowTexture();
+      const contactShadowGroup = new THREE.Group();
+      contactShadowGroup.name = '__contact_shadows';
+      scene.add(contactShadowGroup);
+      const contactShadowPool: THREE.Mesh[] = [];
+
+      const shouldShowGrid = (): boolean =>
+        settingsRef.current.showGrid && environmentRef.current === 'studio';
+
+      // Clean studio reference grid (shown only in Studio environment)
       let gridHelper = new THREE.GridHelper(24, 24, initialEnv.gridMain, initialEnv.gridSub);
       gridHelper.position.y = 0;
       const styleGrid = (gh: THREE.GridHelper) => {
@@ -560,7 +600,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         });
       };
       styleGrid(gridHelper);
-      gridHelper.visible = settingsRef.current.showGrid;
+      gridHelper.visible = shouldShowGrid();
       scene.add(gridHelper);
 
       const originGroup = new THREE.Group();
@@ -576,7 +616,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       ]);
       originGroup.add(new THREE.Line(xGeo, xMat));
       originGroup.add(new THREE.Line(zGeo, zMat));
-      originGroup.visible = settingsRef.current.showGrid;
+      originGroup.visible = shouldShowGrid();
       scene.add(originGroup);
 
       ensureAoPipeline(width, height);
@@ -694,6 +734,145 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
       let hasWaterObjects = false;
       const waterStartMs = performance.now();
+      let isExportingPng = false;
+      const appliedOffsets = new Map<string, THREE.Vector3>();
+      let fpsFrameCount = 0;
+      let fpsElapsedMs = 0;
+      let lastActiveFrameMs = 0;
+
+      function clearCoplanarOffsets() {
+        for (const [id, offset] of appliedOffsets.entries()) {
+          const obj = objectMap.get(id);
+          if (obj) {
+            obj.position.sub(offset);
+          }
+        }
+        appliedOffsets.clear();
+      }
+
+      function applyCoplanarOffsets(excludeIds?: ReadonlySet<string>) {
+        clearCoplanarOffsets();
+        const computed = computeCoplanarOffsets(objectsRef.current, objectMap, excludeIds);
+        for (const [id, offset] of computed.entries()) {
+          const obj = objectMap.get(id);
+          if (!obj) continue;
+          obj.position.add(offset);
+          obj.updateMatrixWorld(true);
+          appliedOffsets.set(id, offset.clone());
+        }
+      }
+
+      function getSceneWorldBox(): THREE.Box3 | null {
+        _tmpUnion.makeEmpty();
+        for (const obj of objectMap.values()) {
+          if (!obj.visible) continue;
+          obj.updateMatrixWorld(true);
+          _tmpBox.setFromObject(obj);
+          if (!_tmpBox.isEmpty()) _tmpUnion.union(_tmpBox);
+        }
+        return _tmpUnion.isEmpty() ? null : _tmpUnion.clone();
+      }
+
+      function fitShadowCameraNow() {
+        const preset = getEnvironmentPreset(environmentRef.current);
+        fitShadowCameraToBounds(
+          keyLight,
+          preset.sunPosition,
+          getSceneWorldBox(),
+          getShadowMapSize(activeQuality),
+        );
+      }
+
+      function updateContactShadows() {
+        const show = !isSoftwareGl && settingsRef.current.showShadows;
+        contactShadowGroup.visible = show;
+        if (!show) return;
+
+        const env = environmentRef.current;
+        const baseOpacity =
+          env === 'night' ? 0.34 : env === 'sunset' ? 0.32 : env === 'studio' ? 0.24 : 0.28;
+
+        let usedCount = 0;
+        for (const item of objectsRef.current) {
+          if (item.type === 'plane' || item.material === 'water' || item.material === 'glass') {
+            continue;
+          }
+          const obj = objectMap.get(item.id);
+          if (!obj || !obj.visible) continue;
+          obj.updateMatrixWorld(true);
+          _tmpBox.setFromObject(obj);
+          if (_tmpBox.isEmpty()) continue;
+
+          // Only add contact shadows for objects close to the ground plane
+          const heightAbove = Math.max(0, _tmpBox.min.y);
+          if (heightAbove >= 0.9) continue;
+
+          _tmpBox.getSize(_tmpSize);
+          _tmpBox.getCenter(_tmpCenter);
+          const footprintW = THREE.MathUtils.clamp(_tmpSize.x * 1.18, 0.28, 18);
+          const footprintD = THREE.MathUtils.clamp(_tmpSize.z * 1.18, 0.28, 18);
+          const fade = 1 - THREE.MathUtils.clamp(heightAbove / 0.9, 0, 1);
+          const opacity = baseOpacity * fade * 0.95;
+          if (opacity < 0.02) continue;
+
+          let decal = contactShadowPool[usedCount];
+          if (!decal) {
+            const mat = new THREE.MeshBasicMaterial({
+              map: contactShadowTex,
+              transparent: true,
+              opacity,
+              depthWrite: false,
+              polygonOffset: true,
+              polygonOffsetFactor: -1,
+              polygonOffsetUnits: -1,
+            });
+            decal = new THREE.Mesh(contactShadowGeo, mat);
+            decal.rotation.x = -Math.PI / 2;
+            decal.renderOrder = -2;
+            contactShadowPool.push(decal);
+            contactShadowGroup.add(decal);
+          }
+
+          decal.visible = true;
+          decal.position.set(_tmpCenter.x, -0.002, _tmpCenter.z);
+          decal.scale.set(footprintW, footprintD, 1);
+          (decal.material as THREE.MeshBasicMaterial).opacity = opacity;
+          usedCount += 1;
+        }
+
+        for (let i = usedCount; i < contactShadowPool.length; i++) {
+          contactShadowPool[i].visible = false;
+        }
+      }
+
+      function applyQualityLevel(nextQ: QualityLevel, forceRebuild = false) {
+        if (!forceRebuild && nextQ === activeQuality) return;
+        activeQuality = nextQ;
+        const prevLib = matLib;
+        matLib = createMaterialLibrary(maxAnisotropy, activeQuality);
+        renderer.setPixelRatio(getTargetPixelRatio(activeQuality));
+        const w = container?.clientWidth || window.innerWidth;
+        const h = container?.clientHeight || window.innerHeight;
+        renderer.setSize(w, h);
+        // PCFShadowMap respects shadow.radius cleanly in Three.js 0.188+
+        renderer.shadowMap.type = THREE.PCFShadowMap;
+        const sm = getShadowMapSize(activeQuality);
+        keyLight.shadow.mapSize.width = sm;
+        keyLight.shadow.mapSize.height = sm;
+        keyLight.shadow.radius = activeQuality === 'low' ? 1.8 : 2.8;
+        keyLight.shadow.map?.dispose();
+        keyLight.shadow.map = null;
+
+        if (activeQuality === 'high' && !isSoftwareGl) {
+          ensureAoPipeline(w, h);
+        } else {
+          disposeAoPipeline();
+        }
+
+        syncObjects();
+        syncEnvironment();
+        prevLib.dispose();
+      }
 
       function renderActiveFrame() {
         if (!isSoftwareGl && activeQuality === 'high' && composer && depthTarget && aoPass) {
@@ -702,7 +881,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           const prevBox = selectionBox.visible;
           const prevGizmo = transformHelper.visible;
           const prevFloor = floorMesh.visible;
+          const prevContacts = contactShadowGroup.visible;
           const prevBg = scene.background;
+          const hiddenTransparent: THREE.Object3D[] = [];
 
           // Depth pre-pass for contact & crevice AO (only solid scene objects + ground)
           gridHelper.visible = false;
@@ -710,7 +891,18 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           selectionBox.visible = false;
           transformHelper.visible = false;
           floorMesh.visible = false;
+          contactShadowGroup.visible = false;
           scene.background = null;
+
+          for (const root of objectMap.values()) {
+            root.traverse((node) => {
+              if (node.visible && node.userData?.isTransparent === true) {
+                node.visible = false;
+                hiddenTransparent.push(node);
+              }
+            });
+          }
+
           scene.overrideMaterial = depthOverrideMat;
 
           renderer.setRenderTarget(depthTarget);
@@ -721,11 +913,15 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           scene.overrideMaterial = null;
           renderer.setRenderTarget(null);
           scene.background = prevBg;
+          for (const node of hiddenTransparent) {
+            node.visible = true;
+          }
           gridHelper.visible = prevGrid;
           originGroup.visible = prevOrigin;
           selectionBox.visible = prevBox;
           transformHelper.visible = prevGizmo;
           floorMesh.visible = prevFloor;
+          contactShadowGroup.visible = prevContacts;
 
           aoPass.uniforms.cameraNear.value = camera.near;
           aoPass.uniforms.cameraFar.value = camera.far;
@@ -745,9 +941,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         frameId = requestAnimationFrame(() => {
           if (disposed) return;
           renderDirty = false;
+          const frameStartMs = performance.now();
 
           if (resettingCamera) {
-            const now = performance.now();
+            const now = frameStartMs;
             const dt = Math.min((now - lastResetTime) / 1000, 0.1);
             lastResetTime = now;
             if (isSoftwareGl) {
@@ -775,10 +972,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             }
           }
 
-          if (hasWaterObjects && !videoExportBackup) {
+          if (hasWaterObjects && !videoExportBackup && !isExportingPng) {
             const t = animateModeRef.current
               ? playheadTimeRef.current
-              : (performance.now() - waterStartMs) / 1000;
+              : (frameStartMs - waterStartMs) / 1000;
             matLib.updateWater(t);
             if (!animateModeRef.current || isPlayingRef.current) {
               renderDirty = true;
@@ -791,6 +988,27 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           }
 
           renderActiveFrame();
+
+          // Adaptive FPS safeguard: only step down quality if active continuous rendering drops < 22 FPS
+          if (!isSoftwareGl && !videoExportBackup && !isExportingPng && activeQuality !== 'low') {
+            if (lastActiveFrameMs > 0) {
+              const deltaMs = frameStartMs - lastActiveFrameMs;
+              if (deltaMs >= 4 && deltaMs < 350) {
+                fpsFrameCount += 1;
+                fpsElapsedMs += deltaMs;
+                if (fpsFrameCount >= 28) {
+                  const avgFps = (fpsFrameCount * 1000) / fpsElapsedMs;
+                  fpsFrameCount = 0;
+                  fpsElapsedMs = 0;
+                  if (avgFps < 22) {
+                    const stepDown: QualityLevel = activeQuality === 'high' ? 'medium' : 'low';
+                    applyQualityLevel(stepDown);
+                  }
+                }
+              }
+            }
+            lastActiveFrameMs = frameStartMs;
+          }
 
           const done = () => {
             renderBusy = false;
@@ -883,6 +1101,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           signatureMap.set(item.id, signature);
           loadingSignatureMap.delete(item.id);
 
+          applyCoplanarOffsets(isGizmoDragging ? new Set(selectedIdsRef.current) : undefined);
+          updateContactShadows();
+          fitShadowCameraNow();
           syncSelection();
           requestRender();
         } catch {
@@ -893,27 +1114,33 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       function applyAnimationPose(timeSec: number, applyCamera: boolean, forcePose = false) {
         const anim = animationRef.current;
         const list = objectsRef.current;
+        const dragSet = isGizmoDragging ? new Set(selectedIdsRef.current) : undefined;
 
         if (!forcePose && (!animateModeRef.current || !anim)) {
           // Restore clean rest transforms in Build mode
+          appliedOffsets.clear();
           for (const item of list) {
             const liveObj = objectMap.get(item.id);
-            if (!liveObj || (isGizmoDragging && selectedIdsRef.current.includes(item.id))) {
+            if (!liveObj || dragSet?.has(item.id)) {
               continue;
             }
             liveObj.position.set(item.position[0], item.position[1], item.position[2]);
             liveObj.rotation.set(item.rotation[0], item.rotation[1], item.rotation[2]);
             liveObj.scale.set(item.scale[0], item.scale[1], item.scale[2]);
           }
+          applyCoplanarOffsets(dragSet);
+          updateContactShadows();
+          fitShadowCameraNow();
           return;
         }
 
         if (!anim) return;
 
         // First set every object to rest pose so untracked objects stay grounded cleanly
+        appliedOffsets.clear();
         for (const item of list) {
           const liveObj = objectMap.get(item.id);
-          if (!liveObj || (isGizmoDragging && selectedIdsRef.current.includes(item.id))) {
+          if (!liveObj || dragSet?.has(item.id)) {
             continue;
           }
           liveObj.position.set(item.position[0], item.position[1], item.position[2]);
@@ -927,7 +1154,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           const pose = evaluateTrackAtTime(track, timeSec);
           if (!pose) continue;
           const liveObj = objectMap.get(track.targetId);
-          if (!liveObj || (isGizmoDragging && selectedIdsRef.current.includes(track.targetId))) {
+          if (!liveObj || dragSet?.has(track.targetId)) {
             continue;
           }
           liveObj.position.set(pose.position[0], pose.position[1], pose.position[2]);
@@ -958,7 +1185,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
           for (const m of members) {
             const liveObj = objectMap.get(m.id);
-            if (!liveObj || (isGizmoDragging && selectedIdsRef.current.includes(m.id))) {
+            if (!liveObj || dragSet?.has(m.id)) {
               continue;
             }
 
@@ -1004,6 +1231,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             orbitControls.update();
           }
         }
+
+        applyCoplanarOffsets(dragSet);
+        updateContactShadows();
+        fitShadowCameraNow();
       }
 
       function syncObjects() {
@@ -1015,6 +1246,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const aliveIds = new Set<string>();
         const activeSet = new Set(selectedIdsRef.current);
         let sawWater = false;
+
+        if (!animateModeRef.current && !isGizmoDragging) {
+          appliedOffsets.clear();
+        }
 
         for (const item of list) {
           aliveIds.add(item.id);
@@ -1052,6 +1287,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             liveObj.position.set(item.position[0], item.position[1], item.position[2]);
             liveObj.rotation.set(item.rotation[0], item.rotation[1], item.rotation[2]);
             liveObj.scale.set(item.scale[0], item.scale[1], item.scale[2]);
+            appliedOffsets.delete(item.id);
           }
 
           if (isPrimitiveType(item.type) || item.type === 'svg' || (item.type === 'text' && !item.isBangla && !(item.text && hasBanglaText(item.text)))) {
@@ -1070,6 +1306,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             objectMap.delete(id);
             signatureMap.delete(id);
             loadingSignatureMap.delete(id);
+            appliedOffsets.delete(id);
           }
         }
 
@@ -1077,6 +1314,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         if (animateModeRef.current) {
           applyAnimationPose(playheadTimeRef.current, isPlayingRef.current);
+        } else {
+          applyCoplanarOffsets(isGizmoDragging ? activeSet : undefined);
+          updateContactShadows();
+          fitShadowCameraNow();
         }
 
         syncSelection();
@@ -1170,31 +1411,17 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         floorMat.opacity = preset.shadowOpacity;
 
-        // Swap procedural ground texture cleanly
+        // Swap anti-tiling terrain material cleanly (clones texture pair, disposes old clones)
         const gPair = matLib.getGroundTexture(preset.groundKind);
-        groundMat.map?.dispose();
-        groundMat.bumpMap?.dispose();
-        const nextMap = gPair.map ? gPair.map.clone() : null;
-        const nextBump = gPair.bumpMap ? gPair.bumpMap.clone() : null;
-        if (nextMap) {
-          nextMap.needsUpdate = true;
-          nextMap.wrapS = THREE.RepeatWrapping;
-          nextMap.wrapT = THREE.RepeatWrapping;
-          nextMap.repeat.set(preset.groundRepeat, preset.groundRepeat);
-        }
-        if (nextBump) {
-          nextBump.needsUpdate = true;
-          nextBump.wrapS = THREE.RepeatWrapping;
-          nextBump.wrapT = THREE.RepeatWrapping;
-          nextBump.repeat.set(preset.groundRepeat, preset.groundRepeat);
-        }
-        groundMat.color.set(preset.groundTint);
-        groundMat.map = nextMap;
-        groundMat.bumpMap = nextBump;
-        groundMat.bumpScale = preset.groundKind === 'concrete' ? 0.015 : 0.06;
-        groundMat.needsUpdate = true;
+        const prevGroundMat = groundMat;
+        groundMat = createAntiTilingTerrainMaterial(preset, gPair, terrainUniformsRef);
+        groundMesh.material = groundMat;
+        groundMesh.receiveShadow = settingsRef.current.showShadows;
+        prevGroundMat.map?.dispose();
+        prevGroundMat.bumpMap?.dispose();
+        prevGroundMat.dispose();
 
-        // Rebuild reference grid colors to match environment
+        // Rebuild reference grid colors and show grid ONLY inside Studio environment
         scene.remove(gridHelper);
         gridHelper.geometry.dispose();
         (Array.isArray(gridHelper.material) ? gridHelper.material : [gridHelper.material]).forEach(
@@ -1203,49 +1430,38 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         gridHelper = new THREE.GridHelper(24, 24, preset.gridMain, preset.gridSub);
         gridHelper.position.y = 0;
         styleGrid(gridHelper);
-        gridHelper.visible = settingsRef.current.showGrid;
+        const showGridNow = shouldShowGrid();
+        gridHelper.visible = showGridNow;
+        originGroup.visible = showGridNow;
         scene.add(gridHelper);
 
+        fitShadowCameraNow();
+        updateContactShadows();
         requestRender();
       }
 
       function syncSettings() {
         const s = settingsRef.current;
-        gridHelper.visible = s.showGrid;
-        originGroup.visible = s.showGrid;
-        floorMesh.receiveShadow = s.showShadows;
+        const showGridNow = shouldShowGrid();
+        gridHelper.visible = showGridNow;
+        originGroup.visible = showGridNow;
+        floorMesh.receiveShadow = false;
+        floorMesh.visible = false;
         groundMesh.receiveShadow = s.showShadows;
         renderer.shadowMap.enabled = !isSoftwareGl && s.showShadows;
         keyLight.castShadow = !isSoftwareGl && s.showShadows;
 
         const nextQ: QualityLevel = s.quality ?? 'medium';
-        if (nextQ !== activeQuality) {
-          activeQuality = nextQ;
-          const prevLib = matLib;
-          matLib = createMaterialLibrary(maxAnisotropy, activeQuality);
-          renderer.setPixelRatio(getTargetPixelRatio(activeQuality));
-          const w = container?.clientWidth || window.innerWidth;
-          const h = container?.clientHeight || window.innerHeight;
-          renderer.setSize(w, h);
-          renderer.shadowMap.type =
-            activeQuality === 'low' ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
-          const sm = getShadowMapSize(activeQuality);
-          keyLight.shadow.mapSize.width = sm;
-          keyLight.shadow.mapSize.height = sm;
-          keyLight.shadow.radius = activeQuality === 'low' ? 1.5 : 3;
-          keyLight.shadow.map?.dispose();
-          keyLight.shadow.map = null;
-
-          if (activeQuality === 'high' && !isSoftwareGl) {
-            ensureAoPipeline(w, h);
-          } else {
-            disposeAoPipeline();
-          }
-
-          syncObjects();
-          syncEnvironment();
-          prevLib.dispose();
+        if (nextQ !== userQualityOverride) {
+          userQualityOverride = nextQ;
+          fpsFrameCount = 0;
+          fpsElapsedMs = 0;
+          lastActiveFrameMs = 0;
+          applyQualityLevel(nextQ);
         }
+
+        fitShadowCameraNow();
+        updateContactShadows();
 
         if (s.snapToGrid) {
           transformControls.setTranslationSnap(0.5);
@@ -1292,17 +1508,46 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       }
 
       function exportPng(fileName: string) {
+        if (isExportingPng) return;
+        isExportingPng = true;
+        const prevQuality = activeQuality;
+        const prevPR = renderer.getPixelRatio();
+        const curSize = new THREE.Vector2();
+        renderer.getSize(curSize);
+        const viewW = Math.max(1, curSize.x || container?.clientWidth || window.innerWidth);
+        const viewH = Math.max(1, curSize.y || container?.clientHeight || window.innerHeight);
+        const prevBoxVis = selectionBox.visible;
+        const prevGizmoVis = transformHelper.visible;
+        const prevGridVis = gridHelper.visible;
+        const prevOriginVis = originGroup.visible;
+
         try {
-          const prevBoxVis = selectionBox.visible;
-          const prevGizmoVis = transformHelper.visible;
-          const prevGridVis = gridHelper.visible;
-          const prevOriginVis = originGroup.visible;
+          // Temporarily elevate to High quality with tight 2048 shadows & MSAA AO for crisp export
+          if (!isSoftwareGl && activeQuality !== 'high') {
+            applyQualityLevel('high');
+          } else if (!isSoftwareGl) {
+            ensureAoPipeline(viewW, viewH);
+          }
+
+          const targetBasePr = Math.min(2.5, Math.max(2, window.devicePixelRatio || 2));
+          const longestEdge = Math.max(viewW, viewH);
+          const clampedPr =
+            longestEdge * targetBasePr > 3840 ? 3840 / longestEdge : targetBasePr;
+          renderer.setPixelRatio(Math.max(1, clampedPr));
+          renderer.setSize(viewW, viewH, false);
+          if (!isSoftwareGl && activeQuality === 'high') {
+            ensureAoPipeline(viewW, viewH);
+          }
 
           // Hide only editor overlays so PNG matches the editor's sky, ground, lighting, shadows, water & AO
           selectionBox.visible = false;
           transformHelper.visible = false;
           gridHelper.visible = false;
           originGroup.visible = false;
+
+          applyCoplanarOffsets();
+          updateContactShadows();
+          fitShadowCameraNow();
 
           if (hasWaterObjects) {
             const t = animateModeRef.current
@@ -1312,28 +1557,63 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           }
 
           renderActiveFrame();
-          const dataUrl = renderer.domElement.toDataURL('image/png');
 
+          const safeName = fileName.endsWith('.png') ? fileName : `${fileName}.png`;
+          const canvas = renderer.domElement;
+          if (typeof canvas.toBlob === 'function') {
+            canvas.toBlob(
+              (blob) => {
+                if (blob) {
+                  triggerBlobDownload(blob, safeName);
+                } else {
+                  const dataUrl = canvas.toDataURL('image/png');
+                  const link = document.createElement('a');
+                  link.href = dataUrl;
+                  link.download = safeName;
+                  document.body.appendChild(link);
+                  link.click();
+                  link.remove();
+                }
+              },
+              'image/png',
+            );
+          } else {
+            const dataUrl = canvas.toDataURL('image/png');
+            const link = document.createElement('a');
+            link.href = dataUrl;
+            link.download = safeName;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+          }
+        } catch {
+          // Ignore export errors gracefully
+        } finally {
           selectionBox.visible = prevBoxVis;
           transformHelper.visible = prevGizmoVis;
           gridHelper.visible = prevGridVis;
           originGroup.visible = prevOriginVis;
-          requestRender();
 
-          const link = document.createElement('a');
-          link.href = dataUrl;
-          link.download = fileName.endsWith('.png') ? fileName : `${fileName}.png`;
-          document.body.appendChild(link);
-          link.click();
-          link.remove();
-        } catch {
-          // Ignore export errors gracefully
+          if (!isSoftwareGl && activeQuality !== prevQuality) {
+            applyQualityLevel(prevQuality);
+          }
+          renderer.setPixelRatio(prevPR);
+          renderer.setSize(viewW, viewH, false);
+          if (!isSoftwareGl && activeQuality === 'high') {
+            ensureAoPipeline(viewW, viewH);
+          }
+          fitShadowCameraNow();
+          updateContactShadows();
+          isExportingPng = false;
+          requestRender();
         }
       }
 
       function exportGlb(fileName: string): Promise<void> {
         return new Promise((resolve, reject) => {
           releaseGroupPivotToScene();
+          // Ensure non-destructive coplanar offsets are active in exported GLB
+          applyCoplanarOffsets();
           const exportRoot = new THREE.Group();
           exportRoot.name = 'ShapeBoxScene';
 
@@ -1374,6 +1654,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         height: number;
         pixelRatio: number;
         aspect: number;
+        quality: QualityLevel;
         camPos: THREE.Vector3;
         camTarget: THREE.Vector3;
         gridVis: boolean;
@@ -1444,6 +1725,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           height: curSize.y || container?.clientHeight || window.innerHeight,
           pixelRatio: renderer.getPixelRatio(),
           aspect: camera.aspect,
+          quality: activeQuality,
           camPos: camera.position.clone(),
           camTarget: orbitControls.target.clone(),
           gridVis: gridHelper.visible,
@@ -1454,6 +1736,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           bg: scene.background,
           fog: scene.fog,
         };
+
+        // Elevate MP4 rendering to High quality (2048 tight shadows + MSAA AO)
+        if (!isSoftwareGl && activeQuality !== 'high') {
+          applyQualityLevel('high');
+        }
 
         selectionBox.visible = false;
         transformHelper.visible = false;
@@ -1468,6 +1755,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         if (activeQuality === 'high' && !isSoftwareGl) {
           ensureAoPipeline(targetWidth, targetHeight);
         }
+        fitShadowCameraNow();
       }
 
       function renderVideoFrame(
@@ -1498,6 +1786,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         transformHelper.visible = b.gizmoVis;
         scene.background = b.bg;
         scene.fog = b.fog;
+
+        if (!isSoftwareGl && activeQuality !== b.quality) {
+          applyQualityLevel(b.quality);
+        }
 
         renderer.setPixelRatio(b.pixelRatio);
         renderer.setSize(b.width, b.height, false);
@@ -1545,8 +1837,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
           selectionBox.visible = false;
           transformHelper.visible = false;
-          gridHelper.visible = true;
-          originGroup.visible = true;
+          const showGridInShot = shouldShowGrid();
+          gridHelper.visible = showGridInShot;
+          originGroup.visible = showGridInShot;
 
           const curSize = new THREE.Vector2();
           renderer.getSize(curSize);
@@ -1669,6 +1962,15 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const ids = selectedIdsRef.current.filter((id) => objectMap.has(id));
 
         if (dragging) {
+          // Strip non-destructive Z-fighting offsets before dragging so saved coords never drift
+          for (const id of ids) {
+            const off = appliedOffsets.get(id);
+            const obj = objectMap.get(id);
+            if (off && obj) {
+              obj.position.sub(off);
+              appliedOffsets.delete(id);
+            }
+          }
           // When starting a group drag, attach all group members to the pivot
           if (ids.length > 1 && transformControls.object === groupPivot) {
             activePivotIds = [...ids];
@@ -1723,6 +2025,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         if (updates.length > 0) {
           onCommitRef.current(updates);
         }
+
+        applyCoplanarOffsets();
+        updateContactShadows();
+        fitShadowCameraNow();
 
         // Re-center group pivot after drag settles
         if (ids.length > 1) {
@@ -1867,6 +2173,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         groundMat.dispose();
         floorGeo.dispose();
         floorMat.dispose();
+        for (const decal of contactShadowPool) {
+          (decal.material as THREE.Material).dispose();
+        }
+        contactShadowPool.length = 0;
+        contactShadowGeo.dispose();
+        contactShadowTex.dispose();
         xGeo.dispose();
         zGeo.dispose();
         xMat.dispose();
