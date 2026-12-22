@@ -22,7 +22,7 @@ import {
   getObjectDisplayName,
 } from '@/lib/scene-helpers';
 import { DEFAULT_AI_CONFIG, StoredAiConfig, loadAiConfig } from '@/lib/ai-storage';
-import { askGeminiForSceneActions } from '@/lib/gemini-client';
+import { GeminiClientError, askGeminiForSceneActions } from '@/lib/gemini-client';
 import { validateAndApplyAiResponse } from '@/lib/ai-actions';
 import { SceneCanvas, SceneCanvasHandle } from '@/components/SceneCanvas';
 import { ActivePopover, StudioToolbar } from '@/components/StudioToolbar';
@@ -329,17 +329,28 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     setAiOpen(true);
   }, []);
 
-  const handleSendAi = useCallback(
-    async (userText: string) => {
+  const runAiRequest = useCallback(
+    async (userText: string, appendUserBubble: boolean) => {
       const freshConfig = loadAiConfig();
       setAiConfig(freshConfig);
 
-      const userMsg: AiChatMessage = {
-        id: createId('msg'),
-        role: 'user',
-        text: userText,
-      };
-      setAiMessages((prev) => [...prev, userMsg]);
+      if (appendUserBubble) {
+        const userMsg: AiChatMessage = {
+          id: createId('msg'),
+          role: 'user',
+          text: userText,
+        };
+        setAiMessages((prev) => [...prev, userMsg]);
+      } else {
+        // Remove previous trailing retryable error bubble when retrying
+        setAiMessages((prev) => {
+          const last = prev[prev.length - 1];
+          if (last && last.role === 'error' && last.retryPrompt === userText) {
+            return prev.slice(0, -1);
+          }
+          return prev;
+        });
+      }
       setAiLoading(true);
 
       try {
@@ -391,6 +402,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           },
         ]);
       } catch (err) {
+        const isBusy = err instanceof GeminiClientError && err.kind === 'busy';
         setAiMessages((prev) => [
           ...prev,
           {
@@ -400,6 +412,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               err instanceof Error
                 ? err.message
                 : 'Something went wrong while calling Gemini. Scene unchanged.',
+            ...(isBusy ? { retryPrompt: userText } : {}),
           },
         ]);
       } finally {
@@ -407,6 +420,20 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       }
     },
     [selectedId, commitObjects],
+  );
+
+  const handleSendAi = useCallback(
+    (userText: string) => {
+      void runAiRequest(userText, true);
+    },
+    [runAiRequest],
+  );
+
+  const handleRetryAi = useCallback(
+    (userText: string) => {
+      void runAiRequest(userText, false);
+    },
+    [runAiRequest],
   );
 
   // Keyboard shortcuts for desktop users
@@ -617,6 +644,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         messages={aiMessages}
         loading={aiLoading}
         onSend={handleSendAi}
+        onRetry={handleRetryAi}
       />
     </div>
   );

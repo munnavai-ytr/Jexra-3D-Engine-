@@ -9,6 +9,7 @@ export type GeminiErrorKind =
   | 'no_key'
   | 'wrong_key'
   | 'quota'
+  | 'busy'
   | 'bad_model'
   | 'network'
   | 'bad_response';
@@ -97,11 +98,24 @@ function mapHttpError(status: number, bodyText: string): GeminiClientError {
       'Your Gemini API key was rejected. Double-check it in Settings.',
     );
   }
+  if (status === 500 || status === 503) {
+    return new GeminiClientError(
+      'busy',
+      'The model is busy right now. Please try again. Scene unchanged.',
+    );
+  }
   return new GeminiClientError(
     'bad_response',
     `Gemini returned an error (${status}). Please try again.`,
   );
 }
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+const MAX_BUSY_RETRIES = 2;
+const RETRY_DELAYS_MS = [800, 1600];
 
 /**
  * Fetches available generateContent models using ONLY the user's own API key from the browser.
@@ -197,7 +211,7 @@ Coordinate system and units:
 - Use ONLY these shape types: "cube", "sphere", "cylinder", "cone", "plane".
 - Build complex things (tables, chairs, houses, trees, cars, lamps, snowmen, beds, sofas) out of multiple well-proportioned primitive shapes.
 - Always set a helpful human-readable "name" (e.g. "Table top", "Table leg 1") and share a common "groupId" (e.g. "table_1", "chair_1") on all parts of the same object so future requests can easily find, move, recolor, or delete "the table" or "the chair".
-- Colors must be valid 6-digit hex strings like "#8B5A2B" or "#2563EB".
+- Every "color" MUST be an exact #RRGGBB hex string with a leading # and 6 hex digits (for example "#8B5A2B", "#2563EB", "#EF4444"). Never use color names, #RGB, or #RRGGBBAA.
 - Rotation is in radians [rx, ry, rz].
 - Scale values must be finite numbers between 0.05 and 20.
 - Keep positions within [-50, 50] on X and Z, and [-5, 50] on Y.
@@ -256,7 +270,7 @@ const RESPONSE_SCHEMA = {
           },
           color: {
             type: 'STRING',
-            description: '6-digit hex color such as #2563EB.',
+            description: 'Must be an exact #RRGGBB 6-digit hex color with leading # (e.g. #2563EB, #EF4444, #8B5A2B). Never use names, #RGB, or alpha.',
           },
           name: {
             type: 'STRING',
@@ -315,37 +329,58 @@ export async function askGeminiForSceneActions({
     `Current scene objects JSON:\n${JSON.stringify(objects)}`,
   ].join('\n\n');
 
-  let response: Response;
-  try {
-    response = await fetch(
-      `${GEMINI_API_BASE}/models/${encodeURIComponent(cleanModel)}:generateContent`,
+  const endpoint = `${GEMINI_API_BASE}/models/${encodeURIComponent(cleanModel)}:generateContent`;
+  const requestBody = JSON.stringify({
+    systemInstruction: {
+      parts: [{ text: SYSTEM_INSTRUCTION }],
+    },
+    contents: [
       {
+        role: 'user',
+        parts: [{ text: userPayload }],
+      },
+    ],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      responseSchema: RESPONSE_SCHEMA,
+    },
+  });
+
+  let response: Response | null = null;
+  for (let attempt = 0; attempt <= MAX_BUSY_RETRIES; attempt++) {
+    try {
+      response = await fetch(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'x-goog-api-key': cleanKey,
         },
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [{ text: SYSTEM_INSTRUCTION }],
-          },
-          contents: [
-            {
-              role: 'user',
-              parts: [{ text: userPayload }],
-            },
-          ],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            responseSchema: RESPONSE_SCHEMA,
-          },
-        }),
-      },
-    );
-  } catch {
+        body: requestBody,
+      });
+    } catch {
+      throw new GeminiClientError(
+        'network',
+        'Network error while contacting Gemini. Check your connection and try again.',
+      );
+    }
+
+    if (response.status === 500 || response.status === 503) {
+      if (attempt < MAX_BUSY_RETRIES) {
+        await waitMs(RETRY_DELAYS_MS[attempt] ?? 1200);
+        continue;
+      }
+      throw new GeminiClientError(
+        'busy',
+        'The model is busy right now. Please try again. Scene unchanged.',
+      );
+    }
+    break;
+  }
+
+  if (!response) {
     throw new GeminiClientError(
-      'network',
-      'Network error while contacting Gemini. Check your connection and try again.',
+      'busy',
+      'The model is busy right now. Please try again. Scene unchanged.',
     );
   }
 

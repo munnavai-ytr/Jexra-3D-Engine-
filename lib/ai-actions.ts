@@ -16,7 +16,162 @@ const MAX_COORD_XZ = 50;
 const MIN_COORD_Y = -5;
 const MAX_COORD_Y = 50;
 const MAX_ROT_ABS = Math.PI * 16;
-const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const DEFAULT_ADD_COLOR = '#2563EB';
+const HEX6_RE = /^[0-9a-fA-F]{6}$/;
+const HEX8_RE = /^[0-9a-fA-F]{8}$/;
+const HEX3_RE = /^[0-9a-fA-F]{3}$/;
+
+const COLOR_NAME_MAP: Record<string, string> = {
+  // English common names
+  red: '#EF4444',
+  'dark red': '#991B1B',
+  'light red': '#FCA5A5',
+  crimson: '#DC2626',
+  maroon: '#7F1D1D',
+  blue: '#2563EB',
+  'light blue': '#60A5FA',
+  'dark blue': '#1E3A8A',
+  'sky blue': '#38BDF8',
+  sky: '#38BDF8',
+  navy: '#1E3A5F',
+  cyan: '#06B6D4',
+  aqua: '#06B6D4',
+  turquoise: '#14B8A6',
+  teal: '#14B8A6',
+  green: '#22C55E',
+  'light green': '#86EFAC',
+  'dark green': '#166534',
+  forest: '#166534',
+  'forest green': '#166534',
+  grass: '#22C55E',
+  lime: '#84CC16',
+  olive: '#65A30D',
+  yellow: '#EAB308',
+  'light yellow': '#FEF08A',
+  gold: '#D4A017',
+  golden: '#D4A017',
+  amber: '#F59E0B',
+  orange: '#F97316',
+  peach: '#FDBA74',
+  coral: '#FB7185',
+  salmon: '#FA8072',
+  pink: '#EC4899',
+  'light pink': '#F9A8D4',
+  rose: '#F43F5E',
+  magenta: '#D946EF',
+  purple: '#9333EA',
+  violet: '#7C3AED',
+  lavender: '#C4B5FD',
+  indigo: '#4F46E5',
+  brown: '#8B5A2B',
+  'dark brown': '#5C3A21',
+  'light brown': '#B88454',
+  wood: '#8B5A2B',
+  wooden: '#8B5A2B',
+  oak: '#A47148',
+  walnut: '#5C3A21',
+  tan: '#D2B48C',
+  beige: '#E8DCC4',
+  cream: '#FFF5E1',
+  ivory: '#FFFFF0',
+  sand: '#E6D5B8',
+  terracotta: '#C86D51',
+  brick: '#B4533C',
+  copper: '#B87333',
+  bronze: '#A97142',
+  black: '#111827',
+  charcoal: '#1F2937',
+  white: '#F8FAFC',
+  gray: '#64748B',
+  grey: '#64748B',
+  'light gray': '#CBD5E1',
+  'light grey': '#CBD5E1',
+  'dark gray': '#334155',
+  'dark grey': '#334155',
+  silver: '#94A3B8',
+  stone: '#78716C',
+  concrete: '#9CA3AF',
+  metal: '#64748B',
+  steel: '#64748B',
+
+  // Bangla (বাংলা) common names
+  'লাল': '#EF4444',
+  'গাঢ় লাল': '#991B1B',
+  'গাঢ় লাল': '#991B1B',
+  'হালকা লাল': '#FCA5A5',
+  'নীল': '#2563EB',
+  'গাঢ় নীল': '#1E3A8A',
+  'গাঢ় নীল': '#1E3A8A',
+  'ঘন নীল': '#1E3A8A',
+  'হালকা নীল': '#60A5FA',
+  'আকাশি': '#38BDF8',
+  'আকাশী': '#38BDF8',
+  'আকাশী নীল': '#38BDF8',
+  'আকাশি নীল': '#38BDF8',
+  'সবুজ': '#22C55E',
+  'গাঢ় সবুজ': '#166534',
+  'গাঢ় সবুজ': '#166534',
+  'হালকা সবুজ': '#86EFAC',
+  'টিয়া': '#84CC16',
+  'টিয়া': '#84CC16',
+  'হলুদ': '#EAB308',
+  'হালকা হলুদ': '#FEF08A',
+  'কমলা': '#F97316',
+  'বেগুনি': '#9333EA',
+  'বেগুনী': '#9333EA',
+  'গোলাপি': '#EC4899',
+  'গোলাপী': '#EC4899',
+  'বাদামি': '#8B5A2B',
+  'বাদামী': '#8B5A2B',
+  'খয়েরি': '#5C3A21',
+  'খয়েরি': '#5C3A21',
+  'কাঠের': '#8B5A2B',
+  'কাঠ': '#8B5A2B',
+  'কালো': '#111827',
+  'সাদা': '#F8FAFC',
+  'ধূসর': '#64748B',
+  'ছাই': '#64748B',
+  'হালকা ধূসর': '#CBD5E1',
+  'গাঢ় ধূসর': '#334155',
+  'সোনালি': '#D4A017',
+  'সোনালী': '#D4A017',
+  'রুপালি': '#94A3B8',
+  'রুপালী': '#94A3B8',
+  'ফিরোজা': '#14B8A6',
+  'মেজেন্টা': '#D946EF',
+  'ক্রিম': '#FFF5E1',
+  'স্যান্ড': '#E6D5B8',
+};
+
+/**
+ * Normalizes AI-returned color strings into uppercase #RRGGBB.
+ * Supports #RRGGBB, RRGGBB, #RGB, RGB, #RRGGBBAA (drops alpha),
+ * and common English/Bangla color names. Returns null if unrecognized.
+ */
+export function normalizeColor(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+
+  const bare = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed;
+
+  if (HEX6_RE.test(bare)) {
+    return `#${bare.toUpperCase()}`;
+  }
+  if (HEX8_RE.test(bare)) {
+    return `#${bare.slice(0, 6).toUpperCase()}`;
+  }
+  if (HEX3_RE.test(bare)) {
+    const expanded = bare
+      .split('')
+      .map((ch) => ch + ch)
+      .join('');
+    return `#${expanded.toUpperCase()}`;
+  }
+
+  const normalizedName = trimmed.toLowerCase().replace(/\s+/g, ' ');
+  return COLOR_NAME_MAP[normalizedName] ?? null;
+}
 
 export interface AiActionPayload {
   action: 'add' | 'update' | 'delete';
@@ -125,8 +280,8 @@ function sanitizeGroupId(value: unknown): string | undefined {
 
 /**
  * Validates the full Gemini JSON response and computes the next scene state.
- * Atomic: if any action fails validation, the whole batch is rejected so the
- * scene stays unchanged.
+ * Atomic: if any structural action fails validation, the whole batch is rejected
+ * so the scene stays unchanged. Colors are normalized with safe defaults.
  */
 export function validateAndApplyAiResponse(
   currentObjects: SceneObject[],
@@ -210,12 +365,8 @@ export function validateAndApplyAiResponse(
           : validateScale(act.scale, stepLabel);
       if (typeof scale === 'string') return { ok: false, error: `${scale} Scene unchanged.` };
 
-      if (typeof act.color !== 'string' || !HEX_COLOR_RE.test(act.color.trim())) {
-        return {
-          ok: false,
-          error: `${stepLabel}: color must be a hex code like #2563EB. Scene unchanged.`,
-        };
-      }
+      // Normalize color; fall back to default color instead of rejecting the request
+      const normalizedColor = normalizeColor(act.color) ?? DEFAULT_ADD_COLOR;
 
       const requestedId = sanitizeGroupId(act.id);
       let finalId = requestedId && !usedIds.has(requestedId)
@@ -235,7 +386,7 @@ export function validateAndApplyAiResponse(
         position,
         rotation,
         scale,
-        color: act.color.trim().toUpperCase(),
+        color: normalizedColor,
         ...(name ? { name } : {}),
         ...(groupId ? { groupId } : {}),
       };
@@ -282,13 +433,11 @@ export function validateAndApplyAiResponse(
       }
 
       if (act.color !== undefined) {
-        if (typeof act.color !== 'string' || !HEX_COLOR_RE.test(act.color.trim())) {
-          return {
-            ok: false,
-            error: `${stepLabel}: color must be a hex code like #2563EB. Scene unchanged.`,
-          };
+        // Normalize color; if invalid, keep the object's existing color
+        const normalizedColor = normalizeColor(act.color);
+        if (normalizedColor) {
+          target.color = normalizedColor;
         }
-        target.color = act.color.trim().toUpperCase();
       }
 
       if (act.name !== undefined) {
