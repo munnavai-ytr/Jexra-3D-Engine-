@@ -144,7 +144,7 @@ export function ExportVideoSheet({
   return (
     <AnimatePresence>
       {open && (
-        <div className="fixed inset-0 z-50 flex flex-col justify-end sm:items-center sm:justify-center sm:p-4">
+        <div className="pointer-events-auto fixed inset-0 z-50 flex flex-col justify-end sm:items-center sm:justify-center sm:p-4">
           <motion.div
             key="video-backdrop"
             initial={{ opacity: 0 }}
@@ -161,7 +161,7 @@ export function ExportVideoSheet({
             exit={{ y: '100%', opacity: 0.9 }}
             transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
             aria-label="Export MP4 video"
-            className="relative w-full max-w-md rounded-t-3xl border border-slate-200 bg-white p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-2xl shadow-slate-900/15 sm:rounded-3xl"
+            className="relative max-h-[90%] w-full max-w-md overflow-y-auto rounded-t-3xl border border-slate-200 bg-white p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-2xl shadow-slate-900/15 sm:rounded-3xl"
           >
             <div className="mb-4 flex items-center justify-between">
               <div className="flex items-center gap-2">

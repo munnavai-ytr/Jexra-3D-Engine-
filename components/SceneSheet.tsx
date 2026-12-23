@@ -38,6 +38,7 @@ export type SceneSheetTab = 'objects' | 'environment' | 'json';
 interface SceneSheetProps {
   open: boolean;
   onClose: () => void;
+  variant?: 'mobile' | 'desktop-embedded';
   objects: SceneObject[];
   selectedIds: string[];
   selectedGroupId: string | null;
@@ -65,6 +66,7 @@ type ListEntry =
 export function SceneSheet({
   open,
   onClose,
+  variant = 'mobile',
   objects,
   selectedIds,
   selectedGroupId,
@@ -195,7 +197,9 @@ export function SceneSheet({
           onClick={() => beginRename(obj)}
           aria-label={`Rename ${label}`}
           title="Rename"
-          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-800 cursor-pointer"
+          className={`flex shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-800 cursor-pointer ${
+            variant === 'desktop-embedded' ? 'h-8 w-8' : 'h-11 w-10'
+          }`}
         >
           <Pencil className="h-3.5 w-3.5" />
         </button>
@@ -205,9 +209,9 @@ export function SceneSheet({
           onClick={() => onToggleHide([obj.id])}
           aria-label={isHidden ? `Show ${label}` : `Hide ${label}`}
           title={isHidden ? 'Show' : 'Hide'}
-          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg hover:bg-slate-100 cursor-pointer ${
-            isHidden ? 'text-blue-600' : 'text-slate-400 hover:text-slate-800'
-          }`}
+          className={`flex shrink-0 items-center justify-center rounded-lg hover:bg-slate-100 cursor-pointer ${
+            variant === 'desktop-embedded' ? 'h-8 w-8' : 'h-11 w-10'
+          } ${isHidden ? 'text-blue-600' : 'text-slate-400 hover:text-slate-800'}`}
         >
           {isHidden ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
         </button>
@@ -217,9 +221,9 @@ export function SceneSheet({
           onClick={() => onToggleLock([obj.id])}
           aria-label={isLocked ? `Unlock ${label}` : `Lock ${label}`}
           title={isLocked ? 'Unlock' : 'Lock'}
-          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg hover:bg-slate-100 cursor-pointer ${
-            isLocked ? 'text-blue-600' : 'text-slate-400 hover:text-slate-800'
-          }`}
+          className={`flex shrink-0 items-center justify-center rounded-lg hover:bg-slate-100 cursor-pointer ${
+            variant === 'desktop-embedded' ? 'h-8 w-8' : 'h-11 w-10'
+          } ${isLocked ? 'text-blue-600' : 'text-slate-400 hover:text-slate-800'}`}
         >
           {isLocked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
         </button>
@@ -229,7 +233,9 @@ export function SceneSheet({
           onClick={() => onDeleteObject(obj.id)}
           aria-label={`Delete ${label}`}
           title="Delete"
-          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 cursor-pointer"
+          className={`flex shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 cursor-pointer ${
+            variant === 'desktop-embedded' ? 'h-8 w-8' : 'h-11 w-10'
+          }`}
         >
           <Trash2 className="h-3.5 w-3.5" />
         </button>
@@ -237,32 +243,25 @@ export function SceneSheet({
     );
   };
 
-  return (
-    <AnimatePresence>
-      {open && (
-        <motion.section
-          key="scene-sheet"
-          initial={{ y: 28, opacity: 0 }}
-          animate={{ y: 0, opacity: 1 }}
-          exit={{ y: 24, opacity: 0 }}
-          transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-          aria-label="Scene panel"
-          className="fixed inset-x-0 bottom-[64px] z-30 mx-auto flex max-h-[52dvh] w-full max-w-2xl flex-col rounded-t-2xl border border-b-0 border-slate-200 bg-white shadow-xl shadow-slate-900/12 lg:top-16 lg:right-3 lg:bottom-[72px] lg:left-auto lg:max-h-none lg:w-[348px] lg:rounded-2xl lg:border-b"
-        >
-          {/* Header */}
-          <div className="flex items-center justify-between gap-2 border-b border-slate-100 px-4 py-2.5">
-            <h2 className="text-sm font-semibold text-slate-900">
-              Scene <span className="font-normal text-slate-500 tabular-nums">· {objects.length}</span>
-            </h2>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close Scene panel"
-              className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
+  const isEmbedded = variant === 'desktop-embedded';
+
+  const innerContent = (
+    <>
+          {!isEmbedded && (
+            <div className="flex items-center justify-between gap-2 border-b border-slate-100 px-3.5 py-2">
+              <h2 className="text-sm font-semibold text-slate-900">
+                Scene <span className="font-normal text-slate-500 tabular-nums">· {objects.length}</span>
+              </h2>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close Scene panel"
+                className="flex h-11 w-11 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
 
           {/* Segmented Tabs */}
           <div className="border-b border-slate-100 px-4 py-2">
@@ -280,7 +279,9 @@ export function SceneSheet({
                     key={item.id}
                     type="button"
                     onClick={() => setTab(item.id)}
-                    className={`h-8 rounded-lg px-2 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                    className={`rounded-lg px-2 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                      isEmbedded ? 'h-8' : 'h-11'
+                    } ${
                       active
                         ? 'bg-white text-blue-600 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -451,7 +452,9 @@ export function SceneSheet({
                               quality: opt.id as QualityLevel,
                             })
                           }
-                          className={`h-10 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
+                          className={`rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
+                            isEmbedded ? 'h-10' : 'h-11'
+                          } ${
                             active
                               ? 'border-blue-600 bg-blue-600 text-white'
                               : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
@@ -553,12 +556,36 @@ export function SceneSheet({
                     )}
                   </button>
                 </div>
-                <pre className="max-h-[34dvh] overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] leading-relaxed text-slate-800 lg:max-h-[60dvh]">
+                <pre className="max-h-[340px] overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] leading-relaxed text-slate-800">
                   {exportSceneJson(objects)}
                 </pre>
               </div>
             )}
           </div>
+    </>
+  );
+
+  if (isEmbedded) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col bg-white" aria-label="Scene panel">
+        {innerContent}
+      </div>
+    );
+  }
+
+  return (
+    <AnimatePresence>
+      {open && (
+        <motion.section
+          key="scene-sheet"
+          initial={{ y: 28, opacity: 0 }}
+          animate={{ y: 0, opacity: 1 }}
+          exit={{ y: 24, opacity: 0 }}
+          transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+          aria-label="Scene panel"
+          className="pointer-events-auto fixed inset-x-0 bottom-[60px] z-30 mx-auto flex max-h-[52%] w-full max-w-2xl flex-col rounded-t-2xl border border-b-0 border-slate-200 bg-white shadow-xl shadow-slate-900/12"
+        >
+          {innerContent}
         </motion.section>
       )}
     </AnimatePresence>

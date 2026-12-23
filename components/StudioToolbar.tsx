@@ -30,7 +30,7 @@ export function StudioToolbar({
   return (
     <nav
       aria-label="Studio navigation"
-      className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white pb-[env(safe-area-inset-bottom)]"
+      className="pointer-events-auto fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white pb-[env(safe-area-inset-bottom)]"
     >
       <div className="mx-auto grid w-full max-w-lg grid-cols-5">
         {ITEMS.map((item) => {

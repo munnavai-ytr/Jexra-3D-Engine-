@@ -32,7 +32,7 @@ export function DepthSheet({
   return (
     <AnimatePresence>
       {open && (
-        <div className="fixed inset-0 z-50 flex flex-col justify-end">
+        <div className="pointer-events-auto fixed inset-0 z-50 flex flex-col justify-end">
           <motion.div
             key="depth-backdrop"
             initial={{ opacity: 0 }}
@@ -49,7 +49,7 @@ export function DepthSheet({
             animate={{ y: 0 }}
             exit={{ y: '100%' }}
             transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-            className="relative mx-auto w-full max-w-md rounded-t-3xl border border-b-0 border-slate-200 bg-white p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-2xl"
+            className="relative mx-auto max-h-[90%] w-full max-w-md overflow-y-auto rounded-t-3xl border border-b-0 border-slate-200 bg-white p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-2xl"
           >
             <div className="mb-4 flex items-center justify-between">
               <h2 className="text-base font-semibold text-slate-900">{title}</h2>

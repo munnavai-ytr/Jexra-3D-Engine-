@@ -44,7 +44,7 @@ export function AddTextSheet({ open, onClose, onSubmit }: AddTextSheetProps) {
   return (
     <AnimatePresence>
       {open && (
-        <div className="fixed inset-0 z-50 flex flex-col justify-end">
+        <div className="pointer-events-auto fixed inset-0 z-50 flex flex-col justify-end">
           <motion.div
             key="text-backdrop"
             initial={{ opacity: 0 }}
@@ -62,7 +62,7 @@ export function AddTextSheet({ open, onClose, onSubmit }: AddTextSheetProps) {
             exit={{ y: '100%' }}
             transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
             onSubmit={handleSubmit}
-            className="relative mx-auto w-full max-w-lg rounded-t-3xl border border-b-0 border-slate-200 bg-white p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-2xl"
+            className="relative mx-auto max-h-[90%] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-b-0 border-slate-200 bg-white p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-2xl"
           >
             <div className="mb-4 flex items-center justify-between">
               <div>

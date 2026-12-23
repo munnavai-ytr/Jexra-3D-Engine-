@@ -61,6 +61,7 @@ interface AnimatePanelProps {
   onJumpToCameraKeyframe: (kf: CameraKeyframe) => void;
   onOpenVideoExport: () => void;
   onCloseAnimate: () => void;
+  desktopLayout?: boolean;
 }
 
 export function AnimatePanel({
@@ -86,6 +87,7 @@ export function AnimatePanel({
   onJumpToCameraKeyframe,
   onOpenVideoExport,
   onCloseAnimate,
+  desktopLayout = false,
 }: AnimatePanelProps) {
   const railRef = useRef<HTMLDivElement>(null);
   const [draggingRef, setDraggingRef] = useState<SelectedKeyframeRef>(null);
@@ -190,7 +192,11 @@ export function AnimatePanel({
   }, [duration]);
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-30 flex flex-col items-center px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-4 sm:pb-3">
+    <div
+      className={`pointer-events-none fixed bottom-0 z-30 flex flex-col items-center px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] ${
+        desktopLayout ? 'right-[320px] left-[68px] pb-3' : 'inset-x-0'
+      }`}
+    >
       <div className="pointer-events-auto w-full max-w-4xl rounded-2xl border border-slate-200 bg-white shadow-xl shadow-slate-900/10">
         {/* Top transport row */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-3 py-2.5">

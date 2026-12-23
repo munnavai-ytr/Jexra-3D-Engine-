@@ -5,11 +5,13 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
   ArrowLeft,
+  Check,
   Download,
   FileBox,
   Film,
   Image as ImageIcon,
   Redo2,
+  Save,
   Undo2,
 } from 'lucide-react';
 import {
@@ -89,9 +91,11 @@ import {
   TransformUpdateItem,
 } from '@/components/SceneCanvas';
 import { BottomNavTab, StudioToolbar } from '@/components/StudioToolbar';
+import { DesktopLeftBar } from '@/components/DesktopLeftBar';
 import { AddSheet } from '@/components/AddSheet';
 import { PropertiesSheet } from '@/components/PropertiesSheet';
 import { SceneSheet } from '@/components/SceneSheet';
+import { useStudioLayout } from '@/hooks/use-studio-layout';
 import { AiAskSheet, AiChatMessage } from '@/components/AiAskSheet';
 import { AddTextOptions, AddTextSheet } from '@/components/AddTextSheet';
 import { DepthSheet } from '@/components/DepthSheet';
@@ -135,10 +139,16 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const [past, setPast] = useState<SceneSnapshot[]>([]);
   const [future, setFuture] = useState<SceneSnapshot[]>([]);
 
+  const studioLayout = useStudioLayout();
+  const isDesktopLayout = studioLayout.mode === 'desktop';
+  const isScaledPhone = studioLayout.mode === 'phone-desktop-site';
+  const uiScale = isScaledPhone ? studioLayout.uiScale : 1;
+
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editPartMode, setEditPartMode] = useState(false);
   const [transformMode, setTransformMode] = useState<TransformMode>('translate');
   const [activeSheet, setActiveSheet] = useState<'add' | 'edit' | 'scene' | null>(null);
+  const [desktopRightTab, setDesktopRightTab] = useState<'scene' | 'properties'>('scene');
   const [exportOpen, setExportOpen] = useState(false);
   const [exportingGlb, setExportingGlb] = useState(false);
   const [videoExportOpen, setVideoExportOpen] = useState(false);
@@ -440,9 +450,14 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       setEditPartMode(false);
       setSelectedId(newObj.id);
       setTransformMode('translate');
-      setActiveSheet('edit');
+      if (isDesktopLayout) {
+        setActiveSheet(null);
+        setDesktopRightTab('properties');
+      } else {
+        setActiveSheet('edit');
+      }
     },
-    [commitObjects],
+    [commitObjects, isDesktopLayout],
   );
 
   const handleAddTree = useCallback(
@@ -474,9 +489,14 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       setEditPartMode(false);
       setSelectedId(newObj.id);
       setTransformMode('translate');
-      setActiveSheet('edit');
+      if (isDesktopLayout) {
+        setActiveSheet(null);
+        setDesktopRightTab('properties');
+      } else {
+        setActiveSheet('edit');
+      }
     },
-    [commitObjects],
+    [commitObjects, isDesktopLayout],
   );
 
   const handleAddNature = useCallback(
@@ -504,9 +524,14 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       setEditPartMode(false);
       setSelectedId(newObj.id);
       setTransformMode('translate');
-      setActiveSheet('edit');
+      if (isDesktopLayout) {
+        setActiveSheet(null);
+        setDesktopRightTab('properties');
+      } else {
+        setActiveSheet('edit');
+      }
     },
-    [commitObjects],
+    [commitObjects, isDesktopLayout],
   );
 
   const handleCommitObjectPatch = useCallback(
@@ -628,9 +653,14 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       setEditPartMode(false);
       setSelectedId(obj.id);
       setTransformMode('translate');
-      setActiveSheet('edit');
+      if (isDesktopLayout) {
+        setActiveSheet(null);
+        setDesktopRightTab('properties');
+      } else {
+        setActiveSheet('edit');
+      }
     },
-    [commitObjects],
+    [commitObjects, isDesktopLayout],
   );
 
   const handleSvgFileSelected = useCallback(
@@ -700,11 +730,17 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setEditPartMode(false);
         setSelectedId(newObj.id);
         setTransformMode('translate');
+        if (isDesktopLayout) {
+          setActiveSheet(null);
+          setDesktopRightTab('properties');
+        } else {
+          setActiveSheet('edit');
+        }
       } catch {
         showNotice('error', 'Could not save the SVG logo to browser storage.');
       }
     },
-    [depthTarget, projectId, commitObjects, showNotice],
+    [depthTarget, projectId, commitObjects, showNotice, isDesktopLayout],
   );
 
   const handleImageFileSelected = useCallback(
@@ -758,12 +794,17 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setEditPartMode(false);
         setSelectedId(newObj.id);
         setTransformMode('translate');
-        setActiveSheet('edit');
+        if (isDesktopLayout) {
+          setActiveSheet(null);
+          setDesktopRightTab('properties');
+        } else {
+          setActiveSheet('edit');
+        }
       } catch {
         showNotice('error', 'Could not import the image file.');
       }
     },
-    [projectId, commitObjects, showNotice],
+    [projectId, commitObjects, showNotice, isDesktopLayout],
   );
 
   const handleGlbFileSelected = useCallback(
@@ -818,7 +859,12 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setEditPartMode(false);
         setSelectedId(newObj.id);
         setTransformMode('translate');
-        setActiveSheet('edit');
+        if (isDesktopLayout) {
+          setActiveSheet(null);
+          setDesktopRightTab('properties');
+        } else {
+          setActiveSheet('edit');
+        }
         if (isLargeGlb) {
           showNotice(
             'warning',
@@ -831,7 +877,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         showNotice('error', 'Could not save the GLB model to browser storage.');
       }
     },
-    [projectId, commitObjects, showNotice],
+    [projectId, commitObjects, showNotice, isDesktopLayout],
   );
 
   const handleSelectObject = useCallback(
@@ -842,26 +888,44 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setActiveSheet((curr) => (curr === 'edit' ? null : curr));
       } else if (!animateMode && !aiRunning) {
         setExportOpen(false);
-        setAiOpen(false);
+        if (isDesktopLayout) {
+          setDesktopRightTab('properties');
+        } else {
+          setAiOpen(false);
+          setActiveSheet('edit');
+        }
+      }
+    },
+    [animateMode, aiRunning, isDesktopLayout],
+  );
+
+  const handleSelectGroupFromList = useCallback(
+    (groupId: string) => {
+      const first = objectsRef.current.find((o) => o.groupId === groupId);
+      if (!first) return;
+      setEditPartMode(false);
+      setSelectedId(first.id);
+      if (isDesktopLayout) {
+        setDesktopRightTab('properties');
+      } else {
         setActiveSheet('edit');
       }
     },
-    [animateMode, aiRunning],
+    [isDesktopLayout],
   );
 
-  const handleSelectGroupFromList = useCallback((groupId: string) => {
-    const first = objectsRef.current.find((o) => o.groupId === groupId);
-    if (!first) return;
-    setEditPartMode(false);
-    setSelectedId(first.id);
-    setActiveSheet('edit');
-  }, []);
-
-  const handleSelectSinglePartFromList = useCallback((id: string) => {
-    setEditPartMode(true);
-    setSelectedId(id);
-    setActiveSheet('edit');
-  }, []);
+  const handleSelectSinglePartFromList = useCallback(
+    (id: string) => {
+      setEditPartMode(true);
+      setSelectedId(id);
+      if (isDesktopLayout) {
+        setDesktopRightTab('properties');
+      } else {
+        setActiveSheet('edit');
+      }
+    },
+    [isDesktopLayout],
+  );
 
   const activeAnimTarget = useMemo((): {
     kind: AnimationTargetKind;
@@ -1817,15 +1881,30 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+      const lower = e.key.toLowerCase();
+      const mod = e.metaKey || e.ctrlKey;
+
+      if (mod && lower === 'z') {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
         else handleUndo();
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+      } else if (mod && lower === 'y') {
+        e.preventDefault();
+        handleRedo();
+      } else if (mod && lower === 's') {
         e.preventDefault();
         void handleSave();
+      } else if (!mod && !e.altKey && lower === 'g') {
+        e.preventDefault();
+        setTransformMode('translate');
+      } else if (!mod && !e.altKey && lower === 'r') {
+        e.preventDefault();
+        setTransformMode('rotate');
+      } else if (!mod && !e.altKey && lower === 's') {
+        e.preventDefault();
+        setTransformMode('scale');
       } else if (e.key === 'Escape') {
         setActiveSheet(null);
         if (aiOpen && aiRunning) {
@@ -1919,378 +1998,655 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         className="hidden"
       />
 
-      {/* Full-screen 3D Canvas */}
-      <SceneCanvas
-        ref={canvasRef}
-        objects={objects}
-        selectedIds={selectionInfo.selectedIds}
-        transformMode={selectionInfo.selectedIds.length > 0 ? transformMode : null}
-        settings={settings}
-        environment={environment}
-        animateMode={animateMode}
-        animation={animation}
-        playheadTime={playheadTime}
-        isPlaying={isPlaying}
-        onSelectObject={handleSelectObject}
-        onTransformCommit={handleTransformCommit}
-      />
-
-      {/* Slim Top Bar: back, project name, undo, redo, export */}
-      <header className="fixed inset-x-0 top-0 z-20 flex h-13 items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-2 pt-[env(safe-area-inset-top)] backdrop-blur-sm sm:px-3">
-        <div className="flex min-w-0 items-center gap-1">
-          <Link
-            href="/"
-            aria-label="Back to Home"
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-600"
-          >
-            <ArrowLeft className="h-5 w-5" />
-          </Link>
-
-          {editingName ? (
-            <input
-              type="text"
-              value={nameDraft}
-              autoFocus
-              maxLength={40}
-              onChange={(e) => setNameDraft(e.target.value)}
-              onBlur={handleRenameSubmit}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') handleRenameSubmit();
-                if (e.key === 'Escape') {
-                  setNameDraft(projectMeta?.name ?? '');
-                  setEditingName(false);
-                }
-              }}
-              aria-label="Project name"
-              className="h-9 w-36 rounded-lg bg-slate-50 px-2.5 text-sm font-semibold text-slate-900 outline-2 outline-blue-600 sm:w-56"
-            />
-          ) : (
-            <button
-              type="button"
-              onClick={() => setEditingName(true)}
-              className="flex h-10 min-w-0 max-w-[160px] items-center rounded-lg px-2 text-left text-sm font-semibold text-slate-900 transition-colors hover:bg-slate-100 sm:max-w-[260px] cursor-pointer"
-              title="Tap to rename project"
-            >
-              <span className="truncate">{projectMeta?.name}</span>
-            </button>
-          )}
-        </div>
-
-        <div className="relative flex shrink-0 items-center gap-0.5">
-          <button
-            type="button"
-            disabled={past.length === 0}
-            onClick={handleUndo}
-            aria-label="Undo"
-            title="Undo"
-            className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-35 cursor-pointer"
-          >
-            <Undo2 className="h-4 w-4" />
-          </button>
-
-          <button
-            type="button"
-            disabled={future.length === 0}
-            onClick={handleRedo}
-            aria-label="Redo"
-            title="Redo"
-            className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-35 cursor-pointer"
-          >
-            <Redo2 className="h-4 w-4" />
-          </button>
-
-          <button
-            type="button"
-            disabled={objects.length === 0 || exportingGlb}
-            onClick={() => setExportOpen((prev) => !prev)}
-            aria-label="Export scene"
-            title="Export"
-            className="ml-0.5 inline-flex h-10 items-center gap-1.5 rounded-xl bg-blue-600 px-3 text-xs font-semibold text-white whitespace-nowrap transition-colors hover:bg-blue-700 disabled:opacity-40 cursor-pointer"
-          >
-            <Download className="h-4 w-4" />
-            <span>{exportingGlb ? 'Exporting' : 'Export'}</span>
-          </button>
-
-          {exportOpen && (
-            <div className="absolute top-12 right-0 w-52 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lg shadow-slate-900/12">
-              <button
-                type="button"
-                onClick={handleExportPng}
-                className="flex h-11 w-full items-center gap-2.5 rounded-xl px-3 text-sm font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
-              >
-                <ImageIcon className="h-4 w-4 text-blue-600" />
-                <span>Export PNG</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleExportGlb}
-                className="flex h-11 w-full items-center gap-2.5 rounded-xl px-3 text-sm font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
-              >
-                <FileBox className="h-4 w-4 text-blue-600" />
-                <span>Export GLB</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setExportOpen(false);
-                  setIsPlaying(false);
-                  setVideoExportOpen(true);
-                }}
-                className="flex h-11 w-full items-center gap-2.5 rounded-xl px-3 text-sm font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
-              >
-                <Film className="h-4 w-4 text-blue-600" />
-                <span>Export MP4 Video</span>
-              </button>
-            </div>
-          )}
-        </div>
-      </header>
-
-      {/* Subtle inline hint only when scene is completely empty */}
-      {objects.length === 0 && !activeSheet && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-20 z-10 flex justify-center px-4">
-          <p className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-center text-sm font-medium text-slate-600 shadow-sm shadow-slate-900/5">
-            Tap Add below to place shapes, trees, text, or models.
-          </p>
-        </div>
-      )}
-
-      {/* Notices / errors */}
-      {(notice || saveStatus === 'error') && (
-        <div className="pointer-events-none fixed inset-x-0 top-28 z-30 flex justify-center px-4 sm:top-32">
-          <p
-            className={`rounded-xl border px-4 py-2 text-sm font-medium shadow-sm ${
-              notice?.type === 'info'
-                ? 'border-blue-200 bg-white text-blue-800'
-                : notice?.type === 'warning'
-                  ? 'border-amber-200 bg-amber-50 text-amber-900'
-                  : 'border-red-200 bg-white text-red-700'
-            }`}
-          >
-            {notice?.text ?? 'Could not save to browser storage. Try again.'}
-          </p>
-        </div>
-      )}
-
-      {/* Bottom Toolbar OR Animate Timeline Panel */}
-      {animateMode ? (
-        <AnimatePanel
+      {/* 3D Canvas — ALWAYS unscaled so touch selection & gizmos stay pixel-accurate */}
+      <div
+        className={
+          isDesktopLayout
+            ? 'fixed top-12 right-[320px] bottom-0 left-[68px]'
+            : 'fixed inset-0'
+        }
+      >
+        <SceneCanvas
+          ref={canvasRef}
+          objects={objects}
+          selectedIds={selectionInfo.selectedIds}
+          transformMode={selectionInfo.selectedIds.length > 0 ? transformMode : null}
+          settings={settings}
+          environment={environment}
+          animateMode={animateMode}
           animation={animation}
           playheadTime={playheadTime}
           isPlaying={isPlaying}
-          selectedTarget={
-            activeAnimTarget
-              ? {
-                  kind: activeAnimTarget.kind,
-                  id: activeAnimTarget.id,
-                  label: activeAnimTarget.label,
-                }
-              : null
-          }
-          targetIsCar={activeAnimTarget?.isCar ?? false}
-          selectedKeyframe={selectedKeyframe}
-          onSelectKeyframe={setSelectedKeyframe}
-          onTogglePlay={handleTogglePlay}
-          onRewind={handleRewind}
-          onScrub={handleScrub}
-          onDurationChange={handleDurationChange}
-          onAddKeyframe={handleAddKeyframeAtPlayhead}
-          onAddCameraKeyframe={handleAddCameraKeyframe}
-          onMoveObjectKeyframe={handleMoveObjectKf}
-          onMoveCameraKeyframe={handleMoveCameraKf}
-          onChangeKeyframeEasing={handleChangeKeyframeEasing}
-          onDeleteKeyframe={handleDeleteKeyframe}
-          onApplyPreset={handleApplyPreset}
-          onApplyCameraPreset={handleApplyCameraPreset}
-          onJumpToCameraKeyframe={handleJumpToCameraKeyframe}
-          onOpenVideoExport={() => {
-            setIsPlaying(false);
-            setVideoExportOpen(true);
-          }}
-          onCloseAnimate={() => {
-            setIsPlaying(false);
-            setSelectedKeyframe(null);
-            setAnimateMode(false);
-          }}
+          uiScale={uiScale}
+          onSelectObject={handleSelectObject}
+          onTransformCommit={handleTransformCommit}
         />
-      ) : (
-        <>
-          <AddSheet
-            open={activeSheet === 'add'}
-            onClose={() => setActiveSheet(null)}
-            onAddShape={handleAddShape}
-            onAddTree={handleAddTree}
-            onAddNature={handleAddNature}
-            onOpenAddText={() => setTextSheetOpen(true)}
-            onPickSvg={() => svgInputRef.current?.click()}
-            onPickImage={() => imageInputRef.current?.click()}
-            onPickGlb={() => glbInputRef.current?.click()}
-          />
+      </div>
 
-          <PropertiesSheet
-            open={activeSheet === 'edit'}
-            onClose={() => setActiveSheet(null)}
-            objects={objects}
-            primary={selectionInfo.primary}
-            selectedIds={selectionInfo.selectedIds}
-            selectedGroupId={selectionInfo.selectedGroupId}
-            isGroupedPart={selectionInfo.isGroupedPart}
-            editPartMode={editPartMode}
-            onToggleEditPart={() => setEditPartMode((prev) => !prev)}
-            transformMode={transformMode}
-            onSetTransformMode={handleSetTransformMode}
-            canColorSelection={canColorSelection}
-            canMaterialSelection={canMaterialSelection}
-            onChangeColor={handleChangeColor}
-            onChangeMaterial={handleChangeMaterial}
-            onUpdateTransform={handleUpdateTransform}
-            onRenameObject={handleRenameObject}
-            onToggleHide={handleToggleHide}
-            onToggleLock={handleToggleLock}
-            onDuplicate={handleDuplicate}
-            onDelete={handleDeleteSelected}
-            onPreviewObjectPatch={handlePreviewObjectPatch}
-            onCommitObjectPreview={handleCommitObjectPreview}
-            onCommitObjectPatch={handleCommitObjectPatch}
-            onOpenDepth={(obj) =>
-              setDepthTarget(
-                obj.type === 'svg'
-                  ? {
-                      kind: 'existing-svg',
-                      id: obj.id,
-                      depth: obj.extrudeDepth ?? 0.25,
-                    }
-                  : {
-                      kind: 'existing-text',
-                      id: obj.id,
-                      depth: obj.textDepth ?? 0.2,
-                    },
-              )
+      {/* UI Overlay — scaled cleanly on phone "Desktop site" mode without affecting WebGL */}
+      <div
+        className="pointer-events-none fixed top-0 left-0 z-20"
+        style={
+          isScaledPhone
+            ? {
+                width: `${100 / uiScale}%`,
+                height: `${100 / uiScale}%`,
+                transform: `scale(${uiScale})`,
+                transformOrigin: 'top left',
+              }
+            : {
+                width: '100%',
+                height: '100%',
+              }
+        }
+      >
+        {/* Slim Top Bar */}
+        <header
+          className={`pointer-events-auto fixed inset-x-0 top-0 z-30 flex items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-2 pt-[env(safe-area-inset-top)] backdrop-blur-sm ${
+            isDesktopLayout ? 'h-12 px-3' : 'h-14'
+          }`}
+        >
+          <div className="flex min-w-0 items-center gap-1">
+            <Link
+              href="/"
+              aria-label="Back to Home"
+              title="Back to Home"
+              className={`flex shrink-0 items-center justify-center rounded-xl text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                isDesktopLayout ? 'h-9 w-9' : 'h-11 w-11'
+              }`}
+            >
+              <ArrowLeft className="h-5 w-5" />
+            </Link>
+
+            {editingName ? (
+              <input
+                type="text"
+                value={nameDraft}
+                autoFocus
+                maxLength={40}
+                onChange={(e) => setNameDraft(e.target.value)}
+                onBlur={handleRenameSubmit}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleRenameSubmit();
+                  if (e.key === 'Escape') {
+                    setNameDraft(projectMeta?.name ?? '');
+                    setEditingName(false);
+                  }
+                }}
+                aria-label="Project name"
+                className="h-9 w-36 rounded-lg bg-slate-50 px-2.5 text-sm font-semibold text-slate-900 outline-2 outline-blue-600"
+              />
+            ) : (
+              <button
+                type="button"
+                onClick={() => setEditingName(true)}
+                className={`flex min-w-0 items-center rounded-lg px-2 text-left text-sm font-semibold text-slate-900 transition-colors hover:bg-slate-100 cursor-pointer ${
+                  isDesktopLayout
+                    ? 'h-9 max-w-[280px]'
+                    : 'h-11 max-w-[160px]'
+                }`}
+                title="Click to rename project"
+              >
+                <span className="truncate">{projectMeta?.name}</span>
+              </button>
+            )}
+          </div>
+
+          <div className="relative flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              disabled={past.length === 0}
+              onClick={handleUndo}
+              aria-label="Undo (Ctrl+Z)"
+              title="Undo (Ctrl+Z)"
+              className={`flex items-center justify-center rounded-xl text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-35 cursor-pointer ${
+                isDesktopLayout ? 'h-9 w-9' : 'h-11 w-11'
+              }`}
+            >
+              <Undo2 className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              disabled={future.length === 0}
+              onClick={handleRedo}
+              aria-label="Redo (Ctrl+Shift+Z)"
+              title="Redo (Ctrl+Shift+Z)"
+              className={`flex items-center justify-center rounded-xl text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-35 cursor-pointer ${
+                isDesktopLayout ? 'h-9 w-9' : 'h-11 w-11'
+              }`}
+            >
+              <Redo2 className="h-4 w-4" />
+            </button>
+
+            {isDesktopLayout && (
+              <button
+                type="button"
+                disabled={saveStatus === 'saving'}
+                onClick={handleSave}
+                title="Save project (Ctrl+S)"
+                className={`ml-1 inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                  saveStatus === 'saved' && !isDirty
+                    ? 'border-blue-200 bg-blue-50 text-blue-700'
+                    : 'border-slate-200 bg-white text-slate-800 hover:bg-slate-50'
+                }`}
+              >
+                {saveStatus === 'saved' && !isDirty ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {saveStatus === 'saving'
+                    ? 'Saving'
+                    : saveStatus === 'saved' && !isDirty
+                      ? 'Saved'
+                      : 'Save'}
+                </span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={objects.length === 0 || exportingGlb}
+              onClick={() => setExportOpen((prev) => !prev)}
+              aria-label="Export scene"
+              title="Export PNG, GLB, or MP4"
+              className={`ml-1 inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3 text-xs font-semibold text-white whitespace-nowrap transition-colors hover:bg-blue-700 disabled:opacity-40 cursor-pointer ${
+                isDesktopLayout ? 'h-9' : 'h-11'
+              }`}
+            >
+              <Download className="h-4 w-4" />
+              <span>{exportingGlb ? 'Exporting' : 'Export'}</span>
+            </button>
+
+            {exportOpen && (
+              <div className="pointer-events-auto absolute top-13 right-0 z-50 w-52 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lg shadow-slate-900/12">
+                <button
+                  type="button"
+                  onClick={handleExportPng}
+                  className="flex h-11 w-full items-center gap-2.5 rounded-xl px-3 text-sm font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+                >
+                  <ImageIcon className="h-4 w-4 text-blue-600" />
+                  <span>Export PNG</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportGlb}
+                  className="flex h-11 w-full items-center gap-2.5 rounded-xl px-3 text-sm font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+                >
+                  <FileBox className="h-4 w-4 text-blue-600" />
+                  <span>Export GLB</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExportOpen(false);
+                    setIsPlaying(false);
+                    setVideoExportOpen(true);
+                  }}
+                  className="flex h-11 w-full items-center gap-2.5 rounded-xl px-3 text-sm font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+                >
+                  <Film className="h-4 w-4 text-blue-600" />
+                  <span>Export MP4 Video</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </header>
+
+        {/* Subtle inline hint when scene is empty */}
+        {objects.length === 0 && !activeSheet && (
+          <div
+            className={`pointer-events-none fixed z-10 flex justify-center px-4 ${
+              isDesktopLayout
+                ? 'right-[320px] bottom-6 left-[68px]'
+                : 'inset-x-0 bottom-[76px]'
+            }`}
+          >
+            <p className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-center text-sm font-medium text-slate-600 shadow-sm shadow-slate-900/5">
+              {isDesktopLayout
+                ? 'Click Add on the left toolbar to place shapes, trees, text, or models.'
+                : 'Tap Add below to place shapes, trees, text, or models.'}
+            </p>
+          </div>
+        )}
+
+        {/* Notices / errors */}
+        {(notice || saveStatus === 'error') && (
+          <div
+            className={`pointer-events-none fixed z-35 flex justify-center px-4 ${
+              isDesktopLayout
+                ? 'top-16 right-[320px] left-[68px]'
+                : 'inset-x-0 top-16'
+            }`}
+          >
+            <p
+              className={`rounded-xl border px-4 py-2 text-sm font-medium shadow-sm ${
+                notice?.type === 'info'
+                  ? 'border-blue-200 bg-white text-blue-800'
+                  : notice?.type === 'warning'
+                    ? 'border-amber-200 bg-amber-50 text-amber-900'
+                    : 'border-red-200 bg-white text-red-700'
+              }`}
+            >
+              {notice?.text ?? 'Could not save to browser storage. Try again.'}
+            </p>
+          </div>
+        )}
+
+        {/* Desktop Layout: Left Vertical Toolbar + Docked Add Drawer + Right Scene/Properties Panel */}
+        {isDesktopLayout ? (
+          <>
+            <DesktopLeftBar
+              addOpen={activeSheet === 'add'}
+              aiOpen={aiOpen && !aiMinimized}
+              animateMode={animateMode}
+              transformMode={transformMode}
+              hasSelection={selectionInfo.selectedIds.length > 0}
+              onToggleAdd={() => {
+                setExportOpen(false);
+                setAiOpen((prev) => (prev && !aiRunning ? false : prev));
+                if (aiRunning) setAiMinimized(true);
+                setAnimateMode(false);
+                setActiveSheet((curr) => (curr === 'add' ? null : 'add'));
+              }}
+              onSetTransformMode={handleSetTransformMode}
+              onToggleAi={() => {
+                if (aiOpen && !aiMinimized) {
+                  if (aiRunning) setAiMinimized(true);
+                  else setAiOpen(false);
+                } else {
+                  handleOpenAi();
+                }
+              }}
+              onToggleAnimate={handleToggleAnimateMode}
+              onResetCamera={() => canvasRef.current?.resetCamera()}
+              onDelete={handleDeleteSelected}
+            />
+
+            <AddSheet
+              variant="desktop"
+              open={activeSheet === 'add'}
+              onClose={() => setActiveSheet(null)}
+              onAddShape={handleAddShape}
+              onAddTree={handleAddTree}
+              onAddNature={handleAddNature}
+              onOpenAddText={() => setTextSheetOpen(true)}
+              onPickSvg={() => svgInputRef.current?.click()}
+              onPickImage={() => imageInputRef.current?.click()}
+              onPickGlb={() => glbInputRef.current?.click()}
+            />
+
+            {/* Right Docked Panel: Scene & Properties */}
+            <aside
+              aria-label="Scene and properties inspector"
+              className="pointer-events-auto fixed top-12 right-0 bottom-0 z-25 flex w-[320px] flex-col border-l border-slate-200 bg-white"
+            >
+              <div className="grid grid-cols-2 border-b border-slate-200 bg-slate-50/70 p-1">
+                <button
+                  type="button"
+                  onClick={() => setDesktopRightTab('scene')}
+                  className={`h-9 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                    desktopRightTab === 'scene'
+                      ? 'bg-white text-blue-600 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Scene <span className="font-normal text-slate-400 tabular-nums">({objects.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDesktopRightTab('properties')}
+                  className={`h-9 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                    desktopRightTab === 'properties'
+                      ? 'bg-white text-blue-600 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Properties
+                </button>
+              </div>
+
+              {desktopRightTab === 'scene' ? (
+                <SceneSheet
+                  variant="desktop-embedded"
+                  open
+                  onClose={() => {}}
+                  objects={objects}
+                  selectedIds={selectionInfo.selectedIds}
+                  selectedGroupId={selectionInfo.selectedGroupId}
+                  environment={environment}
+                  settings={settings}
+                  saveStatus={saveStatus}
+                  isDirty={isDirty}
+                  onSelectGroup={handleSelectGroupFromList}
+                  onSelectSinglePart={handleSelectSinglePartFromList}
+                  onRenameObject={handleRenameObject}
+                  onToggleHide={handleToggleHide}
+                  onToggleLock={handleToggleLock}
+                  onDeleteGroup={handleDeleteGroup}
+                  onDeleteObject={(id) => handleDeleteByIds([id])}
+                  onChangeEnvironment={handleChangeEnvironment}
+                  onChangeSettings={(next: StudioSettings) => {
+                    setSettings(next);
+                    saveStudioSettings(next);
+                  }}
+                  onResetCamera={() => canvasRef.current?.resetCamera()}
+                  onSave={handleSave}
+                />
+              ) : (
+                <PropertiesSheet
+                  variant="desktop-embedded"
+                  open
+                  onClose={() => {}}
+                  objects={objects}
+                  primary={selectionInfo.primary}
+                  selectedIds={selectionInfo.selectedIds}
+                  selectedGroupId={selectionInfo.selectedGroupId}
+                  isGroupedPart={selectionInfo.isGroupedPart}
+                  editPartMode={editPartMode}
+                  onToggleEditPart={() => setEditPartMode((prev) => !prev)}
+                  transformMode={transformMode}
+                  onSetTransformMode={handleSetTransformMode}
+                  canColorSelection={canColorSelection}
+                  canMaterialSelection={canMaterialSelection}
+                  onChangeColor={handleChangeColor}
+                  onChangeMaterial={handleChangeMaterial}
+                  onUpdateTransform={handleUpdateTransform}
+                  onRenameObject={handleRenameObject}
+                  onToggleHide={handleToggleHide}
+                  onToggleLock={handleToggleLock}
+                  onDuplicate={handleDuplicate}
+                  onDelete={handleDeleteSelected}
+                  onPreviewObjectPatch={handlePreviewObjectPatch}
+                  onCommitObjectPreview={handleCommitObjectPreview}
+                  onCommitObjectPatch={handleCommitObjectPatch}
+                  onOpenDepth={(obj) =>
+                    setDepthTarget(
+                      obj.type === 'svg'
+                        ? {
+                            kind: 'existing-svg',
+                            id: obj.id,
+                            depth: obj.extrudeDepth ?? 0.25,
+                          }
+                        : {
+                            kind: 'existing-text',
+                            id: obj.id,
+                            depth: obj.textDepth ?? 0.2,
+                          },
+                    )
+                  }
+                />
+              )}
+            </aside>
+
+            {animateMode && (
+              <AnimatePanel
+                desktopLayout
+                animation={animation}
+                playheadTime={playheadTime}
+                isPlaying={isPlaying}
+                selectedTarget={
+                  activeAnimTarget
+                    ? {
+                        kind: activeAnimTarget.kind,
+                        id: activeAnimTarget.id,
+                        label: activeAnimTarget.label,
+                      }
+                    : null
+                }
+                targetIsCar={activeAnimTarget?.isCar ?? false}
+                selectedKeyframe={selectedKeyframe}
+                onSelectKeyframe={setSelectedKeyframe}
+                onTogglePlay={handleTogglePlay}
+                onRewind={handleRewind}
+                onScrub={handleScrub}
+                onDurationChange={handleDurationChange}
+                onAddKeyframe={handleAddKeyframeAtPlayhead}
+                onAddCameraKeyframe={handleAddCameraKeyframe}
+                onMoveObjectKeyframe={handleMoveObjectKf}
+                onMoveCameraKeyframe={handleMoveCameraKf}
+                onChangeKeyframeEasing={handleChangeKeyframeEasing}
+                onDeleteKeyframe={handleDeleteKeyframe}
+                onApplyPreset={handleApplyPreset}
+                onApplyCameraPreset={handleApplyCameraPreset}
+                onJumpToCameraKeyframe={handleJumpToCameraKeyframe}
+                onOpenVideoExport={() => {
+                  setIsPlaying(false);
+                  setVideoExportOpen(true);
+                }}
+                onCloseAnimate={() => {
+                  setIsPlaying(false);
+                  setSelectedKeyframe(null);
+                  setAnimateMode(false);
+                }}
+              />
+            )}
+          </>
+        ) : animateMode ? (
+          <AnimatePanel
+            animation={animation}
+            playheadTime={playheadTime}
+            isPlaying={isPlaying}
+            selectedTarget={
+              activeAnimTarget
+                ? {
+                    kind: activeAnimTarget.kind,
+                    id: activeAnimTarget.id,
+                    label: activeAnimTarget.label,
+                  }
+                : null
             }
-          />
-
-          <SceneSheet
-            open={activeSheet === 'scene'}
-            onClose={() => setActiveSheet(null)}
-            objects={objects}
-            selectedIds={selectionInfo.selectedIds}
-            selectedGroupId={selectionInfo.selectedGroupId}
-            environment={environment}
-            settings={settings}
-            saveStatus={saveStatus}
-            isDirty={isDirty}
-            onSelectGroup={handleSelectGroupFromList}
-            onSelectSinglePart={handleSelectSinglePartFromList}
-            onRenameObject={handleRenameObject}
-            onToggleHide={handleToggleHide}
-            onToggleLock={handleToggleLock}
-            onDeleteGroup={handleDeleteGroup}
-            onDeleteObject={(id) => handleDeleteByIds([id])}
-            onChangeEnvironment={handleChangeEnvironment}
-            onChangeSettings={(next: StudioSettings) => {
-              setSettings(next);
-              saveStudioSettings(next);
+            targetIsCar={activeAnimTarget?.isCar ?? false}
+            selectedKeyframe={selectedKeyframe}
+            onSelectKeyframe={setSelectedKeyframe}
+            onTogglePlay={handleTogglePlay}
+            onRewind={handleRewind}
+            onScrub={handleScrub}
+            onDurationChange={handleDurationChange}
+            onAddKeyframe={handleAddKeyframeAtPlayhead}
+            onAddCameraKeyframe={handleAddCameraKeyframe}
+            onMoveObjectKeyframe={handleMoveObjectKf}
+            onMoveCameraKeyframe={handleMoveCameraKf}
+            onChangeKeyframeEasing={handleChangeKeyframeEasing}
+            onDeleteKeyframe={handleDeleteKeyframe}
+            onApplyPreset={handleApplyPreset}
+            onApplyCameraPreset={handleApplyCameraPreset}
+            onJumpToCameraKeyframe={handleJumpToCameraKeyframe}
+            onOpenVideoExport={() => {
+              setIsPlaying(false);
+              setVideoExportOpen(true);
             }}
-            onResetCamera={() => canvasRef.current?.resetCamera()}
-            onSave={handleSave}
+            onCloseAnimate={() => {
+              setIsPlaying(false);
+              setSelectedKeyframe(null);
+              setAnimateMode(false);
+            }}
           />
+        ) : (
+          <>
+            <AddSheet
+              variant="mobile"
+              open={activeSheet === 'add'}
+              onClose={() => setActiveSheet(null)}
+              onAddShape={handleAddShape}
+              onAddTree={handleAddTree}
+              onAddNature={handleAddNature}
+              onOpenAddText={() => setTextSheetOpen(true)}
+              onPickSvg={() => svgInputRef.current?.click()}
+              onPickImage={() => imageInputRef.current?.click()}
+              onPickGlb={() => glbInputRef.current?.click()}
+            />
 
-          <StudioToolbar
-            activeTab={activeBottomTab}
-            hasSelection={selectionInfo.selectedIds.length > 0}
-            onSelectTab={handleSelectBottomTab}
-          />
-        </>
-      )}
+            <PropertiesSheet
+              variant="mobile"
+              open={activeSheet === 'edit'}
+              onClose={() => setActiveSheet(null)}
+              objects={objects}
+              primary={selectionInfo.primary}
+              selectedIds={selectionInfo.selectedIds}
+              selectedGroupId={selectionInfo.selectedGroupId}
+              isGroupedPart={selectionInfo.isGroupedPart}
+              editPartMode={editPartMode}
+              onToggleEditPart={() => setEditPartMode((prev) => !prev)}
+              transformMode={transformMode}
+              onSetTransformMode={handleSetTransformMode}
+              canColorSelection={canColorSelection}
+              canMaterialSelection={canMaterialSelection}
+              onChangeColor={handleChangeColor}
+              onChangeMaterial={handleChangeMaterial}
+              onUpdateTransform={handleUpdateTransform}
+              onRenameObject={handleRenameObject}
+              onToggleHide={handleToggleHide}
+              onToggleLock={handleToggleLock}
+              onDuplicate={handleDuplicate}
+              onDelete={handleDeleteSelected}
+              onPreviewObjectPatch={handlePreviewObjectPatch}
+              onCommitObjectPreview={handleCommitObjectPreview}
+              onCommitObjectPatch={handleCommitObjectPatch}
+              onOpenDepth={(obj) =>
+                setDepthTarget(
+                  obj.type === 'svg'
+                    ? {
+                        kind: 'existing-svg',
+                        id: obj.id,
+                        depth: obj.extrudeDepth ?? 0.25,
+                      }
+                    : {
+                        kind: 'existing-text',
+                        id: obj.id,
+                        depth: obj.textDepth ?? 0.2,
+                      },
+                )
+              }
+            />
 
-      {/* Slide-up AI Agent Bottom Sheet */}
-      <AiAskSheet
-        open={aiOpen}
-        minimized={aiMinimized}
-        onToggleMinimize={() => setAiMinimized((prev) => !prev)}
-        onClose={() => {
-          if (aiRunning) {
-            setAiMinimized(true);
-          } else {
-            setAiOpen(false);
+            <SceneSheet
+              variant="mobile"
+              open={activeSheet === 'scene'}
+              onClose={() => setActiveSheet(null)}
+              objects={objects}
+              selectedIds={selectionInfo.selectedIds}
+              selectedGroupId={selectionInfo.selectedGroupId}
+              environment={environment}
+              settings={settings}
+              saveStatus={saveStatus}
+              isDirty={isDirty}
+              onSelectGroup={handleSelectGroupFromList}
+              onSelectSinglePart={handleSelectSinglePartFromList}
+              onRenameObject={handleRenameObject}
+              onToggleHide={handleToggleHide}
+              onToggleLock={handleToggleLock}
+              onDeleteGroup={handleDeleteGroup}
+              onDeleteObject={(id) => handleDeleteByIds([id])}
+              onChangeEnvironment={handleChangeEnvironment}
+              onChangeSettings={(next: StudioSettings) => {
+                setSettings(next);
+                saveStudioSettings(next);
+              }}
+              onResetCamera={() => canvasRef.current?.resetCamera()}
+              onSave={handleSave}
+            />
+
+            <StudioToolbar
+              activeTab={activeBottomTab}
+              hasSelection={selectionInfo.selectedIds.length > 0}
+              onSelectTab={handleSelectBottomTab}
+            />
+          </>
+        )}
+
+        {/* AI Agent Sheet */}
+        <AiAskSheet
+          desktopLayout={isDesktopLayout}
+          open={aiOpen}
+          minimized={aiMinimized}
+          onToggleMinimize={() => setAiMinimized((prev) => !prev)}
+          onClose={() => {
+            if (aiRunning) {
+              setAiMinimized(true);
+            } else {
+              setAiOpen(false);
+            }
+          }}
+          aiConfig={aiConfig}
+          selectedLabel={
+            selectionInfo.selectedGroupId
+              ? `Group ${selectionInfo.selectedGroupId}`
+              : selectionInfo.primary
+                ? getObjectDisplayName(objects, selectionInfo.primary.id)
+                : null
           }
-        }}
-        aiConfig={aiConfig}
-        selectedLabel={
-          selectionInfo.selectedGroupId
-            ? `Group ${selectionInfo.selectedGroupId}`
-            : selectionInfo.primary
-              ? getObjectDisplayName(objects, selectionInfo.primary.id)
-              : null
-        }
-        messages={aiMessages}
-        checklist={aiChecklist}
-        running={aiRunning}
-        statusText={aiStatusText}
-        requestsUsed={aiRequestsUsed}
-        awaitingPlan={aiAwaitingPlan}
-        awaitingStep={aiAwaitingStep}
-        awaitingQuestion={aiAwaitingQuestion}
-        canContinue={aiCanContinue}
-        onSend={handleSendAi}
-        onAnswerQuestion={handleAnswerQuestion}
-        onApprovePlan={handleApprovePlan}
-        onRunStep={handleRunStep}
-        onSkipStep={handleSkipStep}
-        onContinue={handleContinueAi}
-        onStop={handleStopAi}
-      />
+          messages={aiMessages}
+          checklist={aiChecklist}
+          running={aiRunning}
+          statusText={aiStatusText}
+          requestsUsed={aiRequestsUsed}
+          awaitingPlan={aiAwaitingPlan}
+          awaitingStep={aiAwaitingStep}
+          awaitingQuestion={aiAwaitingQuestion}
+          canContinue={aiCanContinue}
+          onSend={handleSendAi}
+          onAnswerQuestion={handleAnswerQuestion}
+          onApprovePlan={handleApprovePlan}
+          onRunStep={handleRunStep}
+          onSkipStep={handleSkipStep}
+          onContinue={handleContinueAi}
+          onStop={handleStopAi}
+        />
 
-      {/* Add 3D Text Sheet */}
-      <AddTextSheet
-        open={textSheetOpen}
-        onClose={() => setTextSheetOpen(false)}
-        onSubmit={handleAddText}
-      />
+        {/* Add 3D Text Sheet */}
+        <AddTextSheet
+          open={textSheetOpen}
+          onClose={() => setTextSheetOpen(false)}
+          onSubmit={handleAddText}
+        />
 
-      {/* Extrusion Depth Sheet for SVG Logo & 3D Text */}
-      <DepthSheet
-        key={
-          depthTarget
-            ? depthTarget.kind === 'pending-svg'
-              ? `pending-${depthTarget.name}`
-              : `${depthTarget.kind}-${depthTarget.id}-${depthTarget.depth}`
-            : 'depth-closed'
-        }
-        open={Boolean(depthTarget)}
-        title={
-          depthTarget?.kind === 'pending-svg'
-            ? `SVG Logo Depth`
-            : depthTarget?.kind === 'existing-svg'
-              ? 'Adjust SVG Depth'
-              : 'Adjust Text Depth'
-        }
-        initialDepth={
-          depthTarget && depthTarget.kind !== 'pending-svg'
-            ? depthTarget.depth
-            : 0.25
-        }
-        confirmLabel={
-          depthTarget?.kind === 'pending-svg' ? 'Add SVG Logo' : 'Apply'
-        }
-        onClose={() => setDepthTarget(null)}
-        onConfirm={handleUpdateDepth}
-      />
+        {/* Extrusion Depth Sheet for SVG Logo & 3D Text */}
+        <DepthSheet
+          key={
+            depthTarget
+              ? depthTarget.kind === 'pending-svg'
+                ? `pending-${depthTarget.name}`
+                : `${depthTarget.kind}-${depthTarget.id}-${depthTarget.depth}`
+              : 'depth-closed'
+          }
+          open={Boolean(depthTarget)}
+          title={
+            depthTarget?.kind === 'pending-svg'
+              ? `SVG Logo Depth`
+              : depthTarget?.kind === 'existing-svg'
+                ? 'Adjust SVG Depth'
+                : 'Adjust Text Depth'
+          }
+          initialDepth={
+            depthTarget && depthTarget.kind !== 'pending-svg'
+              ? depthTarget.depth
+              : 0.25
+          }
+          confirmLabel={
+            depthTarget?.kind === 'pending-svg' ? 'Add SVG Logo' : 'Apply'
+          }
+          onClose={() => setDepthTarget(null)}
+          onConfirm={handleUpdateDepth}
+        />
 
-      {/* Export MP4 Video Sheet */}
-      <ExportVideoSheet
-        open={videoExportOpen}
-        duration={animation.duration}
-        projectName={projectMeta?.name ?? 'shapebox'}
-        onClose={() => setVideoExportOpen(false)}
-        onPrepareExport={(width, height) =>
-          canvasRef.current?.prepareVideoExport(width, height)
-        }
-        onRenderFrame={(timeSeconds, width, height) =>
-          canvasRef.current?.renderVideoFrame(timeSeconds, width, height) ?? null
-        }
-        onFinishExport={() => canvasRef.current?.finishVideoExport()}
-      />
+        {/* Export MP4 Video Sheet */}
+        <ExportVideoSheet
+          open={videoExportOpen}
+          duration={animation.duration}
+          projectName={projectMeta?.name ?? 'shapebox'}
+          onClose={() => setVideoExportOpen(false)}
+          onPrepareExport={(width, height) =>
+            canvasRef.current?.prepareVideoExport(width, height)
+          }
+          onRenderFrame={(timeSeconds, width, height) =>
+            canvasRef.current?.renderVideoFrame(timeSeconds, width, height) ?? null
+          }
+          onFinishExport={() => canvasRef.current?.finishVideoExport()}
+        />
+      </div>
     </div>
   );
 }

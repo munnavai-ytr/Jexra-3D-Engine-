@@ -26,6 +26,7 @@ export type AddCategory = 'shapes' | 'nature' | 'media';
 interface AddSheetProps {
   open: boolean;
   onClose: () => void;
+  variant?: 'mobile' | 'desktop';
   onAddShape: (type: PrimitiveShapeType) => void;
   onAddTree: (species: TreeSpeciesId) => void;
   onAddNature: (kind: NatureClusterKind) => void;
@@ -47,6 +48,7 @@ const ADDABLE_SHAPES = PRIMITIVE_SHAPE_TYPES.filter((t) => t !== 'foliage');
 export function AddSheet({
   open,
   onClose,
+  variant = 'mobile',
   onAddShape,
   onAddTree,
   onAddNature,
@@ -55,6 +57,7 @@ export function AddSheet({
   onPickImage,
   onPickGlb,
 }: AddSheetProps) {
+  const isDesktop = variant === 'desktop';
   const [category, setCategory] = useState<AddCategory>('shapes');
   const [query, setQuery] = useState('');
 
@@ -143,28 +146,32 @@ export function AddSheet({
       {open && (
         <motion.section
           key="add-sheet"
-          initial={{ y: 28, opacity: 0 }}
-          animate={{ y: 0, opacity: 1 }}
-          exit={{ y: 24, opacity: 0 }}
-          transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+          initial={isDesktop ? { x: -16, opacity: 0 } : { y: 28, opacity: 0 }}
+          animate={isDesktop ? { x: 0, opacity: 1 } : { y: 0, opacity: 1 }}
+          exit={isDesktop ? { x: -12, opacity: 0 } : { y: 24, opacity: 0 }}
+          transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
           aria-label="Add object panel"
-          className="fixed inset-x-0 bottom-[64px] z-30 mx-auto flex max-h-[48dvh] w-full max-w-2xl flex-col rounded-t-2xl border border-b-0 border-slate-200 bg-white shadow-xl shadow-slate-900/12 lg:right-auto lg:bottom-[72px] lg:left-3 lg:max-h-[62dvh] lg:w-[340px] lg:rounded-2xl lg:border-b"
+          className={
+            isDesktop
+              ? 'pointer-events-auto fixed top-12 bottom-0 left-[68px] z-25 flex w-[296px] flex-col border-r border-slate-200 bg-white shadow-lg shadow-slate-900/6'
+              : 'pointer-events-auto fixed inset-x-0 bottom-[60px] z-30 mx-auto flex max-h-[48%] w-full max-w-2xl flex-col rounded-t-2xl border border-b-0 border-slate-200 bg-white shadow-xl shadow-slate-900/12'
+          }
         >
           {/* Header */}
-          <div className="flex items-center justify-between gap-2 border-b border-slate-100 px-4 py-2.5">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-100 px-3.5 py-2">
             <h2 className="text-sm font-semibold text-slate-900">Add</h2>
             <button
               type="button"
               onClick={onClose}
               aria-label="Close Add panel"
-              className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+              className="flex h-11 w-11 items-center justify-center rounded-xl text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
 
           {/* Search + Category Tabs */}
-          <div className="space-y-2 border-b border-slate-100 px-4 py-2.5">
+          <div className="space-y-2 border-b border-slate-100 px-3.5 py-2.5">
             <div className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <input
@@ -173,14 +180,14 @@ export function AddSheet({
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search shapes, trees, media…"
                 aria-label="Search items to add"
-                className="h-10 w-full rounded-xl border border-slate-200 bg-slate-50 pr-9 pl-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none"
+                className="h-11 w-full rounded-xl border border-slate-200 bg-slate-50 pr-11 pl-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none"
               />
               {query && (
                 <button
                   type="button"
                   onClick={() => setQuery('')}
                   aria-label="Clear search"
-                  className="absolute top-1/2 right-1.5 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 cursor-pointer"
+                  className="absolute top-1/2 right-0 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-xl text-slate-400 hover:text-slate-700 cursor-pointer"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -196,7 +203,7 @@ export function AddSheet({
                       key={tab.id}
                       type="button"
                       onClick={() => setCategory(tab.id)}
-                      className={`h-9 rounded-lg px-2 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                      className={`h-11 rounded-lg px-1.5 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                         active
                           ? 'bg-white text-blue-600 shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
@@ -211,7 +218,7 @@ export function AddSheet({
           </div>
 
           {/* Content */}
-          <div className="flex-1 overflow-y-auto px-4 py-3">
+          <div className="flex-1 overflow-y-auto px-3.5 py-3">
             {noMatches && (
               <p className="py-8 text-center text-sm text-slate-500">
                 No matches for “{query.trim()}”.
@@ -225,7 +232,7 @@ export function AddSheet({
                     Shapes
                   </p>
                 )}
-                <div className="grid grid-cols-4 gap-2 lg:grid-cols-3">
+                <div className={`grid gap-2 ${isDesktop ? 'grid-cols-3' : 'grid-cols-4'}`}>
                   {shapeItems.map((type) => (
                     <button
                       key={type}

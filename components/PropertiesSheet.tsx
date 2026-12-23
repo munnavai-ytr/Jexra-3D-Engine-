@@ -42,6 +42,7 @@ export type PropertiesTab = 'transform' | 'material' | 'object';
 interface PropertiesSheetProps {
   open: boolean;
   onClose: () => void;
+  variant?: 'mobile' | 'desktop-embedded';
   objects: SceneObject[];
   primary: SceneObject | null;
   selectedIds: string[];
@@ -246,6 +247,7 @@ function LiveSliderRow({
 export function PropertiesSheet({
   open,
   onClose,
+  variant = 'mobile',
   objects,
   primary,
   selectedIds,
@@ -314,22 +316,13 @@ export function PropertiesSheet({
   };
 
   const treeMeta = primary?.type === 'tree' ? getTreeSpeciesMeta(primary.treeSpecies) : null;
+  const isEmbedded = variant === 'desktop-embedded';
 
-  return (
-    <AnimatePresence>
-      {open && (
-        <motion.section
-          key="properties-sheet"
-          initial={{ y: 28, opacity: 0 }}
-          animate={{ y: 0, opacity: 1 }}
-          exit={{ y: 24, opacity: 0 }}
-          transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-          aria-label="Object properties panel"
-          className="fixed inset-x-0 bottom-[64px] z-30 mx-auto flex max-h-[50dvh] w-full max-w-2xl flex-col rounded-t-2xl border border-b-0 border-slate-200 bg-white shadow-xl shadow-slate-900/12 lg:top-16 lg:right-3 lg:bottom-[72px] lg:left-auto lg:max-h-none lg:w-[324px] lg:rounded-2xl lg:border-b"
-        >
+  const innerContent = (
+    <>
           {/* Header */}
-          <div className="flex items-center justify-between gap-2 border-b border-slate-100 px-3.5 py-2.5">
-            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+          <div className="flex items-center justify-between gap-1.5 border-b border-slate-100 px-3 py-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
               {primary && (
                 <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-blue-600">
                   <ShapeIcon type={primary.type} className="h-4 w-4" />
@@ -348,15 +341,15 @@ export function PropertiesSheet({
                       if (e.key === 'Enter') handleCommitRename();
                       if (e.key === 'Escape') setEditingForId(null);
                     }}
-                    className="h-8 w-full rounded-lg border border-blue-500 bg-white px-2 text-sm font-semibold text-slate-900 focus:outline-none"
+                    className="h-9 w-full rounded-lg border border-blue-500 bg-white px-2 text-sm font-semibold text-slate-900 focus:outline-none"
                   />
                 ) : (
                   <button
                     type="button"
                     onClick={handleStartRename}
                     disabled={!isSingle}
-                    title={isSingle ? 'Tap to rename' : undefined}
-                    className="block max-w-full truncate text-left text-sm font-semibold text-slate-900 disabled:cursor-default cursor-pointer"
+                    title={isSingle ? 'Click to rename' : undefined}
+                    className="block min-h-[36px] max-w-full truncate text-left text-sm font-semibold text-slate-900 disabled:cursor-default cursor-pointer"
                   >
                     {displayTitle}
                   </button>
@@ -385,7 +378,9 @@ export function PropertiesSheet({
                     onClick={() => onToggleHide(selectedIds)}
                     aria-label={isHidden ? 'Show object' : 'Hide object'}
                     title={isHidden ? 'Show' : 'Hide'}
-                    className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                    className={`flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer ${
+                      isEmbedded ? 'h-9 w-9' : 'h-11 w-11'
+                    }`}
                   >
                     {isHidden ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                   </button>
@@ -394,9 +389,9 @@ export function PropertiesSheet({
                     onClick={() => onToggleLock(selectedIds)}
                     aria-label={isLocked ? 'Unlock object' : 'Lock object'}
                     title={isLocked ? 'Unlock' : 'Lock'}
-                    className={`flex h-9 w-9 items-center justify-center rounded-xl hover:bg-slate-100 cursor-pointer ${
-                      isLocked ? 'text-blue-600' : 'text-slate-500 hover:text-slate-900'
-                    }`}
+                    className={`flex items-center justify-center rounded-xl hover:bg-slate-100 cursor-pointer ${
+                      isEmbedded ? 'h-9 w-9' : 'h-11 w-11'
+                    } ${isLocked ? 'text-blue-600' : 'text-slate-500 hover:text-slate-900'}`}
                   >
                     {isLocked ? <Lock className="h-4 w-4" /> : <Unlock className="h-4 w-4" />}
                   </button>
@@ -405,7 +400,9 @@ export function PropertiesSheet({
                     onClick={onDuplicate}
                     aria-label="Duplicate selected"
                     title="Duplicate"
-                    className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                    className={`flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer ${
+                      isEmbedded ? 'h-9 w-9' : 'h-11 w-11'
+                    }`}
                   >
                     <Copy className="h-4 w-4" />
                   </button>
@@ -413,21 +410,25 @@ export function PropertiesSheet({
                     type="button"
                     onClick={onDelete}
                     aria-label="Delete selected"
-                    title="Delete"
-                    className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-500 hover:bg-red-50 hover:text-red-600 cursor-pointer"
+                    title="Delete (Del)"
+                    className={`flex items-center justify-center rounded-xl text-slate-500 hover:bg-red-50 hover:text-red-600 cursor-pointer ${
+                      isEmbedded ? 'h-9 w-9' : 'h-11 w-11'
+                    }`}
                   >
                     <Trash2 className="h-4 w-4" />
                   </button>
                 </>
               )}
-              <button
-                type="button"
-                onClick={onClose}
-                aria-label="Close properties panel"
-                className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              {!isEmbedded && (
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label="Close properties panel"
+                  className="flex h-11 w-11 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
             </div>
           </div>
 
@@ -435,13 +436,15 @@ export function PropertiesSheet({
             <div className="flex flex-1 flex-col items-center justify-center px-6 py-8 text-center">
               <p className="text-sm font-medium text-slate-700">Nothing selected</p>
               <p className="mt-1 text-xs text-slate-500">
-                Tap an object in the 3D view, or choose one from Scene → Objects.
+                {isEmbedded
+                  ? 'Click an object in the 3D view, or pick one in Scene.'
+                  : 'Tap an object in the 3D view, or choose one from Scene → Objects.'}
               </p>
             </div>
           ) : (
             <>
               {/* Segmented Tabs + optional group part toggle */}
-              <div className="flex items-center gap-2 border-b border-slate-100 px-3.5 py-2">
+              <div className="flex items-center gap-2 border-b border-slate-100 px-3 py-2">
                 <div className="grid flex-1 grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1">
                   {(['transform', 'material', 'object'] as const).map((id) => {
                     const active = tab === id;
@@ -456,7 +459,9 @@ export function PropertiesSheet({
                         key={id}
                         type="button"
                         onClick={() => setTab(id)}
-                        className={`h-8 rounded-lg px-2 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                        className={`rounded-lg px-2 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                          isEmbedded ? 'h-8' : 'h-11'
+                        } ${
                           active
                             ? 'bg-white text-blue-600 shadow-xs'
                             : 'text-slate-600 hover:text-slate-900'
@@ -727,7 +732,9 @@ export function PropertiesSheet({
                                       treeBark: sp.defaultBark,
                                     })
                                   }
-                                  className={`h-9 rounded-lg border px-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                                  className={`rounded-lg border px-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                                    isEmbedded ? 'h-9' : 'h-11'
+                                  } ${
                                     active
                                       ? 'border-blue-600 bg-blue-50 text-blue-700'
                                       : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
@@ -845,7 +852,9 @@ export function PropertiesSheet({
                                       treeBark: b.id as TreeBarkId,
                                     })
                                   }
-                                  className={`h-9 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                                  className={`rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                                    isEmbedded ? 'h-9' : 'h-11'
+                                  } ${
                                     active
                                       ? 'border-blue-600 bg-blue-50 text-blue-700'
                                       : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
@@ -1061,6 +1070,30 @@ export function PropertiesSheet({
               </div>
             </>
           )}
+        </>
+  );
+
+  if (isEmbedded) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col bg-white" aria-label="Object properties panel">
+        {innerContent}
+      </div>
+    );
+  }
+
+  return (
+    <AnimatePresence>
+      {open && (
+        <motion.section
+          key="properties-sheet"
+          initial={{ y: 28, opacity: 0 }}
+          animate={{ y: 0, opacity: 1 }}
+          exit={{ y: 24, opacity: 0 }}
+          transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+          aria-label="Object properties panel"
+          className="pointer-events-auto fixed inset-x-0 bottom-[60px] z-30 mx-auto flex max-h-[50%] w-full max-w-2xl flex-col rounded-t-2xl border border-b-0 border-slate-200 bg-white shadow-xl shadow-slate-900/12"
+        >
+          {innerContent}
         </motion.section>
       )}
     </AnimatePresence>

@@ -109,6 +109,7 @@ interface SceneCanvasProps {
   isPlaying?: boolean;
   onSelectObject: (id: string | null) => void;
   onTransformCommit: (updates: TransformUpdateItem[]) => void;
+  uiScale?: number;
 }
 
 const DEFAULT_CAM_POS = new THREE.Vector3(6.2, 5.2, 7.2);
@@ -359,6 +360,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       isPlaying = false,
       onSelectObject,
       onTransformCommit,
+      uiScale = 1,
     },
     ref,
   ) {
@@ -376,6 +378,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     const animationRef = useRef(animation);
     const playheadTimeRef = useRef(playheadTime);
     const isPlayingRef = useRef(isPlaying);
+    const uiScaleRef = useRef(uiScale);
 
     onSelectRef.current = onSelectObject;
     onCommitRef.current = onTransformCommit;
@@ -388,6 +391,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     animationRef.current = animation;
     playheadTimeRef.current = playheadTime;
     isPlayingRef.current = isPlaying;
+    uiScaleRef.current = uiScale;
 
     const apiRef = useRef<{
       syncObjects: () => void;
@@ -2446,11 +2450,13 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
         pointerDownPos = null;
 
-        if (dist > 8 || elapsed > 400 || performance.now() - gizmoJustEndedAt < 180) {
+        const maxTapDist = 8 * Math.max(1, uiScaleRef.current);
+        if (dist > maxTapDist || elapsed > 400 || performance.now() - gizmoJustEndedAt < 180) {
           return;
         }
 
         const rect = renderer.domElement.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
         pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
         pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
 

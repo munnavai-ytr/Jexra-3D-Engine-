@@ -61,6 +61,7 @@ interface AiAskSheetProps {
   onContinue: () => void;
   onStop: () => void;
   awaitingQuestion: boolean;
+  desktopLayout?: boolean;
 }
 
 function StatusGlyph({ status }: { status: ChecklistItem['status'] }) {
@@ -103,6 +104,7 @@ export function AiAskSheet({
   onContinue,
   onStop,
   awaitingQuestion,
+  desktopLayout = false,
 }: AiAskSheetProps) {
   const [input, setInput] = useState('');
   const endRef = useRef<HTMLDivElement>(null);
@@ -137,7 +139,13 @@ export function AiAskSheet({
   // Compact floating pill bar when minimized so user can watch the 3D scene build live
   if (minimized) {
     return (
-      <div className="pointer-events-none fixed inset-x-0 bottom-20 z-40 flex justify-center px-3 sm:bottom-24">
+      <div
+        className={`pointer-events-none fixed z-40 flex justify-center px-3 ${
+          desktopLayout
+            ? 'right-[320px] bottom-4 left-[68px]'
+            : 'inset-x-0 bottom-[68px]'
+        }`}
+      >
         <div className="pointer-events-auto flex w-full max-w-md items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-3 py-2 shadow-xl shadow-slate-900/12">
           <button
             type="button"
@@ -180,7 +188,11 @@ export function AiAskSheet({
 
   return (
     <AnimatePresence>
-      <div className="fixed inset-0 z-40 flex flex-col justify-end">
+      <div
+        className={`pointer-events-auto fixed z-40 flex flex-col justify-end ${
+          desktopLayout ? 'top-12 right-[320px] bottom-0 left-[68px]' : 'inset-0'
+        }`}
+      >
         {/* Backdrop without blur so WebGL canvas stays responsive */}
         <motion.div
           key="ai-backdrop"
@@ -199,7 +211,9 @@ export function AiAskSheet({
           exit={{ y: '100%' }}
           transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
           aria-label="AI Agent"
-          className="relative mx-auto flex max-h-[82dvh] w-full max-w-2xl flex-col rounded-t-3xl border border-b-0 border-slate-200 bg-white shadow-2xl shadow-slate-900/15"
+          className={`relative mx-auto flex w-full max-w-2xl flex-col rounded-t-3xl border border-b-0 border-slate-200 bg-white shadow-2xl shadow-slate-900/15 ${
+            desktopLayout ? 'max-h-[78%]' : 'max-h-[82%]'
+          }`}
         >
           {/* Drag handle */}
           <div className="flex justify-center pt-2.5 pb-1">
