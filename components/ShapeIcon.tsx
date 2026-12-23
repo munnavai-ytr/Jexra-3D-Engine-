@@ -59,5 +59,9 @@ export function ShapeIcon({ type, className = 'w-5 h-5' }: ShapeIconProps) {
       return <ImageIcon className={className} />;
     case 'glb':
       return <FileBox className={className} />;
+    case 'tree':
+      return <Trees className={className} />;
+    case 'nature':
+      return <Mountain className={className} />;
   }
 }

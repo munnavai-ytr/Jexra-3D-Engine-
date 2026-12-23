@@ -57,6 +57,7 @@ import {
   applyPresetToAnimation,
 } from '@/lib/animation-engine';
 import {
+  GLB_WARN_BYTES,
   MAX_GLB_BYTES,
   MAX_IMAGE_BYTES,
   MAX_SVG_BYTES,
@@ -64,6 +65,7 @@ import {
   saveAsset,
   saveProject,
 } from '@/lib/db';
+import { getNatureKindMeta, getTreeSpeciesMeta, TREE_SPECIES_LIST } from '@/lib/nature-assets';
 import {
   DEFAULT_SETTINGS,
   QUALITY_LEVELS,
@@ -184,7 +186,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const [settings, setSettings] = useState<StudioSettings>(DEFAULT_SETTINGS);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [isDirty, setIsDirty] = useState(false);
-  const [notice, setNotice] = useState<{ type: 'error' | 'info'; text: string } | null>(null);
+  const [notice, setNotice] = useState<{ type: 'error' | 'info' | 'warning'; text: string } | null>(null);
 
   const savedTimerRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
@@ -227,7 +229,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     aiConfigRef.current = aiConfig;
   }, [aiConfig]);
 
-  const showNotice = useCallback((type: 'error' | 'info', text: string) => {
+  const showNotice = useCallback((type: 'error' | 'info' | 'warning', text: string) => {
     setNotice({ type, text });
     if (noticeTimerRef.current !== null) {
       window.clearTimeout(noticeTimerRef.current);
@@ -280,7 +282,13 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     return selectionInfo.selectedIds.some((id) => {
       const o = objects.find((item) => item.id === id);
       if (!o) return false;
-      return isPrimitiveType(o.type) || o.type === 'text' || o.type === 'svg';
+      return (
+        isPrimitiveType(o.type) ||
+        o.type === 'text' ||
+        o.type === 'svg' ||
+        o.type === 'tree' ||
+        o.type === 'nature'
+      );
     });
   }, [objects, selectionInfo.selectedIds]);
 
@@ -440,6 +448,73 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       setSelectedId(newObj.id);
       setTransformMode('translate');
       setActivePopover(null);
+    },
+    [commitObjects],
+  );
+
+  const handleAddTree = useCallback(
+    (species: import('@/types/scene').TreeSpeciesId) => {
+      const list = objectsRef.current;
+      const meta = getTreeSpeciesMeta(species);
+      const pos = findNextSpawnPosition('tree', list);
+      const seed = Math.floor(Math.random() * 9000) + 10;
+      const newObj: SceneObject = {
+        id: createId('tree'),
+        type: 'tree',
+        position: [pos[0], 0, pos[2]],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+        color: '#FFFFFF',
+        name: `${meta.label} Tree`,
+        treeSpecies: species,
+        treeSeed: seed,
+        treeSize: meta.defaultSize,
+        treeWind: 0.35,
+        autoGrounded: true,
+      };
+      commitObjects([...list, newObj]);
+      setEditPartMode(false);
+      setSelectedId(newObj.id);
+      setTransformMode('translate');
+      setActivePopover(null);
+    },
+    [commitObjects],
+  );
+
+  const handleAddNature = useCallback(
+    (kind: import('@/types/scene').NatureClusterKind) => {
+      const list = objectsRef.current;
+      const meta = getNatureKindMeta(kind);
+      const pos = findNextSpawnPosition('nature', list);
+      const seed = Math.floor(Math.random() * 9000) + 10;
+      const newObj: SceneObject = {
+        id: createId('nature'),
+        type: 'nature',
+        position: [pos[0], 0, pos[2]],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+        color: meta.defaultColor,
+        name: meta.label,
+        natureKind: kind,
+        natureCount: meta.defaultCount,
+        natureSpread: meta.defaultSpread,
+        natureSeed: seed,
+        treeWind: 0.35,
+        autoGrounded: true,
+      };
+      commitObjects([...list, newObj]);
+      setEditPartMode(false);
+      setSelectedId(newObj.id);
+      setTransformMode('translate');
+      setActivePopover(null);
+    },
+    [commitObjects],
+  );
+
+  const handlePatchSelectedObject = useCallback(
+    (id: string, patch: Partial<SceneObject>) => {
+      const next = objectsRef.current.map((obj) => (obj.id === id ? { ...obj, ...patch } : obj));
+      commitObjects(next);
     },
     [commitObjects],
   );
@@ -610,13 +685,16 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       if (!file) return;
 
       if (file.size > MAX_GLB_BYTES) {
-        showNotice('error', 'GLB file exceeds the 20 MB limit.');
+        showNotice('error', 'GLB file exceeds the 50 MB limit.');
         return;
       }
       if (!file.name.toLowerCase().endsWith('.glb')) {
         showNotice('error', 'Choose a binary .glb 3D model file.');
         return;
       }
+
+      const isLargeGlb = file.size > GLB_WARN_BYTES;
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
 
       try {
         const buffer = await file.arrayBuffer();
@@ -640,19 +718,27 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         const newObj: SceneObject = {
           id: createId('glb'),
           type: 'glb',
-          position: [pos[0], 1.0, pos[2]],
+          position: [pos[0], 0, pos[2]],
           rotation: [0, 0, 0],
           scale: [1, 1, 1],
           color: '#FFFFFF',
           name: file.name.replace(/\.glb$/i, '').slice(0, 32) || 'GLB Model',
           assetId,
+          autoGrounded: true,
         };
         commitObjects([...list, newObj]);
         setEditPartMode(false);
         setSelectedId(newObj.id);
         setTransformMode('translate');
         setActivePopover(null);
-        showNotice('info', `Imported ${newObj.name}.`);
+        if (isLargeGlb) {
+          showNotice(
+            'warning',
+            `Imported ${newObj.name} (${sizeMb} MB). Large models may load slower on phones.`,
+          );
+        } else {
+          showNotice('info', `Imported ${newObj.name} (${sizeMb} MB).`);
+        }
       } catch {
         showNotice('error', 'Could not save the GLB model to browser storage.');
       }
@@ -2022,6 +2108,118 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                 <span>Depth</span>
               </button>
             )}
+
+            {singleSelected && singleSelected.type === 'tree' && (
+              <>
+                <select
+                  aria-label="Tree species"
+                  value={singleSelected.treeSpecies ?? 'oak'}
+                  onChange={(e) =>
+                    handlePatchSelectedObject(singleSelected.id, {
+                      treeSpecies: e.target.value as import('@/types/scene').TreeSpeciesId,
+                    })
+                  }
+                  className="h-8 rounded-lg border border-slate-200 bg-slate-50 px-2 text-xs font-semibold text-slate-800 outline-none focus:border-blue-500 cursor-pointer"
+                >
+                  {TREE_SPECIES_LIST.map((sp) => (
+                    <option key={sp.id} value={sp.id}>
+                      {sp.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handlePatchSelectedObject(singleSelected.id, {
+                      treeSeed: Math.floor(Math.random() * 9000) + 10,
+                    })
+                  }
+                  className="h-8 rounded-lg bg-slate-100 px-2.5 text-xs font-semibold text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+                >
+                  Seed
+                </button>
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
+                  <span>Size</span>
+                  <input
+                    type="range"
+                    min={1.0}
+                    max={8.0}
+                    step={0.2}
+                    value={singleSelected.treeSize ?? 3.4}
+                    onChange={(e) =>
+                      handlePatchSelectedObject(singleSelected.id, {
+                        treeSize: Number(e.target.value),
+                      })
+                    }
+                    className="w-16 accent-blue-600 cursor-pointer"
+                  />
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
+                  <span>Wind</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1.2}
+                    step={0.1}
+                    value={singleSelected.treeWind ?? 0.35}
+                    onChange={(e) =>
+                      handlePatchSelectedObject(singleSelected.id, {
+                        treeWind: Number(e.target.value),
+                      })
+                    }
+                    className="w-14 accent-blue-600 cursor-pointer"
+                  />
+                </label>
+              </>
+            )}
+
+            {singleSelected && singleSelected.type === 'nature' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handlePatchSelectedObject(singleSelected.id, {
+                      natureSeed: Math.floor(Math.random() * 9000) + 10,
+                    })
+                  }
+                  className="h-8 rounded-lg bg-slate-100 px-2.5 text-xs font-semibold text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+                >
+                  Shuffle
+                </button>
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
+                  <span>Density</span>
+                  <input
+                    type="range"
+                    min={4}
+                    max={90}
+                    step={2}
+                    value={singleSelected.natureCount ?? 24}
+                    onChange={(e) =>
+                      handlePatchSelectedObject(singleSelected.id, {
+                        natureCount: Number(e.target.value),
+                      })
+                    }
+                    className="w-16 accent-blue-600 cursor-pointer"
+                  />
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
+                  <span>Spread</span>
+                  <input
+                    type="range"
+                    min={0.8}
+                    max={10}
+                    step={0.4}
+                    value={singleSelected.natureSpread ?? 3.2}
+                    onChange={(e) =>
+                      handlePatchSelectedObject(singleSelected.id, {
+                        natureSpread: Number(e.target.value),
+                      })
+                    }
+                    className="w-14 accent-blue-600 cursor-pointer"
+                  />
+                </label>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -2042,7 +2240,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
             className={`rounded-xl border px-4 py-2 text-sm font-medium shadow-sm ${
               notice?.type === 'info'
                 ? 'border-blue-200 bg-white text-blue-800'
-                : 'border-red-200 bg-white text-red-700'
+                : notice?.type === 'warning'
+                  ? 'border-amber-200 bg-amber-50 text-amber-900'
+                  : 'border-red-200 bg-white text-red-700'
             }`}
           >
             {notice?.text ?? 'Could not save to browser storage. Try again.'}
@@ -2104,6 +2304,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           selectedColor={selectionInfo.primary?.color ?? null}
           selectedMaterial={selectionInfo.primary?.material ?? 'matte'}
           onAddShape={handleAddShape}
+          onAddTree={handleAddTree}
+          onAddNature={handleAddNature}
           onOpenAddText={() => {
             setActivePopover(null);
             setTextSheetOpen(true);

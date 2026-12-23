@@ -5,7 +5,8 @@ const DB_VERSION = 2;
 const PROJECTS_STORE = 'projects';
 const ASSETS_STORE = 'assets';
 
-export const MAX_GLB_BYTES = 20 * 1024 * 1024; // 20 MB
+export const MAX_GLB_BYTES = 50 * 1024 * 1024; // 50 MB
+export const GLB_WARN_BYTES = 15 * 1024 * 1024; // 15 MB warning threshold
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
 export const MAX_SVG_BYTES = 2 * 1024 * 1024; // 2 MB
 

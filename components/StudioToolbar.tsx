@@ -5,6 +5,7 @@ import {
   Check,
   Copy,
   FileBox,
+  Flower2,
   Image as ImageIcon,
   Maximize2,
   Move,
@@ -16,17 +17,25 @@ import {
   Shapes,
   Sparkles,
   Trash2,
+  Trees,
   Type,
   Undo2,
   X,
 } from 'lucide-react';
-import { MaterialPresetId, PrimitiveShapeType, TransformMode } from '@/types/scene';
+import {
+  MaterialPresetId,
+  NatureClusterKind,
+  PrimitiveShapeType,
+  TransformMode,
+  TreeSpeciesId,
+} from '@/types/scene';
 import {
   DEFAULT_COLOR_PALETTE,
   PRIMITIVE_SHAPE_TYPES,
   SHAPE_LABELS,
 } from '@/lib/scene-helpers';
 import { MATERIAL_PRESETS } from '@/lib/pbr-materials';
+import { NATURE_KIND_LIST, TREE_SPECIES_LIST } from '@/lib/nature-assets';
 import { ShapeIcon } from '@/components/ShapeIcon';
 
 export type ActivePopover = 'add' | 'color' | null;
@@ -43,6 +52,8 @@ interface StudioToolbarProps {
   selectedColor: string | null;
   selectedMaterial: MaterialPresetId | null;
   onAddShape: (type: PrimitiveShapeType) => void;
+  onAddTree: (species: TreeSpeciesId) => void;
+  onAddNature: (kind: NatureClusterKind) => void;
   onOpenAddText: () => void;
   onPickSvg: () => void;
   onPickImage: () => void;
@@ -74,6 +85,8 @@ export function StudioToolbar({
   selectedColor,
   selectedMaterial,
   onAddShape,
+  onAddTree,
+  onAddNature,
   onOpenAddText,
   onPickSvg,
   onPickImage,
@@ -129,6 +142,42 @@ export function StudioToolbar({
                     <span className="max-w-full truncate whitespace-nowrap">
                       {SHAPE_LABELS[type]}
                     </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="mt-3 border-t border-slate-100 pt-2.5">
+              <div className="mb-1.5 flex items-center gap-1.5 px-0.5 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                <Trees className="h-3.5 w-3.5 text-blue-600" />
+                <span>Trees</span>
+              </div>
+              <div className="grid grid-cols-5 gap-1.5">
+                {TREE_SPECIES_LIST.map((sp) => (
+                  <button
+                    key={sp.id}
+                    type="button"
+                    onClick={() => onAddTree(sp.id)}
+                    className="flex min-h-[44px] flex-col items-center justify-center rounded-xl border border-slate-200 bg-slate-50 px-1 py-1 text-[11px] font-medium text-slate-800 transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 active:scale-[0.97] cursor-pointer"
+                  >
+                    <span className="truncate">{sp.label}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="mb-1.5 mt-2.5 flex items-center gap-1.5 px-0.5 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                <Flower2 className="h-3.5 w-3.5 text-blue-600" />
+                <span>Ground Cover</span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {NATURE_KIND_LIST.map((nk) => (
+                  <button
+                    key={nk.id}
+                    type="button"
+                    onClick={() => onAddNature(nk.id)}
+                    className="flex min-h-[44px] flex-col items-center justify-center rounded-xl border border-slate-200 bg-slate-50 px-1 py-1 text-[11px] font-medium text-slate-800 transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 active:scale-[0.97] cursor-pointer"
+                  >
+                    <span className="truncate">{nk.label}</span>
                   </button>
                 ))}
               </div>

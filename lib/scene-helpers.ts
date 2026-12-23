@@ -46,6 +46,8 @@ export const SHAPE_LABELS: Record<SceneObjectType, string> = {
   svg: 'SVG Logo',
   image: 'Image',
   glb: 'GLB Model',
+  tree: 'Tree',
+  nature: 'Nature',
 };
 
 export const BANGLA_CHAR_RE = /[\u0980-\u09FF]/;
@@ -93,7 +95,9 @@ export function roundVec3(vec: Vec3Tuple, precision = 3): Vec3Tuple {
 }
 
 export function defaultYForType(type: SceneObjectType): number {
-  return type === 'plane' ? 0.01 : 0.5;
+  if (type === 'plane') return 0.01;
+  if (type === 'tree' || type === 'nature') return 0;
+  return 0.5;
 }
 
 /**
@@ -170,6 +174,15 @@ export function cloneSceneObject(obj: SceneObject): SceneObject {
     ...(obj.isBangla !== undefined ? { isBangla: obj.isBangla } : {}),
     ...(obj.assetId !== undefined ? { assetId: obj.assetId } : {}),
     ...(obj.extrudeDepth !== undefined ? { extrudeDepth: obj.extrudeDepth } : {}),
+    ...(obj.autoGrounded !== undefined ? { autoGrounded: obj.autoGrounded } : {}),
+    ...(obj.treeSpecies !== undefined ? { treeSpecies: obj.treeSpecies } : {}),
+    ...(obj.treeSeed !== undefined ? { treeSeed: obj.treeSeed } : {}),
+    ...(obj.treeSize !== undefined ? { treeSize: obj.treeSize } : {}),
+    ...(obj.treeWind !== undefined ? { treeWind: obj.treeWind } : {}),
+    ...(obj.natureKind !== undefined ? { natureKind: obj.natureKind } : {}),
+    ...(obj.natureCount !== undefined ? { natureCount: obj.natureCount } : {}),
+    ...(obj.natureSpread !== undefined ? { natureSpread: obj.natureSpread } : {}),
+    ...(obj.natureSeed !== undefined ? { natureSeed: obj.natureSeed } : {}),
   };
 }
 
@@ -247,5 +260,21 @@ export function serializeForAi(objects: SceneObject[]) {
     ...(obj.name ? { name: obj.name } : {}),
     ...(obj.groupId ? { groupId: obj.groupId } : {}),
     ...(obj.type === 'text' && obj.text ? { text: obj.text } : {}),
+    ...(obj.type === 'tree'
+      ? {
+          treeSpecies: obj.treeSpecies ?? 'oak',
+          treeSeed: obj.treeSeed ?? 42,
+          treeSize: obj.treeSize ?? 3.2,
+          treeWind: obj.treeWind ?? 0.35,
+        }
+      : {}),
+    ...(obj.type === 'nature'
+      ? {
+          natureKind: obj.natureKind ?? 'grassTuft',
+          natureCount: obj.natureCount ?? 24,
+          natureSpread: obj.natureSpread ?? 3.0,
+          natureSeed: obj.natureSeed ?? 7,
+        }
+      : {}),
   }));
 }

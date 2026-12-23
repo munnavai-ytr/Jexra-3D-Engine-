@@ -14,9 +14,13 @@ export type PrimitiveShapeType =
   | 'foliage'
   | 'rock';
 
-export type CustomObjectType = 'text' | 'svg' | 'image' | 'glb';
+export type CustomObjectType = 'text' | 'svg' | 'image' | 'glb' | 'tree' | 'nature';
 
 export type SceneObjectType = PrimitiveShapeType | CustomObjectType;
+
+export type TreeSpeciesId = 'oak' | 'pine' | 'ash' | 'aspen' | 'bush';
+
+export type NatureClusterKind = 'grassTuft' | 'bush' | 'flowerPatch' | 'rockCluster';
 
 export type MaterialPresetId =
   | 'matte'
@@ -60,6 +64,16 @@ export interface SceneObject {
   isBangla?: boolean;
   assetId?: string;
   extrudeDepth?: number;
+  autoGrounded?: boolean;
+  // Optional fields for procedural ez-tree foliage and instanced nature clusters
+  treeSpecies?: TreeSpeciesId;
+  treeSeed?: number;
+  treeSize?: number;
+  treeWind?: number;
+  natureKind?: NatureClusterKind;
+  natureCount?: number;
+  natureSpread?: number;
+  natureSeed?: number;
 }
 
 export interface SceneAsset {

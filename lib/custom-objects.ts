@@ -3,7 +3,35 @@ import { Font } from 'three/addons/loaders/FontLoader.js';
 import { TextGeometry } from 'three/addons/geometries/TextGeometry.js';
 import { SVGLoader } from 'three/addons/loaders/SVGLoader.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { SceneAsset, SceneObject } from '@/types/scene';
+
+let sharedDracoLoader: DRACOLoader | null = null;
+let sharedKtx2Loader: KTX2Loader | null = null;
+
+function getDracoLoader(): DRACOLoader {
+  if (!sharedDracoLoader) {
+    sharedDracoLoader = new DRACOLoader();
+    sharedDracoLoader.setDecoderPath('/decoders/draco/');
+  }
+  return sharedDracoLoader;
+}
+
+function getKtx2Loader(renderer?: THREE.WebGLRenderer): KTX2Loader | null {
+  if (!renderer) return null;
+  if (!sharedKtx2Loader) {
+    sharedKtx2Loader = new KTX2Loader();
+    sharedKtx2Loader.setTranscoderPath('/decoders/basis/');
+  }
+  try {
+    sharedKtx2Loader.detectSupport(renderer);
+    return sharedKtx2Loader;
+  } catch {
+    return null;
+  }
+}
 
 let cachedFont: Font | null = null;
 let fontLoadPromise: Promise<Font> | null = null;
@@ -66,19 +94,27 @@ export function disposeObjectSubtree(root: THREE.Object3D) {
     for (const mat of mats) {
       if (!mat || mat.userData?.isShared || disposedMats.has(mat)) continue;
       const std = mat as THREE.MeshStandardMaterial;
-      if (std.map && !disposedTex.has(std.map)) {
+      if (std.map && !std.map.userData?.isShared && !disposedTex.has(std.map)) {
         std.map.dispose();
         disposedTex.add(std.map);
       }
-      if (std.normalMap && !disposedTex.has(std.normalMap)) {
+      if (std.normalMap && !std.normalMap.userData?.isShared && !disposedTex.has(std.normalMap)) {
         std.normalMap.dispose();
         disposedTex.add(std.normalMap);
       }
-      if (std.roughnessMap && !disposedTex.has(std.roughnessMap)) {
+      if (
+        std.roughnessMap &&
+        !std.roughnessMap.userData?.isShared &&
+        !disposedTex.has(std.roughnessMap)
+      ) {
         std.roughnessMap.dispose();
         disposedTex.add(std.roughnessMap);
       }
-      if (std.metalnessMap && !disposedTex.has(std.metalnessMap)) {
+      if (
+        std.metalnessMap &&
+        !std.metalnessMap.userData?.isShared &&
+        !disposedTex.has(std.metalnessMap)
+      ) {
         std.metalnessMap.dispose();
         disposedTex.add(std.metalnessMap);
       }
@@ -389,26 +425,108 @@ export function buildImagePlateGroup(
 }
 
 /**
- * Parses a binary GLB ArrayBuffer stored in IndexedDB into a centered Three.js Group.
+ * Centers XZ and places the bottom (min.y) flush at local y = 0.
+ * Auto-scales models that are extremely large (> 6m) or tiny (< 0.4m)
+ * while preserving natural dimensions for sensibly sized models.
+ */
+function groundAndAutoScaleGlb(root: THREE.Group): THREE.Vector3 {
+  root.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(root);
+  if (box.isEmpty()) return new THREE.Vector3(0, 0, 0);
+
+  const size = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  box.getSize(size);
+  box.getCenter(center);
+
+  // Align horizontal center to (0,0) and bottom face flush to y = 0
+  for (const child of root.children) {
+    child.position.x -= center.x;
+    child.position.z -= center.z;
+    child.position.y -= box.min.y;
+  }
+
+  const maxDim = Math.max(size.x, size.y, size.z, 0.0001);
+  let factor = 1;
+  if (maxDim > 6.0) {
+    factor = 3.2 / maxDim;
+  } else if (maxDim < 0.4) {
+    factor = 1.6 / maxDim;
+  }
+
+  if (Math.abs(factor - 1) > 0.001) {
+    const inner = new THREE.Group();
+    const moved = [...root.children];
+    for (const child of moved) {
+      inner.add(child);
+    }
+    inner.scale.setScalar(factor);
+    root.add(inner);
+  }
+
+  return size.multiplyScalar(factor);
+}
+
+/**
+ * Parses a binary GLB ArrayBuffer stored in IndexedDB into a Three.js Group.
+ * Supports Draco, Meshopt, and KTX2/Basis compressed GLB assets using local decoders,
+ * preserves all original PBR materials, and auto-grounds newly imported models.
  */
 export function buildGlbModelGroup(
   item: SceneObject,
   buffer: ArrayBuffer,
+  renderer?: THREE.WebGLRenderer,
 ): Promise<{ group: THREE.Group; height: number }> {
   return new Promise((resolve, reject) => {
     const loader = new GLTFLoader();
+    loader.setDRACOLoader(getDracoLoader());
+    loader.setMeshoptDecoder(MeshoptDecoder);
+    const ktx2 = getKtx2Loader(renderer);
+    if (ktx2) {
+      loader.setKTX2Loader(ktx2);
+    }
+
+    const maxAniso = renderer ? Math.min(renderer.capabilities.getMaxAnisotropy(), 8) : 4;
+
     loader.parse(
       buffer,
       '',
       (gltf) => {
         const root = new THREE.Group();
+        // Preserve original materials while tuning shadow flags and anisotropy
+        gltf.scene.traverse((node) => {
+          if ((node as THREE.Mesh).isMesh) {
+            const mesh = node as THREE.Mesh;
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+            for (const mat of mats) {
+              const std = mat as THREE.MeshStandardMaterial;
+              if (std.map) std.map.anisotropy = Math.max(std.map.anisotropy, maxAniso);
+              if (std.normalMap) {
+                std.normalMap.anisotropy = Math.max(std.normalMap.anisotropy, maxAniso);
+              }
+              if (std.roughnessMap) {
+                std.roughnessMap.anisotropy = Math.max(std.roughnessMap.anisotropy, maxAniso);
+              }
+            }
+          }
+        });
+
         root.add(gltf.scene);
-        const normalizedSize = centerAndNormalizeRoot(root, 2.2);
+        const normalizedSize = item.autoGrounded
+          ? groundAndAutoScaleGlb(root)
+          : centerAndNormalizeRoot(root, 2.2);
+        // Keep original GLB materials untouched (do NOT flag colorable)
         tagObjectSubtree(root, item.id, true);
         resolve({ group: root, height: Math.max(normalizedSize.y, 0.2) });
       },
-      () => {
-        reject(new Error('Could not parse this GLB model file.'));
+      (err) => {
+        const msg =
+          err instanceof Error && err.message
+            ? `Could not parse GLB: ${err.message}`
+            : 'Could not parse this GLB model file. Ensure any compressed decoders are valid.';
+        reject(new Error(msg));
       },
     );
   });

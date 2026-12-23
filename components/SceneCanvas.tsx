@@ -48,12 +48,14 @@ import {
   CC0TextureMaps,
   createCC0AssetCache,
   materialPresetToCC0Key,
+  sampleHdriHorizonColor,
 } from '@/lib/cc0-assets';
 import {
   TerrainUniformRefs,
   applyGrassPatchBlend,
   computeCoplanarOffsets,
   createAntiTilingTerrainMaterial,
+  createHorizonHazeBand,
   createSoftContactShadowTexture,
   fitShadowCameraToBounds,
 } from '@/lib/render-quality';
@@ -66,6 +68,12 @@ import {
   disposeObjectSubtree,
   tagObjectSubtree,
 } from '@/lib/custom-objects';
+import {
+  buildNatureClusterGroup,
+  buildRealisticTreeGroup,
+  updateNatureLod,
+  updateNatureWind,
+} from '@/lib/nature-assets';
 
 export interface TransformUpdateItem {
   id: string;
@@ -267,7 +275,13 @@ function getBuildSignature(item: SceneObject, quality: QualityLevel): string {
   if (item.type === 'image') {
     return `image:${item.assetId ?? ''}`;
   }
-  return `glb:${item.assetId ?? ''}`;
+  if (item.type === 'tree') {
+    return `tree:${item.treeSpecies ?? 'oak'}:${item.treeSeed ?? 42}:${item.treeSize ?? 3.4}:${item.treeWind ?? 0.35}:${item.color.trim().toLowerCase()}:${quality}`;
+  }
+  if (item.type === 'nature') {
+    return `nature:${item.natureKind ?? 'grassTuft'}:${item.natureCount ?? 24}:${item.natureSpread ?? 3.0}:${item.natureSeed ?? 7}:${item.treeWind ?? 0.35}:${item.color.trim().toLowerCase()}:${quality}`;
+  }
+  return `glb:${item.assetId ?? ''}:${item.autoGrounded ? 'g' : 'c'}`;
 }
 
 function applyColorToObject(root: THREE.Object3D, hex: string) {
@@ -598,6 +612,21 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       groundMesh.name = '__env_ground';
       scene.add(groundMesh);
 
+      // Soft atmospheric horizon band that dissolves the far ground edge into the HDRI sky
+      const horizonHaze = createHorizonHazeBand(initialEnv.fogColor);
+      horizonHaze.mesh.visible = environmentRef.current !== 'studio';
+      scene.add(horizonHaze.mesh);
+
+      function applyHorizonColor(color: THREE.Color) {
+        if (scene.fog instanceof THREE.Fog) {
+          scene.fog.color.copy(color);
+        }
+        if (terrainUniformsRef.current) {
+          terrainUniformsRef.current.fogColor.value.copy(color);
+        }
+        horizonHaze.colorUniform.value.copy(color);
+      }
+
       // Keep floorMesh hidden so directional shadows never double-darken over terrain
       const floorGeo = new THREE.PlaneGeometry(80, 80);
       const floorMat = new THREE.ShadowMaterial({ opacity: initialEnv.shadowOpacity });
@@ -768,6 +797,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       }
 
       let hasWaterObjects = false;
+      let hasNatureObjects = false;
       const waterStartMs = performance.now();
       let isExportingPng = false;
       const appliedOffsets = new Map<string, THREE.Vector3>();
@@ -921,12 +951,18 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       }
 
       function renderActiveFrame() {
+        if (hasNatureObjects) {
+          for (const obj of objectMap.values()) {
+            updateNatureLod(obj, camera);
+          }
+        }
         if (!isSoftwareGl && activeQuality === 'high' && composer && depthTarget && aoPass) {
           const prevGrid = gridHelper.visible;
           const prevOrigin = originGroup.visible;
           const prevBox = selectionBox.visible;
           const prevGizmo = transformHelper.visible;
           const prevFloor = floorMesh.visible;
+          const prevHaze = horizonHaze.mesh.visible;
           const prevContacts = contactShadowGroup.visible;
           const prevBg = scene.background;
           const hiddenTransparent: THREE.Object3D[] = [];
@@ -937,6 +973,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           selectionBox.visible = false;
           transformHelper.visible = false;
           floorMesh.visible = false;
+          horizonHaze.mesh.visible = false;
           contactShadowGroup.visible = false;
           scene.background = null;
 
@@ -967,6 +1004,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           selectionBox.visible = prevBox;
           transformHelper.visible = prevGizmo;
           floorMesh.visible = prevFloor;
+          horizonHaze.mesh.visible = prevHaze;
           contactShadowGroup.visible = prevContacts;
 
           aoPass.uniforms.cameraNear.value = camera.near;
@@ -1018,11 +1056,18 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             }
           }
 
-          if (hasWaterObjects && !videoExportBackup && !isExportingPng) {
+          if ((hasWaterObjects || hasNatureObjects) && !videoExportBackup && !isExportingPng) {
             const t = animateModeRef.current
               ? playheadTimeRef.current
               : (frameStartMs - waterStartMs) / 1000;
-            matLib.updateWater(t);
+            if (hasWaterObjects) {
+              matLib.updateWater(t);
+            }
+            if (hasNatureObjects) {
+              for (const obj of objectMap.values()) {
+                updateNatureWind(obj, t);
+              }
+            }
             if (!animateModeRef.current || isPlayingRef.current) {
               renderDirty = true;
             }
@@ -1092,8 +1137,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           } else if (item.type === 'glb' && item.assetId) {
             const asset = await getAsset(item.assetId);
             if (asset && asset.data instanceof ArrayBuffer) {
-              built = await buildGlbModelGroup(item, asset.data);
+              built = await buildGlbModelGroup(item, asset.data, renderer);
             }
+          } else if (item.type === 'tree') {
+            built = await buildRealisticTreeGroup(item, activeQuality);
+          } else if (item.type === 'nature') {
+            built = buildNatureClusterGroup(item, activeQuality);
           }
 
           if (disposed || !built) return;
@@ -1412,6 +1461,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         if (!preset.hdriKey) {
           scene.environment = envTarget.texture;
           scene.background = currentSkyTex;
+          horizonHaze.mesh.visible = false;
+          applyHorizonColor(new THREE.Color(preset.fogColor));
           return;
         }
         const hdriKey = preset.hdriKey;
@@ -1422,6 +1473,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             scene.background = cachedTex;
             scene.environment = cachedPmrem.texture;
             scene.environmentIntensity = preset.envIntensity;
+            horizonHaze.mesh.visible = true;
+            const sampled = sampleHdriHorizonColor(cachedTex, scene.backgroundIntensity || 1.0);
+            if (sampled) applyHorizonColor(sampled);
           }
           return;
         }
@@ -1436,6 +1490,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             scene.background = tex;
             scene.environment = target.texture;
             scene.environmentIntensity = getEnvironmentPreset(envId).envIntensity;
+            horizonHaze.mesh.visible = true;
+            const sampled = sampleHdriHorizonColor(tex, scene.backgroundIntensity || 1.0);
+            if (sampled) applyHorizonColor(sampled);
             requestRender();
           }
         });
@@ -1450,6 +1507,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const aliveIds = new Set<string>();
         const activeSet = new Set(selectedIdsRef.current);
         let sawWater = false;
+        let sawNature = false;
 
         if (!animateModeRef.current && !isGizmoDragging) {
           appliedOffsets.clear();
@@ -1458,6 +1516,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         for (const item of list) {
           aliveIds.add(item.id);
           if (item.material === 'water') sawWater = true;
+          if (item.type === 'tree' || item.type === 'nature') sawNature = true;
 
           // Lazily load real CC0 PBR textures ONLY for materials used in this scene
           const cc0Key = materialPresetToCC0Key(item.material ?? 'matte');
@@ -1520,6 +1579,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
 
         hasWaterObjects = sawWater;
+        hasNatureObjects = sawNature;
 
         if (animateModeRef.current) {
           clearInstancedBatches();
@@ -1635,7 +1695,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         currentSkyTex = nextSky;
         // Start with instant gradient sky fallback, then swap smoothly to Poly Haven 1K HDRI when loaded/cached
         scene.background = currentSkyTex;
-        scene.fog = new THREE.Fog(preset.fogColor, preset.fogNear, preset.fogFar);
+        scene.fog = new THREE.Fog(preset.fogColor, Math.min(preset.fogNear, 20), Math.min(preset.fogFar, 96));
+        horizonHaze.mesh.visible = environmentRef.current !== 'studio';
+        applyHorizonColor(new THREE.Color(preset.fogColor));
 
         renderer.toneMappingExposure = preset.exposure;
         scene.environmentIntensity = preset.envIntensity;
@@ -1789,11 +1851,18 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           updateContactShadows();
           fitShadowCameraNow();
 
-          if (hasWaterObjects) {
+          if (hasWaterObjects || hasNatureObjects) {
             const t = animateModeRef.current
               ? playheadTimeRef.current
               : (performance.now() - waterStartMs) / 1000;
-            matLib.updateWater(t);
+            if (hasWaterObjects) {
+              matLib.updateWater(t);
+            }
+            if (hasNatureObjects) {
+              for (const obj of objectMap.values()) {
+                updateNatureWind(obj, t);
+              }
+            }
           }
 
           renderActiveFrame();
@@ -1858,10 +1927,21 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           exportRoot.name = 'ShapeBoxScene';
 
           for (const [id, obj] of objectMap.entries()) {
-            const clone = obj.clone(true);
-            clone.visible = true;
-            clone.name = id;
-            exportRoot.add(clone);
+            const lod = obj.userData?.lod as THREE.LOD | undefined;
+            if (lod && lod.levels.length > 0) {
+              const highDetail = lod.levels[0].object.clone(true);
+              highDetail.position.copy(obj.position);
+              highDetail.rotation.copy(obj.rotation);
+              highDetail.scale.copy(obj.scale);
+              highDetail.visible = true;
+              highDetail.name = id;
+              exportRoot.add(highDetail);
+            } else {
+              const clone = obj.clone(true);
+              clone.visible = true;
+              clone.name = id;
+              exportRoot.add(clone);
+            }
           }
 
           const exporter = new GLTFExporter();
@@ -2010,6 +2090,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         applyAnimationPose(timeSeconds, true, true);
         if (hasWaterObjects) {
           matLib.updateWater(timeSeconds);
+        }
+        if (hasNatureObjects) {
+          for (const obj of objectMap.values()) {
+            updateNatureWind(obj, timeSeconds);
+          }
         }
         renderActiveFrame();
         return renderer.domElement;
@@ -2423,6 +2508,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         groundMat.roughnessMap?.dispose();
         groundMat.bumpMap?.dispose();
         groundMat.dispose();
+        horizonHaze.mesh.geometry.dispose();
+        (horizonHaze.mesh.material as THREE.Material).dispose();
         floorGeo.dispose();
         floorMat.dispose();
         for (const decal of contactShadowPool) {

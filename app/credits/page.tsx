@@ -58,6 +58,30 @@ const OPEN_SOURCE_LIBRARIES = [
     purpose: 'Extruded English 3D text geometry.',
     url: 'https://opentype.js.org/',
   },
+  {
+    name: '@dgreenheck/ez-tree',
+    license: 'MIT License',
+    purpose: 'Procedural realistic trees with bark, leaf cards, and wind sway.',
+    url: 'https://github.com/dgreenheck/ez-tree',
+  },
+  {
+    name: 'Google Draco',
+    license: 'Apache 2.0',
+    purpose: 'Local offline decoding for Draco-compressed GLB geometry.',
+    url: 'https://github.com/google/draco',
+  },
+  {
+    name: 'meshoptimizer',
+    license: 'MIT License',
+    purpose: 'Local decoding for Meshopt-compressed GLB models.',
+    url: 'https://github.com/zeux/meshoptimizer',
+  },
+  {
+    name: 'Basis Universal (KTX2)',
+    license: 'Apache 2.0',
+    purpose: 'Local transcoding for KTX2 GPU-compressed GLB textures.',
+    url: 'https://github.com/BinomialLLC/basis_universal',
+  },
 ] as const;
 
 export default function CreditsPage() {

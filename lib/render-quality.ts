@@ -378,8 +378,8 @@ export function createAntiTilingTerrainMaterial(
 
   const refs: TerrainUniformRefs = {
     fogColor: { value: new THREE.Color(preset.fogColor) },
-    fadeStart: { value: 28.0 },
-    fadeEnd: { value: 120.0 },
+    fadeStart: { value: 22.0 },
+    fadeEnd: { value: 92.0 },
     macroScale: { value: preset.groundKind === 'concrete' ? 0.06 : 0.11 },
     macroStrength: { value: preset.groundKind === 'concrete' ? 0.05 : 0.17 },
   };
@@ -460,17 +460,68 @@ export function createAntiTilingTerrainMaterial(
         `,
       )
       .replace(
-        '#include <dithering_fragment>',
+        '#include <fog_fragment>',
         /* glsl */ `
-        #include <dithering_fragment>
+        #include <fog_fragment>
         float distR = length(vTerrainWorldPos.xz);
         float edgeFade = smoothstep(uTerrainFadeStart, uTerrainFadeEnd, distR);
         gl_FragColor.rgb = mix(gl_FragColor.rgb, uTerrainFogColor, edgeFade);
         `,
       );
   };
-  mat.customProgramCacheKey = () => `shapebox-terrain-v1-${preset.groundKind}`;
+  mat.customProgramCacheKey = () => `shapebox-terrain-v2-${preset.groundKind}`;
   return mat;
+}
+
+/**
+ * Soft atmospheric horizon band cylinder that wraps the far terrain edge and
+ * feathers vertically into the HDRI sky so the horizon never shows a crisp seam.
+ */
+export function createHorizonHazeBand(initialColorHex: string): {
+  mesh: THREE.Mesh;
+  colorUniform: { value: THREE.Color };
+} {
+  const colorUniform = { value: new THREE.Color(initialColorHex) };
+  const geo = new THREE.CylinderGeometry(128, 128, 38, 64, 1, true);
+  geo.translate(0, 12, 0);
+
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uHazeColor: colorUniform,
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uHazeColor;
+      varying vec2 vUv;
+      void main() {
+        // Dense mist around horizon (vUv.y ~ 0.14..0.28), feathers smoothly upward to sky
+        float bottomFill = smoothstep(0.0, 0.12, vUv.y);
+        float topFade = 1.0 - smoothstep(0.18, 0.72, vUv.y);
+        float alpha = mix(0.95, 0.0, smoothstep(0.18, 0.72, vUv.y)) * (0.68 + 0.32 * bottomFill);
+        if (vUv.y < 0.18) alpha = 0.96;
+        alpha *= topFade > 0.0 ? 1.0 : 0.0;
+        gl_FragColor = vec4(uHazeColor, clamp(alpha, 0.0, 1.0));
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+    side: THREE.BackSide,
+    transparent: true,
+    depthWrite: false,
+    fog: false,
+  });
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = '__horizon_haze_band';
+  mesh.renderOrder = -2;
+  mesh.frustumCulled = false;
+  return { mesh, colorUniform };
 }
 
 /**

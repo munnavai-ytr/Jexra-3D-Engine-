@@ -10,6 +10,7 @@
     "clean": "next clean"
   },
   "dependencies": {
+    "@dgreenheck/ez-tree": "^1.1.0",
     "@google/genai": "^2.4.0",
     "@hookform/resolvers": "^5.2.1",
     "@types/three": "^0.188.0",

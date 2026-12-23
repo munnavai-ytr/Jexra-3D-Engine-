@@ -477,3 +477,58 @@ export async function clearCC0Cache(): Promise<void> {
     // Ignore storage deletion errors
   }
 }
+
+/**
+ * Samples the average linear RGB color along the horizon band of an equirectangular HDRI
+ * so scene fog, terrain edge fade, and the sky blend seamlessly with no hard horizon line.
+ */
+export function sampleHdriHorizonColor(
+  tex: THREE.DataTexture,
+  intensity = 1.0,
+): THREE.Color | null {
+  const img = tex.image as { width?: number; height?: number; data?: ArrayLike<number> } | null;
+  if (!img || !img.width || !img.height || !img.data) return null;
+
+  const w = img.width;
+  const h = img.height;
+  const data = img.data;
+  const isHalf = tex.type === THREE.HalfFloatType;
+  const isFloat = tex.type === THREE.FloatType;
+  if (!isHalf && !isFloat) return null;
+
+  // Sample slightly above the mathematical equator (rows 0.50..0.56 with flipY=true)
+  const yStart = Math.max(0, Math.floor(h * 0.49));
+  const yEnd = Math.min(h - 1, Math.floor(h * 0.55));
+  const xStep = Math.max(1, Math.floor(w / 64));
+
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  let count = 0;
+
+  for (let y = yStart; y <= yEnd; y++) {
+    for (let x = 0; x < w; x += xStep) {
+      const idx = (y * w + x) * 4;
+      const rRaw = Number(data[idx] ?? 0);
+      const gRaw = Number(data[idx + 1] ?? 0);
+      const bRaw = Number(data[idx + 2] ?? 0);
+      const r = isHalf ? THREE.DataUtils.fromHalfFloat(rRaw) : rRaw;
+      const g = isHalf ? THREE.DataUtils.fromHalfFloat(gRaw) : gRaw;
+      const b = isHalf ? THREE.DataUtils.fromHalfFloat(bRaw) : bRaw;
+      if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) continue;
+      // Softly clamp extreme solar disk spikes so the horizon stays balanced
+      rSum += Math.min(r, 4.0);
+      gSum += Math.min(g, 4.0);
+      bSum += Math.min(b, 4.0);
+      count++;
+    }
+  }
+
+  if (count === 0) return null;
+  return new THREE.Color(
+    (rSum / count) * intensity,
+    (gSum / count) * intensity,
+    (bSum / count) * intensity,
+  );
+}
+

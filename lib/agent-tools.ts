@@ -1,8 +1,10 @@
 import {
   EnvironmentPresetId,
   MaterialPresetId,
+  NatureClusterKind,
   PrimitiveShapeType,
   SceneObject,
+  TreeSpeciesId,
   Vec3Tuple,
 } from '@/types/scene';
 import { ALLOWED_MATERIALS, isValidMaterial } from '@/lib/pbr-materials';
@@ -178,6 +180,58 @@ export const AGENT_FUNCTION_DECLARATIONS = [
         },
       },
       required: ['shapes'],
+    },
+  },
+  {
+    name: 'create_tree',
+    description:
+      'Create a realistic procedural tree using @dgreenheck/ez-tree with real bark texture, alpha-tested leaf cards, automatic 3-level LOD, and gentle wind sway. Always prefer create_tree over foliage/sphere blobs when placing trees in new scenes!',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        species: {
+          type: 'STRING',
+          enum: ['oak', 'pine', 'ash', 'aspen', 'bush'],
+          description: 'Tree species preset.',
+        },
+        position: {
+          type: 'ARRAY',
+          items: { type: 'NUMBER' },
+          minItems: 3,
+          maxItems: 3,
+          description: 'Ground position [x, 0, z]. y defaults to 0 so the trunk rests flush on the ground.',
+        },
+        seed: { type: 'NUMBER', description: 'Optional integer seed (1..99999) for variation.' },
+        size: { type: 'NUMBER', description: 'Height in meters (0.8..10). Default varies by species.' },
+        wind: { type: 'NUMBER', description: 'Gentle wind strength (0..1.2). Default 0.35.' },
+        color: { type: 'STRING', description: 'Optional #RRGGBB leaf tint.' },
+        name: { type: 'STRING' },
+        groupId: { type: 'STRING' },
+      },
+      required: ['species', 'position'],
+    },
+  },
+  {
+    name: 'add_nature',
+    description:
+      'Add GPU-instanced nature ground cover: grassTuft, bush, flowerPatch, or rockCluster. All instances rest on y=0 with gentle breeze sway on plants.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        kind: {
+          type: 'STRING',
+          enum: ['grassTuft', 'bush', 'flowerPatch', 'rockCluster'],
+        },
+        position: { type: 'ARRAY', items: { type: 'NUMBER' }, minItems: 3, maxItems: 3 },
+        count: { type: 'NUMBER', description: 'Number of instances (1..120).' },
+        spread: { type: 'NUMBER', description: 'Patch diameter in meters (0.6..12).' },
+        seed: { type: 'NUMBER', description: 'Variation seed.' },
+        color: { type: 'STRING', description: 'Optional #RRGGBB base tint.' },
+        wind: { type: 'NUMBER', description: 'Optional wind sway (0..1.2).' },
+        name: { type: 'STRING' },
+        groupId: { type: 'STRING' },
+      },
+      required: ['kind', 'position'],
     },
   },
   {
@@ -515,6 +569,10 @@ export function describeToolCall(name: string, args: Record<string, unknown>): s
       return `Set lighting: ${String(args.environment ?? 'day')}`;
     case 'add_3d_text':
       return `Add 3D text "${String(args.text ?? '').slice(0, 20)}"`;
+    case 'create_tree':
+      return `Plant ${String(args.species ?? 'oak')} tree`;
+    case 'add_nature':
+      return `Scatter ${String(args.kind ?? 'nature')}`;
     case 'place_uploaded_logo':
       return 'Place uploaded logo';
     case 'place_uploaded_glb':
@@ -1097,6 +1155,175 @@ export async function executeAgentTool(
         };
       }
 
+      case 'create_tree': {
+        const speciesRaw = String(args.species ?? 'oak').toLowerCase();
+        const allowedSpecies: TreeSpeciesId[] = ['oak', 'pine', 'ash', 'aspen', 'bush'];
+        const species: TreeSpeciesId = allowedSpecies.includes(speciesRaw as TreeSpeciesId)
+          ? (speciesRaw as TreeSpeciesId)
+          : 'oak';
+        const rawPos = Array.isArray(args.position) ? args.position : [0, 0, 0];
+        const x =
+          typeof rawPos[0] === 'number' && Number.isFinite(rawPos[0])
+            ? roundNum(Math.max(-MAX_COORD_XZ, Math.min(MAX_COORD_XZ, rawPos[0])), 3)
+            : 0;
+        const y =
+          typeof rawPos[1] === 'number' && Number.isFinite(rawPos[1])
+            ? roundNum(Math.max(MIN_COORD_Y, Math.min(MAX_COORD_Y, rawPos[1])), 3)
+            : 0;
+        const z =
+          typeof rawPos[2] === 'number' && Number.isFinite(rawPos[2])
+            ? roundNum(Math.max(-MAX_COORD_XZ, Math.min(MAX_COORD_XZ, rawPos[2])), 3)
+            : 0;
+        const defaultSize =
+          species === 'pine' ? 4.0 : species === 'bush' ? 1.35 : species === 'aspen' ? 3.5 : 3.3;
+        const size =
+          typeof args.size === 'number' && Number.isFinite(args.size)
+            ? roundNum(Math.max(0.8, Math.min(10, args.size)), 2)
+            : defaultSize;
+        const seed =
+          typeof args.seed === 'number' && Number.isFinite(args.seed)
+            ? Math.max(1, Math.min(99999, Math.round(Math.abs(args.seed))))
+            : Math.floor(Math.random() * 9000) + 10;
+        const wind =
+          typeof args.wind === 'number' && Number.isFinite(args.wind)
+            ? roundNum(Math.max(0, Math.min(1.2, args.wind)), 2)
+            : 0.35;
+        const color = normalizeColor(args.color) ?? '#FFFFFF';
+        const treeName =
+          sanitizeText(args.name, 36) ||
+          `${species.charAt(0).toUpperCase()}${species.slice(1)} Tree`;
+        const groupId = sanitizeGroupId(args.groupId);
+
+        const newTree: SceneObject = {
+          id: createId('tree'),
+          type: 'tree',
+          position: [x, y, z],
+          rotation: [0, roundNum(Math.random() * Math.PI * 2, 3), 0],
+          scale: [1, 1, 1],
+          color,
+          name: treeName,
+          ...(groupId ? { groupId } : {}),
+          treeSpecies: species,
+          treeSeed: seed,
+          treeSize: size,
+          treeWind: wind,
+          autoGrounded: true,
+        };
+
+        const current = ctx.getObjects();
+        ctx.applyObjectsAndAnimation([...current, newTree]);
+        ctx.createdObjectIdsInTask.add(newTree.id);
+        ctx.setSelectedId(newTree.id);
+        return {
+          ok: true,
+          toolName: name,
+          label: `Plant ${species} tree`,
+          mutated: true,
+          response: {
+            id: newTree.id,
+            species,
+            seed,
+            size,
+            wind,
+            position: newTree.position,
+          },
+        };
+      }
+
+      case 'add_nature': {
+        const kindRaw = String(args.kind ?? 'grassTuft');
+        const allowedKinds: NatureClusterKind[] = [
+          'grassTuft',
+          'bush',
+          'flowerPatch',
+          'rockCluster',
+        ];
+        if (!allowedKinds.includes(kindRaw as NatureClusterKind)) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: {
+              error: `Invalid nature kind "${kindRaw}". Use: ${allowedKinds.join(', ')}.`,
+            },
+          };
+        }
+        const kind = kindRaw as NatureClusterKind;
+        const rawPos = Array.isArray(args.position) ? args.position : [0, 0, 0];
+        const x =
+          typeof rawPos[0] === 'number' && Number.isFinite(rawPos[0])
+            ? roundNum(Math.max(-MAX_COORD_XZ, Math.min(MAX_COORD_XZ, rawPos[0])), 3)
+            : 0;
+        const z =
+          typeof rawPos[2] === 'number' && Number.isFinite(rawPos[2])
+            ? roundNum(Math.max(-MAX_COORD_XZ, Math.min(MAX_COORD_XZ, rawPos[2])), 3)
+            : 0;
+        const defaultCount =
+          kind === 'grassTuft' ? 36 : kind === 'flowerPatch' ? 22 : kind === 'bush' ? 6 : 7;
+        const defaultColor =
+          kind === 'grassTuft'
+            ? '#5c8f3e'
+            : kind === 'bush'
+              ? '#3f6e34'
+              : kind === 'flowerPatch'
+                ? '#f59e0b'
+                : '#7c828a';
+        const count =
+          typeof args.count === 'number' && Number.isFinite(args.count)
+            ? Math.max(1, Math.min(120, Math.round(args.count)))
+            : defaultCount;
+        const spread =
+          typeof args.spread === 'number' && Number.isFinite(args.spread)
+            ? roundNum(Math.max(0.6, Math.min(12, args.spread)), 2)
+            : 3.2;
+        const seed =
+          typeof args.seed === 'number' && Number.isFinite(args.seed)
+            ? Math.max(1, Math.min(99999, Math.round(Math.abs(args.seed))))
+            : Math.floor(Math.random() * 9000) + 10;
+        const wind =
+          typeof args.wind === 'number' && Number.isFinite(args.wind)
+            ? roundNum(Math.max(0, Math.min(1.2, args.wind)), 2)
+            : 0.35;
+        const color = normalizeColor(args.color) ?? defaultColor;
+        const labelName = sanitizeText(args.name, 36) || `${kind}`;
+        const groupId = sanitizeGroupId(args.groupId);
+
+        const cluster: SceneObject = {
+          id: createId('nature'),
+          type: 'nature',
+          position: [x, 0, z],
+          rotation: [0, 0, 0],
+          scale: [1, 1, 1],
+          color,
+          name: labelName,
+          ...(groupId ? { groupId } : {}),
+          natureKind: kind,
+          natureCount: count,
+          natureSpread: spread,
+          natureSeed: seed,
+          treeWind: wind,
+          autoGrounded: true,
+        };
+
+        const current = ctx.getObjects();
+        ctx.applyObjectsAndAnimation([...current, cluster]);
+        ctx.createdObjectIdsInTask.add(cluster.id);
+        ctx.setSelectedId(cluster.id);
+        return {
+          ok: true,
+          toolName: name,
+          label: `Scatter ${kind}`,
+          mutated: true,
+          response: {
+            id: cluster.id,
+            kind,
+            count,
+            spread,
+            position: cluster.position,
+          },
+        };
+      }
+
       case 'add_3d_text': {
         const text = sanitizeText(args.text, 48);
         const color = normalizeColor(args.color) ?? '#2563EB';
@@ -1226,7 +1453,7 @@ export async function executeAgentTool(
             label,
             response: {
               error:
-                'No matching uploaded GLB model found. Ask the user to upload a .glb file (max 20 MB) using Add → GLB.',
+                'No matching uploaded GLB model found. Ask the user to upload a .glb file (max 50 MB) using Add → GLB.',
               availableGlbs: assets
                 .filter((a) => a.kind === 'glb')
                 .map((a) => ({ assetId: a.id, name: a.name })),
@@ -1238,7 +1465,7 @@ export async function executeAgentTool(
         const pos =
           args.position !== undefined && typeof validatePos(args.position) !== 'string'
             ? (validatePos(args.position) as Vec3Tuple)
-            : ([fallback[0], 1.0, fallback[2]] as Vec3Tuple);
+            : ([fallback[0], 0, fallback[2]] as Vec3Tuple);
         const rot =
           args.rotation !== undefined && typeof validateRot(args.rotation) !== 'string'
             ? (validateRot(args.rotation) as Vec3Tuple)
@@ -1256,6 +1483,7 @@ export async function executeAgentTool(
           color: '#FFFFFF',
           name: sanitizeText(args.name, 40) ?? asset.name,
           assetId: asset.id,
+          autoGrounded: true,
         };
         ctx.createdObjectIdsInTask.add(obj.id);
         ctx.applyObjectsAndAnimation([...cloneSceneObjects(current), obj]);
