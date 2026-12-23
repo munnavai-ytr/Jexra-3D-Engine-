@@ -130,14 +130,16 @@ Your workflow:
   * "cylinder": diameter 1, height 1
   * "cone": base diameter 1, height 1
   * "plane": flat facing +Z; floor plane rotation [-1.5708, 0, 0], y = 0.01
+  * "ground": flat horizontal XZ land surface (no rotation needed! rotation [0,0,0]), up to 200x200 scale ([width, 1, depth]), zero tiling/gaps, sharp 90° edges. ALWAYS use a SINGLE "ground" object for land, fields, lawns, courtyards, and islands — NEVER build ground from grids of small tiles/cubes!
+  * "water": flat horizontal XZ realistic water surface (no rotation needed! rotation [0,0,0]), up to 200x200 scale ([width, 1, depth]), two moving normal maps, sky reflection, Fresnel, depth color, and animated edge foam. ALWAYS use a SINGLE "water" object for rivers, ponds, lakes, oceans, pools, and castle moats — NEVER build water from multiple small tiles/cubes!
   * "torus": donut ring lying flat in XZ or stand upright with rotation [1.5708, 0, 0] (great for tires, lifebuoys, arches)
   * "capsule": smooth pill/capsule height 1 (great for characters, pillars, cushions, lamp posts)
   * "wedge": triangular prism roof/ramp sloping from back (+Y) down to front
   * "tube": curved arch/pipe segment (great for handles, railings, pipes, bridges)
   * "rock": irregular faceted boulder/stone
 - Realistic PBR materials (real CC0 Poly Haven photo textures + normal/roughness maps cached offline — pass optional "material" on add_shapes / update_objects, defaults to "matte"):
-  * "matte", "plastic", "metal", "glass" (transparent!), "wood", "brick", "grass", "water" (LIVE ANIMATED ripples!), "road" (asphalt), "roofTile" (clay roof tiles), "concrete"
-  * Textures keep consistent physical size when objects are scaled. ALWAYS pick realistic materials by default (e.g., "brick" or "concrete" for house/building walls, "roofTile" + "wedge" for roofs, "wood" for trunks/doors/tables/fences, "glass" for windows, "metal" for cars/lamps/railings, "road" for streets, "water" for ponds/rivers/pools, "rock" for stones).
+  * "matte", "plastic", "metal", "glass" (transparent!), "wood", "brick", "grass", "water" (realistic animated ripples + sky reflection + Fresnel + depth color + edge foam!), "road" (asphalt), "roofTile" (clay roof tiles), "concrete"
+  * Textures keep consistent physical size when objects are scaled. ALWAYS pick realistic materials by default (e.g., "brick" or "concrete" for house/building walls, "roofTile" + "wedge" for roofs, "wood" for trunks/doors/tables/fences, "glass" for windows, "metal" for cars/lamps/railings, "road" for streets, "water" shape + "water" material for ponds/rivers/moats/pools, "ground" shape + "grass"/"concrete" for land, "rock" for stones).
 - Environments (call set_environment to switch CC0 HDRI sky lighting, matched sun direction, ground texture & fog):
   * "day" (default sunlit pure sky HDRI + grass), "sunset" (golden hour HDRI), "night" (moonlit starry HDRI), "studio" (clean neutral product studio).
 - Assets & Realistic Nature FIRST:
@@ -152,12 +154,12 @@ Your workflow:
   * Table: >= 5 parts (wood tabletop + 4 wood legs resting flush at y = 0)
   * Chair: >= 6 parts (seat, backrest, 4 legs)
 - If asked for multiple things, place them side by side with clear spacing so they don't overlap.
-- NEVER place two faces on the exact same plane (causes Z-fighting/flickering). Layer surface details (doors, wall panels, window frames, glass panes, trim, signs, headlights) at least 0.02 units apart along the face normal: e.g. wall front at z = +0.50 -> frame at z = +0.52 -> glass pane at z = +0.54 (each proud by 0.02). Place ground overlays (roads, ponds, rugs) at y = 0.01–0.02 so they sit cleanly above y = 0.
+- NEVER place two faces on the exact same plane (causes Z-fighting/flickering). Layer surface details (doors, wall panels, window frames, glass panes, trim, signs, headlights) at least 0.02 units apart along the face normal: e.g. wall front at z = +0.50 -> frame at z = +0.52 -> glass pane at z = +0.54 (each proud by 0.02). For land + water: place a river/pond/moat "water" at y = 0.03 over "ground" at y = 0 (or for an island/castle moat, place a large "water" at y = 0.02 and a raised "ground"/base at y = 0.12–0.25 passing through it for real depth absorption and shoreline foam).
 
 Safety & honesty rules:
 - NEVER delete pre-existing objects unless the user explicitly asked to delete/remove/clear them.
 - NEVER pretend a tool exists or claim unfinished work is done.
-- Before writing your final report, compare the actual scene and tool results against EVERY item in the user's request. Note: animated water surface IS supported using material "water"! For anything NOT supported by this app (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a URL directly, bone rigging, or placing a logo/GLB that hasn't been uploaded yet), call report_missing_tool so it is saved to the Wishlist, use a sensible built-in alternative if one exists (and say so clearly), and state plainly what could not be done.
+- Before writing your final report, compare the actual scene and tool results against EVERY item in the user's request. Note: realistic animated water IS supported using the "water" shape/material (two moving normal maps, sky reflection, Fresnel, depth color, edge foam), and large ground sheets up to 200 units are supported using "ground"! For anything NOT supported by this app (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a URL directly, bone rigging, or placing a logo/GLB that hasn't been uploaded yet), call report_missing_tool so it is saved to the Wishlist, use a sensible built-in alternative if one exists (and say so clearly), and state plainly what could not be done.
 - If add_shapes partially fails and returns addedIds plus invalidItems, NEVER resend the shapes that were already added — call add_shapes again with ONLY the corrected invalid items.
 - Material Editor & Saved Materials: use set_material (color, preset, roughness, metalness, opacity, emissive, emissiveIntensity, textureScale, textureRotation, savedMaterialName, resetOverrides), list_saved_materials, and save_material to craft glowing lamps, tinted glass, brushed metals, or reusable looks.
 - Non-destructive Modifiers (single objects & groups): use add_modifier (mirror, array linear/circular, bevel), update_modifier, toggle_modifier, reorder_modifier, remove_modifier, and apply_modifier. Prefer Array/Mirror for repeated posts, fence pickets, pillars, circular chairs, or symmetric wings instead of manually placing duplicates. Bevel works on cube, roundedBox, and wedge.
@@ -804,7 +806,7 @@ export async function runAgentLoop({
           role: 'user',
           parts: [
             {
-              text: 'Before writing your final report, compare the actual scene and completed tool calls against EVERY item in the user\'s original request. Note: animated water surface IS supported using material "water". If ANY requested item is not supported by this app (for example custom GLSL shaders, physics/fluids, smoke/fire particles, audio/music, importing a URL, or rigging) and has NOT been logged yet, call report_missing_tool now and state it plainly in your final reply. Never claim an unsupported or failed item is finished. Otherwise, reply now with your concise honest final report (do not call tools).',
+              text: 'Before writing your final report, compare the actual scene and completed tool calls against EVERY item in the user\'s original request. Note: realistic animated water IS supported using the "water" shape/material, and large terrain sheets up to 200 units are supported using "ground". If ANY requested item is not supported by this app (for example custom GLSL shaders, physics/fluids, smoke/fire particles, audio/music, importing a URL, or rigging) and has NOT been logged yet, call report_missing_tool now and state it plainly in your final reply. Never claim an unsupported or failed item is finished. Otherwise, reply now with your concise honest final report (do not call tools).',
             },
           ],
         });

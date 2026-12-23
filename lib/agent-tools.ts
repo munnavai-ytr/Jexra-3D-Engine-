@@ -107,6 +107,8 @@ const ALLOWED_SHAPES: readonly PrimitiveShapeType[] = [
   'wedge',
   'tube',
   'rock',
+  'ground',
+  'water',
 ];
 const ALLOWED_PRESETS: readonly AnimationPresetId[] = [
   'spin',
@@ -120,7 +122,9 @@ const ALLOWED_CAMERA_PRESETS: readonly CameraPresetId[] = ['orbit', 'zoomIn'];
 
 const MIN_SCALE = 0.05;
 const MAX_SCALE = 20;
+const MAX_LARGE_SURFACE_SCALE = 200;
 const MAX_COORD_XZ = 50;
+const MAX_LARGE_SURFACE_COORD_XZ = 120;
 const MIN_COORD_Y = -5;
 const MAX_COORD_Y = 50;
 const MAX_ROT_ABS = Math.PI * 16;
@@ -193,7 +197,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'add_shapes',
     description:
-      'Add 1 to 30 primitive 3D shapes (cube, sphere, cylinder, cone, plane, roundedBox, torus, capsule, wedge, tube, rock). Every shape must include type, position, rotation, scale, color (#RRGGBB), name, and groupId. Optionally set material (matte, plastic, metal, glass, wood, brick, grass, water, road, roofTile, concrete). NEVER add foliage/sphere blobs for trees — always use create_tree or add_nature! Ground is y=0.',
+      'Add 1 to 30 primitive 3D shapes (cube, sphere, cylinder, cone, plane, roundedBox, torus, capsule, wedge, tube, rock, ground, water). Use a SINGLE "ground" object for land/fields/islands (up to 200x200 scale, zero tiling/gaps, sharp 90° edges) and a SINGLE "water" object for rivers/ponds/lakes/oceans/moats (up to 200x200 scale, two moving normal maps, sky reflection, Fresnel, depth color, edge foam). Every shape must include type, position, rotation, scale, color (#RRGGBB), name, and groupId. Optionally set material (matte, plastic, metal, glass, wood, brick, grass, water, road, roofTile, concrete). NEVER add foliage/sphere blobs for trees — always use create_tree or add_nature! Ground is y=0.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -216,6 +220,8 @@ export const AGENT_FUNCTION_DECLARATIONS = [
                   'wedge',
                   'tube',
                   'rock',
+                  'ground',
+                  'water',
                 ],
               },
               position: { type: 'ARRAY', items: { type: 'NUMBER' }, minItems: 3, maxItems: 3 },
@@ -226,7 +232,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
                 type: 'STRING',
                 enum: [...ALLOWED_MATERIALS],
                 description:
-                  'Optional surface material preset. Defaults to matte if omitted. Use water for animated ripples.',
+                  'Optional surface material preset. Defaults to matte if omitted. Use water for realistic animated water with reflection, Fresnel, depth color & edge foam.',
               },
               name: { type: 'STRING' },
               groupId: { type: 'STRING' },
@@ -852,7 +858,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'report_missing_tool',
     description:
-      'Log a missing app capability to the Wishlist page whenever the user asks for something no tool supports (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a web URL directly, skeletal rigging, or un-uploaded logos/GLB files). Note: animated water surface IS supported via the "water" material preset. Never pretend an unsupported feature was done.',
+      'Log a missing app capability to the Wishlist page whenever the user asks for something no tool supports (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a web URL directly, skeletal rigging, or un-uploaded logos/GLB files). Note: realistic animated water IS supported via the "water" shape/material (two moving normal maps, sky reflection, Fresnel, depth color, edge foam), and large terrain sheets up to 200 units are supported via "ground". Never pretend an unsupported feature was done.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -881,15 +887,20 @@ function isFiniteVec3(value: unknown): value is Vec3Tuple {
   );
 }
 
-function validatePos(value: unknown): Vec3Tuple | string {
+function isLargeSurfaceType(type: unknown): boolean {
+  return type === 'ground' || type === 'water';
+}
+
+function validatePos(value: unknown, shapeType?: unknown): Vec3Tuple | string {
   if (!isFiniteVec3(value)) return 'position must be 3 finite numbers';
+  const maxXZ = isLargeSurfaceType(shapeType) ? MAX_LARGE_SURFACE_COORD_XZ : MAX_COORD_XZ;
   if (
-    Math.abs(value[0]) > MAX_COORD_XZ ||
+    Math.abs(value[0]) > maxXZ ||
     value[1] < MIN_COORD_Y ||
     value[1] > MAX_COORD_Y ||
-    Math.abs(value[2]) > MAX_COORD_XZ
+    Math.abs(value[2]) > maxXZ
   ) {
-    return 'position outside limits (X/Z -50..50, Y -5..50)';
+    return `position outside limits (X/Z -${maxXZ}..${maxXZ}, Y -5..50)`;
   }
   return roundVec3(value, 3);
 }
@@ -906,17 +917,18 @@ function validateRot(value: unknown): Vec3Tuple | string {
   return roundVec3(value, 4);
 }
 
-function validateScale(value: unknown): Vec3Tuple | string {
+function validateScale(value: unknown, shapeType?: unknown): Vec3Tuple | string {
   if (!isFiniteVec3(value)) return 'scale must be 3 finite numbers';
+  const maxS = isLargeSurfaceType(shapeType) ? MAX_LARGE_SURFACE_SCALE : MAX_SCALE;
   if (
     value[0] < MIN_SCALE ||
-    value[0] > MAX_SCALE ||
+    value[0] > maxS ||
     value[1] < MIN_SCALE ||
-    value[1] > MAX_SCALE ||
+    value[1] > maxS ||
     value[2] < MIN_SCALE ||
-    value[2] > MAX_SCALE
+    value[2] > maxS
   ) {
-    return `scale must be between ${MIN_SCALE} and ${MAX_SCALE}`;
+    return `scale must be between ${MIN_SCALE} and ${maxS}`;
   }
   return roundVec3(value, 3);
 }
@@ -1139,11 +1151,11 @@ export async function executeAgentTool(
           if (typeof type !== 'string' || !ALLOWED_SHAPES.includes(type as PrimitiveShapeType)) {
             shapeIssues.push(`invalid type "${String(type)}"`);
           }
-          const pos = validatePos(item.position);
+          const pos = validatePos(item.position, type);
           if (typeof pos === 'string') shapeIssues.push(pos);
           const rot = validateRot(item.rotation);
           if (typeof rot === 'string') shapeIssues.push(rot);
-          const sc = validateScale(item.scale);
+          const sc = validateScale(item.scale, type);
           if (typeof sc === 'string') shapeIssues.push(sc);
           const color = normalizeColor(item.color);
           if (!color) shapeIssues.push(`invalid color "${String(item.color ?? '')}" (use #RRGGBB)`);
@@ -1264,7 +1276,7 @@ export async function executeAgentTool(
           }
           const target = map.get(patch.id)!;
           if (patch.position !== undefined) {
-            const p = validatePos(patch.position);
+            const p = validatePos(patch.position, target.type);
             if (typeof p === 'string') {
               issues.push(`updates[${i}]: ${p}`);
               continue;
@@ -1280,7 +1292,7 @@ export async function executeAgentTool(
             target.rotation = r;
           }
           if (patch.scale !== undefined) {
-            const s = validateScale(patch.scale);
+            const s = validateScale(patch.scale, target.type);
             if (typeof s === 'string') {
               issues.push(`updates[${i}]: ${s}`);
               continue;

@@ -30,6 +30,8 @@ export const PRIMITIVE_SHAPE_TYPES: readonly PrimitiveShapeType[] = [
   'foliage',
   'rock',
   'plane',
+  'ground',
+  'water',
 ] as const;
 
 export const SHAPE_LABELS: Record<SceneObjectType, string> = {
@@ -45,6 +47,8 @@ export const SHAPE_LABELS: Record<SceneObjectType, string> = {
   foliage: 'Foliage',
   rock: 'Rock',
   plane: 'Plane',
+  ground: 'Ground',
+  water: 'Water',
   text: '3D Text',
   svg: 'SVG Logo',
   image: 'Image',
@@ -72,7 +76,9 @@ export function isPrimitiveType(type: SceneObjectType): type is PrimitiveShapeTy
     type === 'tube' ||
     type === 'foliage' ||
     type === 'rock' ||
-    type === 'plane'
+    type === 'plane' ||
+    type === 'ground' ||
+    type === 'water'
   );
 }
 
@@ -99,6 +105,8 @@ export function roundVec3(vec: Vec3Tuple, precision = 3): Vec3Tuple {
 
 export function defaultYForType(type: SceneObjectType): number {
   if (type === 'plane') return 0.01;
+  if (type === 'ground') return 0.0;
+  if (type === 'water') return 0.03;
   if (type === 'tree' || type === 'nature') return 0;
   return 0.5;
 }
@@ -147,16 +155,36 @@ export function createSceneObject(
   existing: SceneObject[],
   color = '#2563EB',
 ): SceneObject {
-  const position = findNextSpawnPosition(type, existing);
+  const position =
+    type === 'ground'
+      ? ([0, 0, 0] as Vec3Tuple)
+      : type === 'water'
+        ? ([0, 0.03, 0] as Vec3Tuple)
+        : findNextSpawnPosition(type, existing);
   const rotation: Vec3Tuple = type === 'plane' ? [-Math.PI / 2, 0, 0] : [0, 0, 0];
+  const scale: Vec3Tuple =
+    type === 'ground'
+      ? [40, 1, 40]
+      : type === 'water'
+        ? [20, 1, 20]
+        : type === 'plane'
+          ? [2, 2, 1]
+          : [1, 1, 1];
+  const resolvedColor =
+    type === 'ground' ? '#6B8E4E' : type === 'water' ? '#0EA5E9' : color;
+  const material =
+    type === 'ground' ? 'grass' : type === 'water' ? 'water' : undefined;
 
   return {
     id: createId(type),
     type,
     position,
     rotation: roundVec3(rotation, 4),
-    scale: type === 'plane' ? [2, 2, 1] : [1, 1, 1],
-    color,
+    scale,
+    color: resolvedColor,
+    ...(material ? { material } : {}),
+    ...(type === 'ground' ? { name: 'Ground' } : {}),
+    ...(type === 'water' ? { name: 'Water' } : {}),
   };
 }
 

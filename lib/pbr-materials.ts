@@ -1071,13 +1071,25 @@ export function applyConsistentWorldUvs(
   ];
   const invTile = 1 / Math.max(0.2, tileMeters);
 
-  // Planar shapes: scale UV directly in local X/Y meters
+  // Planar shapes: scale UV directly in local meters
   if (type === 'plane') {
     for (let i = 0; i < pos.count; i++) {
       uv.setXY(
         i,
         (pos.getX(i) + 0.5) * sx * invTile,
         (pos.getY(i) + 0.5) * sy * invTile,
+      );
+    }
+    uv.needsUpdate = true;
+    return;
+  }
+
+  if (type === 'ground' || type === 'water') {
+    for (let i = 0; i < pos.count; i++) {
+      uv.setXY(
+        i,
+        (pos.getX(i) + 0.5) * sx * invTile,
+        (pos.getZ(i) + 0.5) * sz * invTile,
       );
     }
     uv.needsUpdate = true;

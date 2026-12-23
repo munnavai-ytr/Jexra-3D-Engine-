@@ -45,6 +45,11 @@ const CATEGORY_TABS: readonly { id: AddCategory; label: string }[] = [
 // Exclude legacy 'foliage' blob shape — real ez-tree models live under Nature.
 const ADDABLE_SHAPES = PRIMITIVE_SHAPE_TYPES.filter((t) => t !== 'foliage');
 
+const SHAPE_SEARCH_KEYWORDS: Partial<Record<PrimitiveShapeType, string>> = {
+  ground: 'land terrain grass field floor soil yard island',
+  water: 'river lake ocean sea pond pool moat waves foam',
+};
+
 export function AddSheet({
   open,
   onClose,
@@ -66,7 +71,11 @@ export function AddSheet({
   const shapeItems = useMemo(
     () =>
       ADDABLE_SHAPES.filter((type) =>
-        q ? SHAPE_LABELS[type].toLowerCase().includes(q) || type.toLowerCase().includes(q) : true,
+        q
+          ? `${SHAPE_LABELS[type]} ${type} ${SHAPE_SEARCH_KEYWORDS[type] ?? ''}`
+              .toLowerCase()
+              .includes(q)
+          : true,
       ),
     [q],
   );

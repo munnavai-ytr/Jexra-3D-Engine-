@@ -63,6 +63,8 @@ export function computeCoplanarOffsets(
 
   for (const item of items) {
     if (excludeIds?.has(item.id)) continue;
+    // Never auto-shift explicit ground/water surfaces so land, rivers, and moats stay flush with zero gaps
+    if (item.type === 'ground' || item.type === 'water') continue;
     const obj = objectMap.get(item.id);
     if (!obj || !obj.visible) continue;
     obj.updateMatrixWorld(true);
@@ -482,8 +484,8 @@ export function createHorizonHazeBand(initialColorHex: string): {
   colorUniform: { value: THREE.Color };
 } {
   const colorUniform = { value: new THREE.Color(initialColorHex) };
-  const geo = new THREE.CylinderGeometry(128, 128, 38, 64, 1, true);
-  geo.translate(0, 12, 0);
+  const geo = new THREE.CylinderGeometry(250, 250, 56, 64, 1, true);
+  geo.translate(0, 18, 0);
 
   const mat = new THREE.ShaderMaterial({
     uniforms: {
@@ -569,5 +571,92 @@ export function applyGrassPatchBlend(mat: THREE.MeshStandardMaterial): void {
       );
   };
   mat.customProgramCacheKey = () => 'shapebox-grass-blend-v1';
+  mat.needsUpdate = true;
+}
+
+/**
+ * Applies seamless dual-scale world-space anti-tiling and subtle macro color variation
+ * to large single "ground" objects (up to 200x200 units) while keeping crisp 90° edges,
+ * solid opacity, and zero gaps.
+ */
+export function applyGroundAntiTiling(
+  mat: THREE.MeshStandardMaterial,
+  tileMeters = 2.0,
+): void {
+  const safeTile = Math.max(0.4, tileMeters);
+  const scaleA = 1 / safeTile;
+  const scaleB = 0.41 / safeTile;
+  mat.transparent = false;
+  mat.depthWrite = true;
+  mat.polygonOffset = true;
+  mat.polygonOffsetFactor = -1;
+  mat.polygonOffsetUnits = -1;
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uGndScaleA = { value: scaleA };
+    shader.uniforms.uGndScaleB = { value: scaleB };
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying vec3 vGndWorldPos;
+        `,
+      )
+      .replace(
+        '#include <worldpos_vertex>',
+        /* glsl */ `
+        #include <worldpos_vertex>
+        vGndWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+        `,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying vec3 vGndWorldPos;
+        uniform float uGndScaleA;
+        uniform float uGndScaleB;
+
+        float gndHash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+
+        float gndNoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(gndHash(i + vec2(0.0, 0.0)), gndHash(i + vec2(1.0, 0.0)), u.x),
+            mix(gndHash(i + vec2(0.0, 1.0)), gndHash(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+        `,
+      )
+      .replace(
+        '#include <map_fragment>',
+        /* glsl */ `
+        #ifdef USE_MAP
+          vec2 gUvA = vGndWorldPos.xz * uGndScaleA;
+          mat2 gRot = mat2(0.809, -0.587, 0.587, 0.809);
+          vec2 gUvB = gRot * (vGndWorldPos.xz * uGndScaleB) + vec2(17.3, 9.1);
+          float gBlend = gndNoise(vGndWorldPos.xz * 0.075);
+          vec4 gA = texture2D(map, gUvA);
+          vec4 gB = texture2D(map, gUvB);
+          vec4 sampledDiffuseColor = mix(gA, gB, 0.32 + gBlend * 0.36);
+
+          float gm1 = gndNoise(vGndWorldPos.xz * 0.09);
+          float gm2 = gndNoise(vGndWorldPos.xz * 0.23 + vec2(5.1, 11.4));
+          float gMacro = (gm1 * 0.65 + gm2 * 0.35 - 0.5) * 2.0;
+          sampledDiffuseColor.rgb *= (1.0 + gMacro * 0.14);
+          diffuseColor *= sampledDiffuseColor;
+        #endif
+        `,
+      );
+  };
+  mat.customProgramCacheKey = () => `shapebox-ground-obj-v1-${safeTile.toFixed(2)}`;
   mat.needsUpdate = true;
 }

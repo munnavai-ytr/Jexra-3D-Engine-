@@ -158,5 +158,18 @@ export function createProceduralGeometry(
       return createRockGeometry(quality);
     case 'plane':
       return new THREE.PlaneGeometry(1, 1);
+    case 'ground': {
+      // Sharp-cornered flat rectangular ground surface lying in XZ plane (+Y normal), zero rounding or gaps
+      const geo = new THREE.PlaneGeometry(1, 1, 1, 1);
+      geo.rotateX(-Math.PI / 2);
+      return geo;
+    }
+    case 'water': {
+      // Sharp-cornered flat water surface lying in XZ plane (+Y normal); subdivided on Med/High for gentle vertex waves
+      const segs = quality === 'low' ? 1 : quality === 'medium' ? 24 : 40;
+      const geo = new THREE.PlaneGeometry(1, 1, segs, segs);
+      geo.rotateX(-Math.PI / 2);
+      return geo;
+    }
   }
 }

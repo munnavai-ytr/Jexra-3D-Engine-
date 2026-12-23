@@ -366,6 +366,12 @@ export function convertObjectToEditableMesh(
   const type = obj.type as PrimitiveShapeType;
   if (type === 'cube') return buildCleanCubeMesh();
   if (type === 'plane') return buildCleanPlaneMesh();
+  if (type === 'ground' || type === 'water') {
+    return {
+      positions: [-0.5, 0, -0.5, 0.5, 0, -0.5, 0.5, 0, 0.5, -0.5, 0, 0.5],
+      faces: [[0, 3, 2, 1]],
+    };
+  }
   if (type === 'wedge') return buildCleanWedgeMesh();
   if (type === 'cylinder') return buildCleanCylinderMesh(12);
   if (type === 'cone') return buildCleanConeMesh(12);

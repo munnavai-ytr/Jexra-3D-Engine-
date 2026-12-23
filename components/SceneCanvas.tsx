@@ -81,12 +81,22 @@ import {
 import {
   TerrainUniformRefs,
   applyGrassPatchBlend,
+  applyGroundAntiTiling,
   computeCoplanarOffsets,
   createAntiTilingTerrainMaterial,
   createHorizonHazeBand,
   createSoftContactShadowTexture,
   fitShadowCameraToBounds,
 } from '@/lib/render-quality';
+import {
+  WaterMaterialHandle,
+  WaterNormalSet,
+  WaterSharedUniforms,
+  createRealisticWaterMaterial,
+  createWaterGlbFallbackMaterial,
+  createWaterNormalSet,
+  getWaterSkyColorsForEnv,
+} from '@/lib/water-shader';
 import {
   buildBanglaTextSignGroup,
   buildEnglishTextGroup,
@@ -263,16 +273,25 @@ function createPrimitiveMesh(
   matLib: MaterialLibrary,
   quality: QualityLevel,
   groupModifiers?: GroupModifiersMap,
+  waterCreate?: (item: SceneObject) => WaterMaterialHandle,
 ): THREE.Mesh {
   const matPreset: MaterialPresetId = item.material ?? 'matte';
   const ov = item.materialOverride;
+  const isWaterSurface = item.type === 'water' || matPreset === 'water';
+  const isGroundSurface = item.type === 'ground';
   const activeBevel = getActiveBevelModifier(getCombinedModifiersForItem(item, groupModifiers));
   const geo = item.editableMesh
     ? buildGeometryFromEditableMesh(item.editableMesh)
     : activeBevel && (item.type === 'cube' || item.type === 'roundedBox' || item.type === 'wedge')
       ? createBeveledGeometry(item.type, activeBevel, quality)
       : createProceduralGeometry(item.type as PrimitiveShapeType, quality);
-  if (!item.editableMesh && (TEXTURED_MATERIALS.has(matPreset) || Boolean(ov?.textureAssetId))) {
+
+  if (
+    !item.editableMesh &&
+    !isWaterSurface &&
+    !isGroundSurface &&
+    (TEXTURED_MATERIALS.has(matPreset) || Boolean(ov?.textureAssetId))
+  ) {
     applyConsistentWorldUvs(
       geo,
       item.type as PrimitiveShapeType,
@@ -280,32 +299,58 @@ function createPrimitiveMesh(
       getMaterialTileSize(matPreset),
     );
   }
-  const hasOpacityOverride = typeof ov?.opacity === 'number' && ov.opacity < 0.99;
-  const side =
-    item.type === 'plane' || matPreset === 'water' || matPreset === 'glass' || hasOpacityOverride
-      ? THREE.DoubleSide
-      : THREE.FrontSide;
-  const isLargeGrassPatch =
-    item.type === 'plane' &&
-    matPreset === 'grass' &&
-    Math.max(Math.abs(item.scale[0]), Math.abs(item.scale[1])) >= 3.5;
-  const mat = matLib.createMaterial(matPreset, item.color, side, quality, {
-    grassPatchBlend: isLargeGrassPatch,
-    configurePatchBlend: applyGrassPatchBlend,
-    override: ov,
-  });
+
+  let mat: THREE.Material;
+  let isTransparent = false;
+  if (isWaterSurface && waterCreate) {
+    const handle = waterCreate(item);
+    mat = handle.material;
+    isTransparent = true;
+  } else {
+    const hasOpacityOverride = typeof ov?.opacity === 'number' && ov.opacity < 0.99;
+    const side =
+      item.type === 'plane' ||
+      isGroundSurface ||
+      matPreset === 'water' ||
+      matPreset === 'glass' ||
+      hasOpacityOverride
+        ? THREE.DoubleSide
+        : THREE.FrontSide;
+    const isLargeGrassPatch =
+      item.type === 'plane' &&
+      matPreset === 'grass' &&
+      Math.max(Math.abs(item.scale[0]), Math.abs(item.scale[1])) >= 3.5;
+    const stdMat = matLib.createMaterial(matPreset, item.color, side, quality, {
+      grassPatchBlend: isLargeGrassPatch,
+      configurePatchBlend: applyGrassPatchBlend,
+      override: ov,
+    });
+    if (isGroundSurface) {
+      applyGroundAntiTiling(stdMat, getMaterialTileSize(matPreset));
+    }
+    mat = stdMat;
+    isTransparent =
+      !isGroundSurface &&
+      (matPreset === 'glass' || matPreset === 'water' || isLargeGrassPatch || hasOpacityOverride);
+  }
 
   const mesh = new THREE.Mesh(geo, mat);
   mesh.userData.colorable = true;
   mesh.userData.matPreset = matPreset;
-  const isTransparent =
-    matPreset === 'glass' || matPreset === 'water' || isLargeGrassPatch || hasOpacityOverride;
   mesh.userData.isTransparent = isTransparent;
+  mesh.userData.isWaterShader = Boolean(isWaterSurface && waterCreate);
 
-  // Explicit renderOrder guarantees glass, water & translucent overrides sort cleanly over solids
+  const hasOpacityOverride = typeof ov?.opacity === 'number' && ov.opacity < 0.99;
+  const isLargeGrassPatch =
+    item.type === 'plane' &&
+    matPreset === 'grass' &&
+    Math.max(Math.abs(item.scale[0]), Math.abs(item.scale[1])) >= 3.5;
+
+  // Explicit renderOrder guarantees ground (-2), contact decals (0), water (10) & glass (20) sort cleanly
   if (matPreset === 'glass') mesh.renderOrder = 20;
-  else if (hasOpacityOverride) mesh.renderOrder = 18;
-  else if (matPreset === 'water') mesh.renderOrder = 10;
+  else if (isWaterSurface) mesh.renderOrder = 10;
+  else if (hasOpacityOverride && !isGroundSurface) mesh.renderOrder = 18;
+  else if (isGroundSurface) mesh.renderOrder = -2;
   else if (isLargeGrassPatch) mesh.renderOrder = 1;
   else if (item.type === 'plane' && matPreset === 'road') mesh.renderOrder = 2;
   else if (item.type === 'plane') mesh.renderOrder = 2;
@@ -313,10 +358,14 @@ function createPrimitiveMesh(
 
   const castsShadow =
     item.type !== 'plane' &&
+    !isGroundSurface &&
+    !isWaterSurface &&
     matPreset !== 'glass' &&
-    matPreset !== 'water' &&
     (ov?.opacity ?? 1) >= 0.55;
   tagObjectSubtree(mesh, item.id, castsShadow);
+  if (isWaterSurface && waterCreate) {
+    mesh.receiveShadow = false;
+  }
   return mesh;
 }
 
@@ -328,16 +377,23 @@ function getBuildSignature(
 ): string {
   if (isPrimitiveType(item.type)) {
     const matPreset: MaterialPresetId = item.material ?? 'matte';
-    const ovKey = serializeMaterialOverrideKey(item.materialOverride);
+    const isWaterSurface = item.type === 'water' || matPreset === 'water';
+    const isGroundSurface = item.type === 'ground';
     const bevel = getActiveBevelModifier(getCombinedModifiersForItem(item, groupModifiers));
     const bevelKey = bevel ? `b:${bevel.radius}:${bevel.segments}` : '';
-    const scaleKey =
-      TEXTURED_MATERIALS.has(matPreset) || item.materialOverride?.textureAssetId
-        ? `${Math.round(item.scale[0] * 10)}_${Math.round(item.scale[1] * 10)}_${Math.round(item.scale[2] * 10)}`
-        : '';
     const meshKey = item.editableMesh
       ? `em:${serializeEditableMeshSignature(item.editableMesh)}`
       : '';
+    if (isWaterSurface) {
+      // Water color, opacity, ripple scale & rotation update live on shader uniforms without recompiling
+      return `water:${item.type}:${quality}:${meshKey}`;
+    }
+    const ovKey = serializeMaterialOverrideKey(item.materialOverride);
+    const scaleKey =
+      !isGroundSurface &&
+      (TEXTURED_MATERIALS.has(matPreset) || item.materialOverride?.textureAssetId)
+        ? `${Math.round(item.scale[0] * 10)}_${Math.round(item.scale[1] * 10)}_${Math.round(item.scale[2] * 10)}`
+        : '';
     return `prim:${item.type}:${matPreset}:${item.color.trim().toLowerCase()}:${quality}:${scaleKey}:${ovKey}:${customTexLoaded ? '1' : '0'}:${bevelKey}:${meshKey}`;
   }
   if (item.type === 'text') {
@@ -590,7 +646,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       const width = container.clientWidth || window.innerWidth;
       const height = container.clientHeight || window.innerHeight;
 
-      const camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 140);
+      const camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 480);
       camera.position.copy(DEFAULT_CAM_POS);
 
       const getTargetPixelRatio = (q: QualityLevel): number => {
@@ -649,6 +705,89 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       const hdriEnvTargets = new Map<CC0HdriKey, THREE.WebGLRenderTarget>();
       scene.environment = envTarget.texture;
       scene.environmentIntensity = initialEnv.envIntensity;
+
+      // Realistic dual-normal water shader shared state & optional depth pre-pass target
+      let waterNormalSet: WaterNormalSet = createWaterNormalSet(activeQuality, maxAnisotropy);
+      const waterHandles = new Map<string, WaterMaterialHandle>();
+      let activeWaterEnvTex: THREE.Texture | null = null;
+      let waterDepthTarget: THREE.WebGLRenderTarget | null = null;
+      const initWaterSky = getWaterSkyColorsForEnv(initialEnv);
+      const waterSharedUniforms: WaterSharedUniforms = {
+        uTime: { value: 0 },
+        uNormalMapA: { value: waterNormalSet.normalA },
+        uNormalMapB: { value: waterNormalSet.normalB },
+        uSkyZenith: { value: initWaterSky.zenith },
+        uSkyHorizon: { value: initWaterSky.horizon },
+        uSunDir: { value: new THREE.Vector3(...initialEnv.sunPosition).normalize() },
+        uSunColor: { value: new THREE.Color(initialEnv.sunColor) },
+        uSunIntensity: { value: initWaterSky.sunIntensity },
+        uFogColor: { value: new THREE.Color(initialEnv.fogColor) },
+        uFogNear: { value: Math.min(initialEnv.fogNear, 28) },
+        uFogFar: { value: Math.max(initialEnv.fogFar, 138) },
+        uDepthTex: { value: null },
+        uUseDepthTex: { value: 0 },
+        uResolution: { value: new THREE.Vector2(Math.max(1, width), Math.max(1, height)) },
+        uCameraNear: { value: camera.near },
+        uCameraFar: { value: camera.far },
+        uEnvMap: { value: null },
+        uUseEnvMap: { value: 0 },
+      };
+
+      const ensureWaterDepthTarget = (w: number, h: number): THREE.WebGLRenderTarget | null => {
+        if (isSoftwareGl || activeQuality === 'low') return null;
+        const scale = activeQuality === 'high' ? 1.0 : 0.6;
+        const dw = Math.max(1, Math.round(w * scale));
+        const dh = Math.max(1, Math.round(h * scale));
+        if (!waterDepthTarget || waterDepthTarget.width !== dw || waterDepthTarget.height !== dh) {
+          waterDepthTarget?.depthTexture?.dispose();
+          waterDepthTarget?.dispose();
+          const dt = new THREE.DepthTexture(dw, dh);
+          dt.format = THREE.DepthFormat;
+          dt.type = THREE.UnsignedIntType;
+          dt.minFilter = THREE.NearestFilter;
+          dt.magFilter = THREE.NearestFilter;
+          waterDepthTarget = new THREE.WebGLRenderTarget(dw, dh, {
+            minFilter: THREE.NearestFilter,
+            magFilter: THREE.NearestFilter,
+            depthBuffer: true,
+            stencilBuffer: false,
+          });
+          waterDepthTarget.depthTexture = dt;
+        }
+        return waterDepthTarget;
+      };
+
+      const disposeWaterDepthTarget = () => {
+        if (waterDepthTarget) {
+          waterDepthTarget.depthTexture?.dispose();
+          waterDepthTarget.dispose();
+          waterDepthTarget = null;
+        }
+        waterSharedUniforms.uDepthTex.value = null;
+        waterSharedUniforms.uUseDepthTex.value = 0;
+      };
+
+      const syncWaterEnvUniforms = () => {
+        const preset = getEnvironmentPreset(environmentRef.current);
+        const sky = getWaterSkyColorsForEnv(preset);
+        waterSharedUniforms.uSkyZenith.value.copy(sky.zenith);
+        if (scene.fog instanceof THREE.Fog) {
+          waterSharedUniforms.uSkyHorizon.value.copy(scene.fog.color);
+          waterSharedUniforms.uFogColor.value.copy(scene.fog.color);
+          waterSharedUniforms.uFogNear.value = scene.fog.near;
+          waterSharedUniforms.uFogFar.value = scene.fog.far;
+        } else {
+          waterSharedUniforms.uSkyHorizon.value.copy(sky.horizon);
+          waterSharedUniforms.uFogColor.value.set(preset.fogColor);
+          waterSharedUniforms.uFogNear.value = Math.min(preset.fogNear, 28);
+          waterSharedUniforms.uFogFar.value = Math.max(preset.fogFar, 138);
+        }
+        waterSharedUniforms.uSunDir.value.set(...preset.sunPosition).normalize();
+        waterSharedUniforms.uSunColor.value.set(preset.sunColor);
+        waterSharedUniforms.uSunIntensity.value = sky.sunIntensity;
+        waterSharedUniforms.uEnvMap.value = activeWaterEnvTex;
+        waterSharedUniforms.uUseEnvMap.value = activeWaterEnvTex ? 1.0 : 0.0;
+      };
 
       // Dedicated group for automatically batched InstancedMesh repeated objects
       const instancedGroup = new THREE.Group();
@@ -789,13 +928,17 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       scene.add(rimLight);
 
       // Large circular anti-tiling terrain disc that dissolves seamlessly into horizon fog
-      const groundGeo = new THREE.CircleGeometry(190, 96);
+      const groundGeo = new THREE.CircleGeometry(280, 96);
       const terrainUniformsRef: { current: TerrainUniformRefs | null } = { current: null };
       const groundPair = matLib.getGroundTexture(initialEnv.groundKind);
       let groundMat = createAntiTilingTerrainMaterial(initialEnv, groundPair, terrainUniformsRef);
+      if (terrainUniformsRef.current) {
+        terrainUniformsRef.current.fadeStart.value = 38.0;
+        terrainUniformsRef.current.fadeEnd.value = 148.0;
+      }
       const groundMesh = new THREE.Mesh(groundGeo, groundMat);
       groundMesh.rotation.x = -Math.PI / 2;
-      groundMesh.position.y = -0.008;
+      groundMesh.position.y = -0.016;
       groundMesh.receiveShadow = settingsRef.current.showShadows;
       groundMesh.renderOrder = -3;
       groundMesh.name = '__env_ground';
@@ -814,6 +957,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           terrainUniformsRef.current.fogColor.value.copy(color);
         }
         horizonHaze.colorUniform.value.copy(color);
+        syncWaterEnvUniforms();
       }
 
       // Keep floorMesh hidden so directional shadows never double-darken over terrain
@@ -881,7 +1025,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       orbitControls.enablePan = true;
       orbitControls.maxPolarAngle = Math.PI / 2 - 0.015;
       orbitControls.minDistance = 1.8;
-      orbitControls.maxDistance = 36;
+      orbitControls.maxDistance = 180;
       orbitControls.target.copy(DEFAULT_CAM_TARGET);
       orbitControls.touches = {
         ONE: THREE.TOUCH.ROTATE,
@@ -1083,12 +1227,27 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         return _tmpUnion.isEmpty() ? null : _tmpUnion.clone();
       }
 
+      function getShadowWorldBox(): THREE.Box3 | null {
+        _tmpUnion.makeEmpty();
+        const typeById = new Map(objectsRef.current.map((o) => [o.id, o.type]));
+        for (const [id, obj] of objectMap.entries()) {
+          if (!obj.visible && !instancedIdSet.has(id)) continue;
+          const t = typeById.get(id);
+          // Exclude huge ground/water sheets so directional shadow resolution stays sharp on foreground objects
+          if (t === 'ground' || t === 'water') continue;
+          obj.updateMatrixWorld(true);
+          _tmpBox.setFromObject(obj);
+          if (!_tmpBox.isEmpty()) _tmpUnion.union(_tmpBox);
+        }
+        return _tmpUnion.isEmpty() ? null : _tmpUnion.clone();
+      }
+
       function fitShadowCameraNow() {
         const preset = getEnvironmentPreset(environmentRef.current);
         fitShadowCameraToBounds(
           keyLight,
           preset.sunPosition,
-          getSceneWorldBox(),
+          getShadowWorldBox() ?? getSceneWorldBox(),
           getShadowMapSize(activeQuality),
         );
       }
@@ -1106,7 +1265,13 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const hiddenNow = getHiddenOrSuppressedIds(objectsRef.current);
         for (const item of objectsRef.current) {
           if (hiddenNow.has(item.id)) continue;
-          if (item.type === 'plane' || item.material === 'water' || item.material === 'glass') {
+          if (
+            item.type === 'plane' ||
+            item.type === 'ground' ||
+            item.type === 'water' ||
+            item.material === 'water' ||
+            item.material === 'glass'
+          ) {
             continue;
           }
           const obj = objectMap.get(item.id);
@@ -1140,13 +1305,13 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             });
             decal = new THREE.Mesh(contactShadowGeo, mat);
             decal.rotation.x = -Math.PI / 2;
-            decal.renderOrder = -2;
+            decal.renderOrder = 0;
             contactShadowPool.push(decal);
             contactShadowGroup.add(decal);
           }
 
           decal.visible = true;
-          decal.position.set(_tmpCenter.x, -0.002, _tmpCenter.z);
+          decal.position.set(_tmpCenter.x, 0.005, _tmpCenter.z);
           decal.scale.set(footprintW, footprintD, 1);
           (decal.material as THREE.MeshBasicMaterial).opacity = opacity;
           usedCount += 1;
@@ -1161,6 +1326,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         if (!forceRebuild && nextQ === activeQuality) return;
         activeQuality = nextQ;
         const prevLib = matLib;
+        const prevWaterNormals = waterNormalSet;
+        waterNormalSet = createWaterNormalSet(activeQuality, maxAnisotropy);
+        waterSharedUniforms.uNormalMapA.value = waterNormalSet.normalA;
+        waterSharedUniforms.uNormalMapB.value = waterNormalSet.normalB;
+        disposeWaterDepthTarget();
         matLib = createMaterialLibrary(maxAnisotropy, activeQuality, externalTextureCache);
         for (const [assetId, img] of customTextureCache.entries()) {
           matLib.setCustomTextureImage(assetId, img);
@@ -1188,7 +1358,86 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         syncObjects();
         syncEnvironment();
+        prevWaterNormals.dispose();
         prevLib.dispose();
+      }
+
+      function renderWaterDepthPass() {
+        if (!hasWaterObjects || isSoftwareGl || activeQuality === 'low') {
+          waterSharedUniforms.uUseDepthTex.value = 0;
+          return;
+        }
+        const drawBufSize = new THREE.Vector2();
+        renderer.getDrawingBufferSize(drawBufSize);
+        const bufW = Math.max(1, Math.round(drawBufSize.x));
+        const bufH = Math.max(1, Math.round(drawBufSize.y));
+        const target = ensureWaterDepthTarget(bufW, bufH);
+        if (!target || !target.depthTexture) {
+          waterSharedUniforms.uUseDepthTex.value = 0;
+          return;
+        }
+
+        const prevGrid = gridHelper.visible;
+        const prevOrigin = originGroup.visible;
+        const prevBox = selectionBox.visible;
+        const prevGizmo = transformHelper.visible;
+        const prevFloor = floorMesh.visible;
+        const prevHaze = horizonHaze.mesh.visible;
+        const prevContacts = contactShadowGroup.visible;
+        const prevLightHelpers = lightHelpersGroup.visible;
+        const prevCamHelpers = cameraHelpersGroup.visible;
+        const prevEditOverlay = editOverlayGroup.visible;
+        const prevBg = scene.background;
+        const hiddenNodes: THREE.Object3D[] = [];
+
+        gridHelper.visible = false;
+        originGroup.visible = false;
+        selectionBox.visible = false;
+        transformHelper.visible = false;
+        floorMesh.visible = false;
+        horizonHaze.mesh.visible = false;
+        contactShadowGroup.visible = false;
+        lightHelpersGroup.visible = false;
+        cameraHelpersGroup.visible = false;
+        editOverlayGroup.visible = false;
+        scene.background = null;
+
+        for (const root of objectMap.values()) {
+          root.traverse((node) => {
+            if (
+              node.visible &&
+              (node.userData?.isWaterShader === true || node.userData?.isTransparent === true)
+            ) {
+              node.visible = false;
+              hiddenNodes.push(node);
+            }
+          });
+        }
+
+        const prevRenderTarget = renderer.getRenderTarget();
+        renderer.setRenderTarget(target);
+        renderer.clearDepth();
+        renderer.render(scene, camera);
+        renderer.setRenderTarget(prevRenderTarget);
+
+        scene.background = prevBg;
+        for (const node of hiddenNodes) node.visible = true;
+        gridHelper.visible = prevGrid;
+        originGroup.visible = prevOrigin;
+        selectionBox.visible = prevBox;
+        transformHelper.visible = prevGizmo;
+        floorMesh.visible = prevFloor;
+        horizonHaze.mesh.visible = prevHaze;
+        contactShadowGroup.visible = prevContacts;
+        lightHelpersGroup.visible = prevLightHelpers;
+        cameraHelpersGroup.visible = prevCamHelpers;
+        editOverlayGroup.visible = prevEditOverlay;
+
+        waterSharedUniforms.uDepthTex.value = target.depthTexture;
+        waterSharedUniforms.uUseDepthTex.value = 1;
+        waterSharedUniforms.uResolution.value.set(bufW, bufH);
+        waterSharedUniforms.uCameraNear.value = camera.near;
+        waterSharedUniforms.uCameraFar.value = camera.far;
       }
 
       function renderActiveFrame() {
@@ -1196,6 +1445,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           for (const obj of objectMap.values()) {
             updateNatureLod(obj, camera);
           }
+        }
+        if (hasWaterObjects) {
+          waterSharedUniforms.uCameraNear.value = camera.near;
+          waterSharedUniforms.uCameraFar.value = camera.far;
+          renderWaterDepthPass();
         }
         const useComposer =
           !isSoftwareGl && (activeQuality === 'high' || activeDofState.enabled);
@@ -1332,6 +1586,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
               : (frameStartMs - waterStartMs) / 1000;
             if (hasWaterObjects) {
               matLib.updateWater(t);
+              waterSharedUniforms.uTime.value = t;
             }
             if (hasNatureObjects) {
               for (const obj of objectMap.values()) {
@@ -1788,7 +2043,14 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           if (!isPrimitiveType(item.type)) continue;
           if (selectedSet.has(item.id)) continue;
           const matPreset: MaterialPresetId = item.material ?? 'matte';
-          if (matPreset === 'glass' || matPreset === 'water') continue;
+          if (
+            item.type === 'ground' ||
+            item.type === 'water' ||
+            matPreset === 'glass' ||
+            matPreset === 'water'
+          ) {
+            continue;
+          }
           if (item.materialOverride) continue;
           if (item.editableMesh) continue;
           if (item.modifiers?.some((m) => m.enabled)) continue;
@@ -1870,6 +2132,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const gPair = matLib.getGroundTexture(preset.groundKind);
         const prevGroundMat = groundMat;
         groundMat = createAntiTilingTerrainMaterial(preset, gPair, terrainUniformsRef);
+        if (terrainUniformsRef.current) {
+          terrainUniformsRef.current.fadeStart.value = 38.0;
+          terrainUniformsRef.current.fadeEnd.value = 148.0;
+        }
         groundMesh.material = groundMat;
         groundMesh.receiveShadow = settingsRef.current.showShadows;
         prevGroundMat.map?.dispose();
@@ -1903,6 +2169,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       function ensureEnvironmentHdri(envId: EnvironmentPresetId) {
         const preset = getEnvironmentPreset(envId);
         if (!preset.hdriKey) {
+          activeWaterEnvTex = null;
           scene.environment = envTarget.texture;
           scene.background = currentSkyTex;
           horizonHaze.mesh.visible = false;
@@ -1914,12 +2181,14 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const cachedPmrem = hdriEnvTargets.get(hdriKey);
         if (cachedTex && cachedPmrem) {
           if (environmentRef.current === envId) {
+            activeWaterEnvTex = cachedTex;
             scene.background = cachedTex;
             scene.environment = cachedPmrem.texture;
             scene.environmentIntensity = preset.envIntensity;
             horizonHaze.mesh.visible = true;
             const sampled = sampleHdriHorizonColor(cachedTex, scene.backgroundIntensity || 1.0);
             if (sampled) applyHorizonColor(sampled);
+            else syncWaterEnvUniforms();
           }
           return;
         }
@@ -1931,12 +2200,14 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             hdriEnvTargets.set(hdriKey, target);
           }
           if (environmentRef.current === envId) {
+            activeWaterEnvTex = tex;
             scene.background = tex;
             scene.environment = target.texture;
             scene.environmentIntensity = getEnvironmentPreset(envId).envIntensity;
             horizonHaze.mesh.visible = true;
             const sampled = sampleHdriHorizonColor(tex, scene.backgroundIntensity || 1.0);
             if (sampled) applyHorizonColor(sampled);
+            else syncWaterEnvUniforms();
             requestRender();
           }
         });
@@ -1981,7 +2252,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         for (const item of list) {
           aliveIds.add(item.id);
-          if (item.material === 'water') sawWater = true;
+          const isWaterItem = item.type === 'water' || item.material === 'water';
+          if (isWaterItem) sawWater = true;
           if (item.type === 'tree' || item.type === 'nature') sawNature = true;
 
           // Lazily load real CC0 PBR textures ONLY for materials used in this scene
@@ -2004,12 +2276,33 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
               if (existing) {
                 if (transformControls.object === existing) transformControls.detach();
                 if (existing.parent) existing.parent.remove(existing);
+                waterHandles.get(item.id)?.dispose();
+                waterHandles.delete(item.id);
                 disposeObjectSubtree(existing);
               }
-              const mesh = createPrimitiveMesh(item, matLib, activeQuality, gMods);
+              const mesh = createPrimitiveMesh(item, matLib, activeQuality, gMods, (waterItem) => {
+                const handle = createRealisticWaterMaterial(
+                  waterItem.color,
+                  activeQuality,
+                  waterSharedUniforms,
+                  waterItem.materialOverride,
+                );
+                waterHandles.set(waterItem.id, handle);
+                return handle;
+              });
               scene.add(mesh);
               objectMap.set(item.id, mesh);
               signatureMap.set(item.id, signature);
+            } else if (isWaterItem) {
+              const handle = waterHandles.get(item.id);
+              if (handle) {
+                handle.setColor(item.color);
+                handle.setOpacity(item.materialOverride?.opacity ?? 1.0);
+                handle.setRippleTransform(
+                  item.materialOverride?.textureScale ?? 1.0,
+                  item.materialOverride?.textureRotation ?? 0,
+                );
+              }
             }
           } else {
             if (!existing || currentSig !== signature) {
@@ -2043,6 +2336,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
               transformControls.detach();
             }
             if (obj.parent) obj.parent.remove(obj);
+            waterHandles.get(id)?.dispose();
+            waterHandles.delete(id);
             disposeObjectSubtree(obj);
             objectMap.delete(id);
             signatureMap.delete(id);
@@ -2573,12 +2868,17 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         currentSkyTex = nextSky;
         // Start with instant gradient sky fallback, then swap smoothly to Poly Haven 1K HDRI when loaded/cached
         scene.background = currentSkyTex;
-        scene.fog = new THREE.Fog(preset.fogColor, Math.min(preset.fogNear, 20), Math.min(preset.fogFar, 96));
+        scene.fog = new THREE.Fog(
+          preset.fogColor,
+          Math.min(preset.fogNear, 28),
+          Math.max(preset.fogFar, 138),
+        );
         horizonHaze.mesh.visible = environmentRef.current !== 'studio';
         applyHorizonColor(new THREE.Color(preset.fogColor));
 
         renderer.toneMappingExposure = preset.exposure;
         scene.environmentIntensity = preset.envIntensity;
+        syncWaterEnvUniforms();
         ensureEnvironmentHdri(environmentRef.current);
 
         hemiLight.color.set(preset.hemiSky);
@@ -2741,6 +3041,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
               : (performance.now() - waterStartMs) / 1000;
             if (hasWaterObjects) {
               matLib.updateWater(t);
+              waterSharedUniforms.uTime.value = t;
             }
             if (hasNatureObjects) {
               for (const obj of objectMap.values()) {
@@ -2842,10 +3143,34 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             exportRoot.add(repClone);
           }
 
+          // Swap custom GLSL water shaders to standard transparent physical water for GLB export
+          const glbTempMaterials: THREE.Material[] = [];
+          exportRoot.traverse((node) => {
+            if (!(node instanceof THREE.Mesh)) return;
+            const mat = node.material;
+            if (mat && !Array.isArray(mat) && mat.userData?.isWaterShader === true) {
+              const fallback = createWaterGlbFallbackMaterial(
+                typeof mat.userData.waterColorHex === 'string'
+                  ? mat.userData.waterColorHex
+                  : '#0EA5E9',
+                typeof mat.userData.waterOpacity === 'number'
+                  ? mat.userData.waterOpacity
+                  : 0.78,
+              );
+              glbTempMaterials.push(fallback);
+              node.material = fallback;
+            }
+          });
+          const cleanupTempGlb = () => {
+            for (const m of glbTempMaterials) m.dispose();
+            glbTempMaterials.length = 0;
+          };
+
           const exporter = new GLTFExporter();
           exporter.parse(
             exportRoot,
             (result) => {
+              cleanupTempGlb();
               if (result instanceof ArrayBuffer) {
                 const blob = new Blob([result], { type: 'model/gltf-binary' });
                 triggerBlobDownload(
@@ -2861,6 +3186,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
               resolve();
             },
             (err) => {
+              cleanupTempGlb();
               reject(err instanceof Error ? err : new Error('GLB export failed.'));
             },
             { binary: true },
@@ -3012,6 +3338,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         applyAnimationPose(timeSeconds, true, true);
         if (hasWaterObjects) {
           matLib.updateWater(timeSeconds);
+          waterSharedUniforms.uTime.value = timeSeconds;
         }
         if (hasNatureObjects) {
           for (const obj of objectMap.values()) {
@@ -3605,6 +3932,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         );
         currentSkyTex?.dispose();
         disposeAoPipeline();
+        disposeWaterDepthTarget();
+        for (const handle of waterHandles.values()) {
+          handle.dispose();
+        }
+        waterHandles.clear();
+        waterNormalSet.dispose();
         depthOverrideMat.dispose();
         matLib.dispose();
         for (const target of hdriEnvTargets.values()) {

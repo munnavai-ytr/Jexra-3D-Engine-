@@ -12,7 +12,9 @@ export type PrimitiveShapeType =
   | 'wedge'
   | 'tube'
   | 'foliage'
-  | 'rock';
+  | 'rock'
+  | 'ground'
+  | 'water';
 
 export type CustomObjectType = 'text' | 'svg' | 'image' | 'glb' | 'tree' | 'nature';
 

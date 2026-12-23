@@ -8,6 +8,7 @@ import {
   Donut,
   FileBox,
   Image as ImageIcon,
+  Layers,
   Mountain,
   Pill,
   Shapes,
@@ -17,6 +18,7 @@ import {
   Trees,
   TriangleRight,
   Type,
+  Waves,
 } from 'lucide-react';
 import { SceneObjectType } from '@/types/scene';
 
@@ -51,6 +53,10 @@ export function ShapeIcon({ type, className = 'w-5 h-5' }: ShapeIconProps) {
       return <Mountain className={className} />;
     case 'plane':
       return <Square className={className} />;
+    case 'ground':
+      return <Layers className={className} />;
+    case 'water':
+      return <Waves className={className} />;
     case 'text':
       return <Type className={className} />;
     case 'svg':
