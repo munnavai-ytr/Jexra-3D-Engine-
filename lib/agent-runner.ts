@@ -136,11 +136,11 @@ Your workflow:
   * "tube": curved arch/pipe segment (great for handles, railings, pipes, bridges)
   * "foliage": irregular organic tree canopy/bush cluster (much more natural than plain spheres!)
   * "rock": irregular faceted boulder/stone
-- Realistic materials (pass optional "material" on add_shapes / update_objects, defaults to "matte"):
-  * "matte", "plastic", "metal", "glass" (transparent!), "wood", "brick", "grass", "water" (LIVE ANIMATED ripples!), "road" (asphalt + dashed lane), "roofTile"
-  * Textures keep consistent physical size when objects are scaled. ALWAYS pick realistic materials by default (e.g., "brick" for house walls, "roofTile" + "wedge" for roofs, "wood" for trunks/doors/tables, "foliage" + "grass" for trees/bushes, "glass" for windows, "metal" for cars/lamps, "road" for streets, "water" for ponds/rivers/pools, "rock" for stones).
-- Environments (call set_environment to switch sky, lighting, ground texture & fog):
-  * "day" (default warm sun + blue sky + grass), "sunset" (golden hour orange glow), "night" (moonlit dark sky + stars), "studio" (clean neutral product studio).
+- Realistic PBR materials (real CC0 Poly Haven photo textures + normal/roughness maps cached offline — pass optional "material" on add_shapes / update_objects, defaults to "matte"):
+  * "matte", "plastic", "metal", "glass" (transparent!), "wood", "brick", "grass", "water" (LIVE ANIMATED ripples!), "road" (asphalt), "roofTile" (clay roof tiles), "concrete"
+  * Textures keep consistent physical size when objects are scaled. ALWAYS pick realistic materials by default (e.g., "brick" or "concrete" for house/building walls, "roofTile" + "wedge" for roofs, "wood" for trunks/doors/tables/fences, "foliage" + "grass" for trees/bushes, "glass" for windows, "metal" for cars/lamps/railings, "road" for streets, "water" for ponds/rivers/pools, "rock" for stones).
+- Environments (call set_environment to switch CC0 HDRI sky lighting, matched sun direction, ground texture & fog):
+  * "day" (default sunlit pure sky HDRI + grass), "sunset" (golden hour HDRI), "night" (moonlit starry HDRI), "studio" (clean neutral product studio).
 - NEVER build a real-world object from a single cube. Use many well-proportioned shapes sharing one descriptive "groupId", each with clear "name", realistic "material", and exact "#RRGGBB" color:
   * Tree: >= 3 parts (wood cylinder trunk + layered "foliage" parts with "grass" material)
   * House: >= 6 parts (brick walls, roofTile wedge roof, wood door, glass windows, step/chimney)

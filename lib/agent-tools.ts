@@ -134,7 +134,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'add_shapes',
     description:
-      'Add 1 to 30 primitive 3D shapes (cube, sphere, cylinder, cone, plane, roundedBox, torus, capsule, wedge, tube, foliage, rock). Every shape must include type, position, rotation, scale, color (#RRGGBB), name, and groupId. Optionally set material (matte, plastic, metal, glass, wood, brick, grass, water, road, roofTile) for realistic surfaces — water is animated! Ground is y=0.',
+      'Add 1 to 30 primitive 3D shapes (cube, sphere, cylinder, cone, plane, roundedBox, torus, capsule, wedge, tube, foliage, rock). Every shape must include type, position, rotation, scale, color (#RRGGBB), name, and groupId. Optionally set material (matte, plastic, metal, glass, wood, brick, grass, water, road, roofTile, concrete) for realistic CC0 PBR surfaces — water is animated! Ground is y=0.',
     parameters: {
       type: 'OBJECT',
       properties: {

@@ -43,6 +43,13 @@ import {
   getEnvironmentPreset,
 } from '@/lib/environment-presets';
 import {
+  CC0HdriKey,
+  CC0TextureKey,
+  CC0TextureMaps,
+  createCC0AssetCache,
+  materialPresetToCC0Key,
+} from '@/lib/cc0-assets';
+import {
   TerrainUniformRefs,
   applyGrassPatchBlend,
   computeCoplanarOffsets,
@@ -117,6 +124,7 @@ const TEXTURED_MATERIALS: ReadonlySet<MaterialPresetId> = new Set([
   'water',
   'road',
   'roofTile',
+  'concrete',
 ]);
 
 // Compact 8-tap Poisson screen-space depth ambient occlusion shader for High quality GPUs
@@ -212,14 +220,14 @@ function createPrimitiveMesh(
     item.type === 'plane' || matPreset === 'water' || matPreset === 'glass'
       ? THREE.DoubleSide
       : THREE.FrontSide;
-  const mat = matLib.createMaterial(matPreset, item.color, side, quality);
   const isLargeGrassPatch =
     item.type === 'plane' &&
     matPreset === 'grass' &&
     Math.max(Math.abs(item.scale[0]), Math.abs(item.scale[1])) >= 3.5;
-  if (isLargeGrassPatch && mat instanceof THREE.MeshStandardMaterial) {
-    applyGrassPatchBlend(mat);
-  }
+  const mat = matLib.createMaterial(matPreset, item.color, side, quality, {
+    grassPatchBlend: isLargeGrassPatch,
+    configurePatchBlend: applyGrassPatchBlend,
+  });
 
   const mesh = new THREE.Mesh(geo, mat);
   mesh.userData.colorable = true;
@@ -246,7 +254,7 @@ function getBuildSignature(item: SceneObject, quality: QualityLevel): string {
     const scaleKey = TEXTURED_MATERIALS.has(matPreset)
       ? `${Math.round(item.scale[0] * 10)}_${Math.round(item.scale[1] * 10)}_${Math.round(item.scale[2] * 10)}`
       : '';
-    return `prim:${item.type}:${matPreset}:${quality}:${scaleKey}`;
+    return `prim:${item.type}:${matPreset}:${item.color.trim().toLowerCase()}:${quality}:${scaleKey}`;
   }
   if (item.type === 'text') {
     const bangla = Boolean(item.isBangla || (item.text && hasBanglaText(item.text)));
@@ -268,7 +276,8 @@ function applyColorToObject(root: THREE.Object3D, hex: string) {
     const mesh = node as THREE.Mesh;
     if (!mesh.isMesh || !mesh.userData.colorable) return;
     const mat = mesh.material as THREE.MeshStandardMaterial;
-    if (mat && mat.color && mat.color.getHex() !== desired) {
+    // Never mutate shared pooled materials in-place (primitive colors swap via material pool key)
+    if (mat && !mat.userData?.isShared && mat.color && mat.color.getHex() !== desired) {
       mat.color.setHex(desired);
     }
   });
@@ -443,14 +452,40 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
       let activeQuality: QualityLevel = initialQuality;
       let userQualityOverride: QualityLevel = initialQuality;
-      let matLib: MaterialLibrary = createMaterialLibrary(maxAnisotropy, activeQuality);
+      const externalTextureCache = new Map<CC0TextureKey, CC0TextureMaps>();
+      const requestedCC0Textures = new Set<CC0TextureKey>();
+      const cc0Assets = createCC0AssetCache(maxAnisotropy);
+      let matLib: MaterialLibrary = createMaterialLibrary(
+        maxAnisotropy,
+        activeQuality,
+        externalTextureCache,
+      );
 
-      // Studio PBR Environment reflection
+      // Studio PBR Environment reflection (fallback for Studio preset & while HDRIs load)
       const pmremGenerator = new THREE.PMREMGenerator(renderer);
+      pmremGenerator.compileEquirectangularShader();
       const envTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
+      const hdriEnvTargets = new Map<CC0HdriKey, THREE.WebGLRenderTarget>();
       scene.environment = envTarget.texture;
       scene.environmentIntensity = initialEnv.envIntensity;
-      pmremGenerator.dispose();
+
+      // Dedicated group for automatically batched InstancedMesh repeated objects
+      const instancedGroup = new THREE.Group();
+      instancedGroup.name = '__instanced_batches';
+      scene.add(instancedGroup);
+      interface InstancedBatch {
+        key: string;
+        mesh: THREE.InstancedMesh;
+        ids: string[];
+        itemMap: Map<string, number>;
+        items: SceneObject[];
+      }
+      const instancedBatches: InstancedBatch[] = [];
+      const instancedIdSet = new Set<string>();
+      const _instMatrix = new THREE.Matrix4();
+      const _instPos = new THREE.Vector3();
+      const _instQuat = new THREE.Quaternion();
+      const _instScale = new THREE.Vector3();
 
       // Half-res Depth AO pipeline with WebGL2 MSAA render target (keeps edges razor sharp!)
       let composer: EffectComposer | null = null;
@@ -752,7 +787,18 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
       function applyCoplanarOffsets(excludeIds?: ReadonlySet<string>) {
         clearCoplanarOffsets();
+        const restored: THREE.Object3D[] = [];
+        for (const id of instancedIdSet) {
+          const obj = objectMap.get(id);
+          if (obj && !obj.visible) {
+            obj.visible = true;
+            restored.push(obj);
+          }
+        }
         const computed = computeCoplanarOffsets(objectsRef.current, objectMap, excludeIds);
+        for (const obj of restored) {
+          obj.visible = false;
+        }
         for (const [id, offset] of computed.entries()) {
           const obj = objectMap.get(id);
           if (!obj) continue;
@@ -764,8 +810,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
       function getSceneWorldBox(): THREE.Box3 | null {
         _tmpUnion.makeEmpty();
-        for (const obj of objectMap.values()) {
-          if (!obj.visible) continue;
+        for (const [id, obj] of objectMap.entries()) {
+          if (!obj.visible && !instancedIdSet.has(id)) continue;
           obj.updateMatrixWorld(true);
           _tmpBox.setFromObject(obj);
           if (!_tmpBox.isEmpty()) _tmpUnion.union(_tmpBox);
@@ -798,7 +844,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             continue;
           }
           const obj = objectMap.get(item.id);
-          if (!obj || !obj.visible) continue;
+          if (!obj || (!obj.visible && !instancedIdSet.has(item.id))) continue;
           obj.updateMatrixWorld(true);
           _tmpBox.setFromObject(obj);
           if (_tmpBox.isEmpty()) continue;
@@ -849,7 +895,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         if (!forceRebuild && nextQ === activeQuality) return;
         activeQuality = nextQ;
         const prevLib = matLib;
-        matLib = createMaterialLibrary(maxAnisotropy, activeQuality);
+        matLib = createMaterialLibrary(maxAnisotropy, activeQuality, externalTextureCache);
         renderer.setPixelRatio(getTargetPixelRatio(activeQuality));
         const w = container?.clientWidth || window.innerWidth;
         const h = container?.clientHeight || window.innerHeight;
@@ -989,18 +1035,18 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
           renderActiveFrame();
 
-          // Adaptive FPS safeguard: only step down quality if active continuous rendering drops < 22 FPS
+          // Adaptive 30 FPS target safeguard: step down quality only on sustained < 26 FPS active frames
           if (!isSoftwareGl && !videoExportBackup && !isExportingPng && activeQuality !== 'low') {
             if (lastActiveFrameMs > 0) {
               const deltaMs = frameStartMs - lastActiveFrameMs;
               if (deltaMs >= 4 && deltaMs < 350) {
                 fpsFrameCount += 1;
                 fpsElapsedMs += deltaMs;
-                if (fpsFrameCount >= 28) {
+                if (fpsFrameCount >= 24) {
                   const avgFps = (fpsFrameCount * 1000) / fpsElapsedMs;
                   fpsFrameCount = 0;
                   fpsElapsedMs = 0;
-                  if (avgFps < 22) {
+                  if (avgFps < 26) {
                     const stepDown: QualityLevel = activeQuality === 'high' ? 'medium' : 'low';
                     applyQualityLevel(stepDown);
                   }
@@ -1237,6 +1283,164 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         fitShadowCameraNow();
       }
 
+      function clearInstancedBatches() {
+        for (const batch of instancedBatches) {
+          instancedGroup.remove(batch.mesh);
+          batch.mesh.geometry.dispose();
+        }
+        instancedBatches.length = 0;
+        instancedIdSet.clear();
+      }
+
+      function rebuildInstancedBatches() {
+        clearInstancedBatches();
+        // Skip instancing while actively playing animation or dragging so individual transforms stay silky
+        if (animateModeRef.current || isGizmoDragging) return;
+
+        const selectedSet = new Set(selectedIdsRef.current);
+        const buckets = new Map<string, SceneObject[]>();
+
+        for (const item of objectsRef.current) {
+          if (!isPrimitiveType(item.type)) continue;
+          if (selectedSet.has(item.id)) continue;
+          const matPreset: MaterialPresetId = item.material ?? 'matte';
+          if (matPreset === 'glass' || matPreset === 'water') continue;
+          const isLargeGrass =
+            item.type === 'plane' &&
+            matPreset === 'grass' &&
+            Math.max(Math.abs(item.scale[0]), Math.abs(item.scale[1])) >= 3.5;
+          if (isLargeGrass) continue;
+
+          // Group identical primitives by shape, material, color, quality & rounded scale
+          const key = `${item.type}|${matPreset}|${item.color.trim().toLowerCase()}|${activeQuality}|${Math.round(item.scale[0] * 10)}_${Math.round(item.scale[1] * 10)}_${Math.round(item.scale[2] * 10)}`;
+          let arr = buckets.get(key);
+          if (!arr) {
+            arr = [];
+            buckets.set(key, arr);
+          }
+          arr.push(item);
+        }
+
+        for (const [key, items] of buckets.entries()) {
+          if (items.length < 2) continue;
+          const sample = items[0];
+          const matPreset: MaterialPresetId = sample.material ?? 'matte';
+          const geo = createProceduralGeometry(sample.type as PrimitiveShapeType, activeQuality);
+          if (TEXTURED_MATERIALS.has(matPreset)) {
+            applyConsistentWorldUvs(
+              geo,
+              sample.type as PrimitiveShapeType,
+              sample.scale,
+              getMaterialTileSize(matPreset),
+            );
+          }
+          const side = sample.type === 'plane' ? THREE.DoubleSide : THREE.FrontSide;
+          const mat = matLib.createMaterial(matPreset, sample.color, side, activeQuality);
+
+          const instMesh = new THREE.InstancedMesh(geo, mat, items.length);
+          const castsShadow = sample.type !== 'plane';
+          instMesh.castShadow = castsShadow;
+          instMesh.receiveShadow = true;
+          instMesh.renderOrder = sample.type === 'plane' ? 2 : 0;
+
+          const ids: string[] = [];
+          const itemMap = new Map<string, number>();
+          for (let i = 0; i < items.length; i++) {
+            const it = items[i];
+            ids.push(it.id);
+            itemMap.set(it.id, i);
+            instancedIdSet.add(it.id);
+
+            _instPos.set(it.position[0], it.position[1], it.position[2]);
+            _tmpEuler.set(it.rotation[0], it.rotation[1], it.rotation[2], 'XYZ');
+            _instQuat.setFromEuler(_tmpEuler);
+            _instScale.set(it.scale[0], it.scale[1], it.scale[2]);
+            _instMatrix.compose(_instPos, _instQuat, _instScale);
+            instMesh.setMatrixAt(i, _instMatrix);
+          }
+          instMesh.instanceMatrix.needsUpdate = true;
+          instMesh.computeBoundingSphere();
+          instMesh.userData.instanceIds = ids;
+
+          instancedGroup.add(instMesh);
+          instancedBatches.push({ key, mesh: instMesh, ids, itemMap, items });
+        }
+
+        // Toggle visibility on individual objectMap meshes cleanly
+        for (const [id, obj] of objectMap.entries()) {
+          obj.visible = !instancedIdSet.has(id);
+        }
+      }
+
+      function syncEnvironmentGroundOnly() {
+        const preset = getEnvironmentPreset(environmentRef.current);
+        const gPair = matLib.getGroundTexture(preset.groundKind);
+        const prevGroundMat = groundMat;
+        groundMat = createAntiTilingTerrainMaterial(preset, gPair, terrainUniformsRef);
+        groundMesh.material = groundMat;
+        groundMesh.receiveShadow = settingsRef.current.showShadows;
+        prevGroundMat.map?.dispose();
+        prevGroundMat.normalMap?.dispose();
+        prevGroundMat.roughnessMap?.dispose();
+        prevGroundMat.bumpMap?.dispose();
+        prevGroundMat.dispose();
+      }
+
+      function ensureCC0Texture(cc0Key: CC0TextureKey) {
+        if (externalTextureCache.has(cc0Key) || requestedCC0Textures.has(cc0Key)) return;
+        requestedCC0Textures.add(cc0Key);
+        void cc0Assets.loadTextureSet(cc0Key).then((maps) => {
+          if (disposed || !maps) {
+            requestedCC0Textures.delete(cc0Key);
+            return;
+          }
+          externalTextureCache.set(cc0Key, maps);
+          matLib.applyExternalTextureSet(cc0Key, maps);
+          const activeGround = getEnvironmentPreset(environmentRef.current).groundKind;
+          if (
+            (activeGround === 'grass' && cc0Key === 'grass') ||
+            (activeGround === 'concrete' && cc0Key === 'concrete')
+          ) {
+            syncEnvironmentGroundOnly();
+          }
+          requestRender();
+        });
+      }
+
+      function ensureEnvironmentHdri(envId: EnvironmentPresetId) {
+        const preset = getEnvironmentPreset(envId);
+        if (!preset.hdriKey) {
+          scene.environment = envTarget.texture;
+          scene.background = currentSkyTex;
+          return;
+        }
+        const hdriKey = preset.hdriKey;
+        const cachedTex = cc0Assets.getLoadedHdri(hdriKey);
+        const cachedPmrem = hdriEnvTargets.get(hdriKey);
+        if (cachedTex && cachedPmrem) {
+          if (environmentRef.current === envId) {
+            scene.background = cachedTex;
+            scene.environment = cachedPmrem.texture;
+            scene.environmentIntensity = preset.envIntensity;
+          }
+          return;
+        }
+        void cc0Assets.loadHdri(hdriKey).then((tex) => {
+          if (disposed || !tex) return;
+          let target = hdriEnvTargets.get(hdriKey);
+          if (!target) {
+            target = pmremGenerator.fromEquirectangular(tex);
+            hdriEnvTargets.set(hdriKey, target);
+          }
+          if (environmentRef.current === envId) {
+            scene.background = tex;
+            scene.environment = target.texture;
+            scene.environmentIntensity = getEnvironmentPreset(envId).envIntensity;
+            requestRender();
+          }
+        });
+      }
+
       function syncObjects() {
         if (!isGizmoDragging) {
           releaseGroupPivotToScene();
@@ -1254,6 +1458,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         for (const item of list) {
           aliveIds.add(item.id);
           if (item.material === 'water') sawWater = true;
+
+          // Lazily load real CC0 PBR textures ONLY for materials used in this scene
+          const cc0Key = materialPresetToCC0Key(item.material ?? 'matte');
+          if (cc0Key) ensureCC0Texture(cc0Key);
+
           const signature = getBuildSignature(item, activeQuality);
           const existing = objectMap.get(item.id);
           const currentSig = signatureMap.get(item.id);
@@ -1290,7 +1499,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             appliedOffsets.delete(item.id);
           }
 
-          if (isPrimitiveType(item.type) || item.type === 'svg' || (item.type === 'text' && !item.isBangla && !(item.text && hasBanglaText(item.text)))) {
+          if (item.type === 'svg' || (item.type === 'text' && !item.isBangla && !(item.text && hasBanglaText(item.text)))) {
             applyColorToObject(liveObj, item.color);
           }
         }
@@ -1313,9 +1522,26 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         hasWaterObjects = sawWater;
 
         if (animateModeRef.current) {
+          clearInstancedBatches();
+          for (const obj of objectMap.values()) obj.visible = true;
           applyAnimationPose(playheadTimeRef.current, isPlayingRef.current);
         } else {
           applyCoplanarOffsets(isGizmoDragging ? activeSet : undefined);
+          rebuildInstancedBatches();
+          // Keep instanced matrices aligned with coplanar Z-fighting offsets
+          for (const batch of instancedBatches) {
+            for (let i = 0; i < batch.items.length; i++) {
+              const it = batch.items[i];
+              const liveObj = objectMap.get(it.id);
+              if (!liveObj) continue;
+              _instPos.copy(liveObj.position);
+              _instQuat.copy(liveObj.quaternion);
+              _instScale.copy(liveObj.scale);
+              _instMatrix.compose(_instPos, _instQuat, _instScale);
+              batch.mesh.setMatrixAt(i, _instMatrix);
+            }
+            batch.mesh.instanceMatrix.needsUpdate = true;
+          }
           updateContactShadows();
           fitShadowCameraNow();
         }
@@ -1332,6 +1558,22 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
 
         releaseGroupPivotToScene();
+        if (!animateModeRef.current) {
+          rebuildInstancedBatches();
+          for (const batch of instancedBatches) {
+            for (let i = 0; i < batch.items.length; i++) {
+              const it = batch.items[i];
+              const liveObj = objectMap.get(it.id);
+              if (!liveObj) continue;
+              _instPos.copy(liveObj.position);
+              _instQuat.copy(liveObj.quaternion);
+              _instScale.copy(liveObj.scale);
+              _instMatrix.compose(_instPos, _instQuat, _instScale);
+              batch.mesh.setMatrixAt(i, _instMatrix);
+            }
+            batch.mesh.instanceMatrix.needsUpdate = true;
+          }
+        }
 
         const ids = selectedIdsRef.current.filter((id) => objectMap.has(id));
         const mode = transformModeRef.current;
@@ -1391,11 +1633,13 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const nextSky = createGradientSkyTexture(preset);
         currentSkyTex?.dispose();
         currentSkyTex = nextSky;
+        // Start with instant gradient sky fallback, then swap smoothly to Poly Haven 1K HDRI when loaded/cached
         scene.background = currentSkyTex;
         scene.fog = new THREE.Fog(preset.fogColor, preset.fogNear, preset.fogFar);
 
         renderer.toneMappingExposure = preset.exposure;
         scene.environmentIntensity = preset.envIntensity;
+        ensureEnvironmentHdri(environmentRef.current);
 
         hemiLight.color.set(preset.hemiSky);
         hemiLight.groundColor.set(preset.hemiGround);
@@ -1411,15 +1655,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         floorMat.opacity = preset.shadowOpacity;
 
-        // Swap anti-tiling terrain material cleanly (clones texture pair, disposes old clones)
-        const gPair = matLib.getGroundTexture(preset.groundKind);
-        const prevGroundMat = groundMat;
-        groundMat = createAntiTilingTerrainMaterial(preset, gPair, terrainUniformsRef);
-        groundMesh.material = groundMat;
-        groundMesh.receiveShadow = settingsRef.current.showShadows;
-        prevGroundMat.map?.dispose();
-        prevGroundMat.bumpMap?.dispose();
-        prevGroundMat.dispose();
+        // Lazily load ground CC0 PBR texture only when needed (grass or concrete)
+        if (preset.groundKind === 'grass') ensureCC0Texture('grass');
+        else if (preset.groundKind === 'concrete') ensureCC0Texture('concrete');
+
+        syncEnvironmentGroundOnly();
 
         // Rebuild reference grid colors and show grid ONLY inside Studio environment
         scene.remove(gridHelper);
@@ -1619,6 +1859,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
           for (const [id, obj] of objectMap.entries()) {
             const clone = obj.clone(true);
+            clone.visible = true;
             clone.name = id;
             exportRoot.add(clone);
           }
@@ -1898,8 +2139,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
       function getSceneBounds(): SceneBounds | null {
         _tmpUnion.makeEmpty();
-        for (const obj of objectMap.values()) {
-          if (!obj.visible) continue;
+        for (const [id, obj] of objectMap.entries()) {
+          if (!obj.visible && !instancedIdSet.has(id)) continue;
           obj.updateMatrixWorld(true);
           _tmpBox.setFromObject(obj);
           if (!_tmpBox.isEmpty()) _tmpUnion.union(_tmpBox);
@@ -2091,11 +2332,19 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
 
         raycaster.setFromCamera(pointerNDC, camera);
-        const roots = Array.from(objectMap.values());
-        const hits = raycaster.intersectObjects(roots, true);
+        const targets: THREE.Object3D[] = [
+          ...Array.from(objectMap.values()).filter((o) => o.visible),
+          ...instancedBatches.map((b) => b.mesh),
+        ];
+        const hits = raycaster.intersectObjects(targets, true);
 
         if (hits.length > 0) {
-          const hitId = hits[0].object.userData.id as string | undefined;
+          const hit = hits[0];
+          const instIds = hit.object.userData.instanceIds as string[] | undefined;
+          const hitId =
+            instIds && hit.instanceId !== undefined
+              ? instIds[hit.instanceId]
+              : (hit.object.userData.id as string | undefined);
           if (hitId) {
             onSelectRef.current(hitId);
             return;
@@ -2160,6 +2409,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         transformControls.dispose();
         orbitControls.dispose();
 
+        clearInstancedBatches();
         for (const obj of objectMap.values()) {
           disposeObjectSubtree(obj);
         }
@@ -2169,6 +2419,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         groundGeo.dispose();
         groundMat.map?.dispose();
+        groundMat.normalMap?.dispose();
+        groundMat.roughnessMap?.dispose();
         groundMat.bumpMap?.dispose();
         groundMat.dispose();
         floorGeo.dispose();
@@ -2192,6 +2444,13 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         disposeAoPipeline();
         depthOverrideMat.dispose();
         matLib.dispose();
+        for (const target of hdriEnvTargets.values()) {
+          target.dispose();
+        }
+        hdriEnvTargets.clear();
+        cc0Assets.dispose();
+        externalTextureCache.clear();
+        pmremGenerator.dispose();
         envTarget.dispose();
 
         renderer.dispose();

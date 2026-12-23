@@ -6,6 +6,8 @@ import {
   Vec3Tuple,
 } from '@/types/scene';
 
+import { CC0TextureKey, CC0TextureMaps, materialPresetToCC0Key } from '@/lib/cc0-assets';
+
 export interface MaterialOption {
   id: MaterialPresetId;
   label: string;
@@ -24,6 +26,7 @@ export const MATERIAL_PRESETS: readonly MaterialOption[] = [
   { id: 'water', label: 'Water', tileMeters: 2.2, swatchColor: '#0284C7' },
   { id: 'road', label: 'Road', tileMeters: 2.6, swatchColor: '#334155' },
   { id: 'roofTile', label: 'Roof Tile', tileMeters: 1.2, swatchColor: '#9A3412' },
+  { id: 'concrete', label: 'Concrete', tileMeters: 2.0, swatchColor: '#CBD5E1' },
 ] as const;
 
 export const ALLOWED_MATERIALS: readonly MaterialPresetId[] = MATERIAL_PRESETS.map(
@@ -74,9 +77,10 @@ function configureTexture(
 }
 
 interface TexturePair {
-  map?: THREE.CanvasTexture;
-  bumpMap?: THREE.CanvasTexture;
-  roughnessMap?: THREE.CanvasTexture;
+  map?: THREE.Texture;
+  bumpMap?: THREE.Texture;
+  normalMap?: THREE.Texture;
+  roughnessMap?: THREE.Texture;
 }
 
 export interface MaterialLibrary {
@@ -85,11 +89,34 @@ export interface MaterialLibrary {
     colorHex: string,
     side: THREE.Side,
     quality: QualityLevel,
+    opts?: { grassPatchBlend?: boolean; configurePatchBlend?: (mat: THREE.MeshStandardMaterial) => void },
   ) => THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial;
+  applyExternalTextureSet: (key: CC0TextureKey, maps: CC0TextureMaps) => void;
   getWaterTextures: () => THREE.CanvasTexture[];
   updateWater: (timeSeconds: number) => void;
   getGroundTexture: (kind: 'grass' | 'concrete' | 'earth') => TexturePair;
   dispose: () => void;
+}
+
+function getNormalScale(preset: MaterialPresetId): number {
+  switch (preset) {
+    case 'roofTile':
+      return 0.95;
+    case 'brick':
+      return 0.9;
+    case 'wood':
+      return 0.72;
+    case 'road':
+      return 0.68;
+    case 'grass':
+      return 0.62;
+    case 'concrete':
+      return 0.52;
+    case 'metal':
+      return 0.45;
+    default:
+      return 0.5;
+  }
 }
 
 function buildMatteBump(size: number, anisotropy: number): TexturePair {
@@ -539,9 +566,15 @@ function buildEarthTextures(size: number, anisotropy: number): TexturePair {
   };
 }
 
-export function createMaterialLibrary(anisotropy: number, quality: QualityLevel): MaterialLibrary {
+export function createMaterialLibrary(
+  anisotropy: number,
+  quality: QualityLevel,
+  externalTextureCache?: Map<CC0TextureKey, CC0TextureMaps>,
+): MaterialLibrary {
   const texSize = quality === 'low' ? 256 : 512;
   const cache = new Map<string, TexturePair>();
+  const extMaps = externalTextureCache ?? new Map<CC0TextureKey, CC0TextureMaps>();
+  const sharedMaterials = new Map<string, THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial>();
   const waterTexRefs: THREE.CanvasTexture[] = [];
 
   const getPair = (key: string, factory: () => TexturePair): TexturePair => {
@@ -553,8 +586,8 @@ export function createMaterialLibrary(anisotropy: number, quality: QualityLevel)
     return pair;
   };
 
-  const trackWaterTex = (tex: THREE.CanvasTexture): THREE.CanvasTexture => {
-    const cloned = tex.clone();
+  const trackWaterTex = (tex: THREE.Texture): THREE.CanvasTexture => {
+    const cloned = tex.clone() as THREE.CanvasTexture;
     cloned.needsUpdate = true;
     cloned.wrapS = THREE.RepeatWrapping;
     cloned.wrapT = THREE.RepeatWrapping;
@@ -563,45 +596,73 @@ export function createMaterialLibrary(anisotropy: number, quality: QualityLevel)
     return cloned;
   };
 
-  return {
-    createMaterial(preset, colorHex, side, activeQuality) {
-      const color = new THREE.Color(colorHex);
-      const usePhysical = activeQuality !== 'low';
+  const applyMapsToMaterial = (
+    mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial,
+    preset: MaterialPresetId,
+    maps: CC0TextureMaps,
+  ) => {
+    const ns = getNormalScale(preset);
+    mat.map = maps.map;
+    mat.normalMap = maps.normalMap;
+    mat.normalScale.set(ns, ns);
+    mat.roughnessMap = maps.roughnessMap;
+    mat.bumpMap = null;
+    mat.roughness = preset === 'metal' ? 0.85 : 1.0;
+    if (preset === 'metal') {
+      mat.metalness = 0.86;
+      mat.envMapIntensity = 1.25;
+    }
+    mat.needsUpdate = true;
+  };
 
-      switch (preset) {
-        case 'plastic': {
-          if (usePhysical) {
-            return new THREE.MeshPhysicalMaterial({
+  const buildMaterial = (
+    preset: MaterialPresetId,
+    colorHex: string,
+    side: THREE.Side,
+    activeQuality: QualityLevel,
+  ): THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial => {
+    const color = new THREE.Color(colorHex);
+    const usePhysical = activeQuality !== 'low';
+    const cc0Key = materialPresetToCC0Key(preset);
+    const realMaps = cc0Key ? extMaps.get(cc0Key) : undefined;
+
+    let mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial;
+
+    switch (preset) {
+      case 'plastic': {
+        mat = usePhysical
+          ? new THREE.MeshPhysicalMaterial({
               color,
               roughness: 0.28,
               metalness: 0.04,
               clearcoat: 0.55,
               clearcoatRoughness: 0.18,
               side,
+            })
+          : new THREE.MeshStandardMaterial({
+              color,
+              roughness: 0.28,
+              metalness: 0.05,
+              side,
             });
-          }
-          return new THREE.MeshStandardMaterial({
-            color,
-            roughness: 0.28,
-            metalness: 0.05,
-            side,
-          });
-        }
-        case 'metal': {
-          const tex = getPair('metal', () => buildBrushedMetal(texSize, anisotropy));
-          return new THREE.MeshStandardMaterial({
-            color,
-            roughness: 0.26,
-            metalness: 0.9,
-            bumpMap: tex.bumpMap,
-            bumpScale: 0.015,
-            envMapIntensity: 1.25,
-            side,
-          });
-        }
-        case 'glass': {
-          if (usePhysical) {
-            return new THREE.MeshPhysicalMaterial({
+        break;
+      }
+      case 'metal': {
+        const tex = getPair('metal', () => buildBrushedMetal(texSize, anisotropy));
+        mat = new THREE.MeshStandardMaterial({
+          color,
+          roughness: 0.26,
+          metalness: 0.9,
+          bumpMap: tex.bumpMap,
+          bumpScale: 0.015,
+          envMapIntensity: 1.25,
+          side,
+        });
+        break;
+      }
+      case 'glass': {
+        mat = usePhysical
+          ? new THREE.MeshPhysicalMaterial({
               color,
               roughness: 0.05,
               metalness: 0.08,
@@ -615,66 +676,69 @@ export function createMaterialLibrary(anisotropy: number, quality: QualityLevel)
               polygonOffsetFactor: -2,
               polygonOffsetUnits: -2,
               side,
+            })
+          : new THREE.MeshStandardMaterial({
+              color,
+              roughness: 0.08,
+              metalness: 0.12,
+              transparent: true,
+              opacity: 0.44,
+              depthWrite: false,
+              polygonOffset: true,
+              polygonOffsetFactor: -2,
+              polygonOffsetUnits: -2,
+              side,
             });
-          }
-          return new THREE.MeshStandardMaterial({
-            color,
-            roughness: 0.08,
-            metalness: 0.12,
-            transparent: true,
-            opacity: 0.44,
-            depthWrite: false,
-            polygonOffset: true,
-            polygonOffsetFactor: -2,
-            polygonOffsetUnits: -2,
-            side,
-          });
-        }
-        case 'wood': {
-          const tex = getPair('wood', () => buildWoodTextures(texSize, anisotropy));
-          return new THREE.MeshStandardMaterial({
-            color,
-            map: tex.map,
-            bumpMap: tex.bumpMap,
-            bumpScale: 0.025,
-            roughness: 0.72,
-            metalness: 0.02,
-            side,
-          });
-        }
-        case 'brick': {
-          const tex = getPair('brick', () => buildBrickTextures(texSize, anisotropy));
-          return new THREE.MeshStandardMaterial({
-            color,
-            map: tex.map,
-            bumpMap: tex.bumpMap,
-            bumpScale: 0.045,
-            roughness: 0.88,
-            metalness: 0.0,
-            side,
-          });
-        }
-        case 'grass': {
-          const tex = getPair('grass', () => buildGrassTextures(texSize, anisotropy));
-          return new THREE.MeshStandardMaterial({
-            color,
-            map: tex.map,
-            bumpMap: tex.bumpMap,
-            bumpScale: 0.04,
-            roughness: 0.94,
-            metalness: 0.0,
-            polygonOffset: true,
-            polygonOffsetFactor: -1,
-            polygonOffsetUnits: -1,
-            side,
-          });
-        }
-        case 'water': {
-          const tex = getPair('water', () => buildWaterTextures(texSize, anisotropy));
-          const map = tex.map ? trackWaterTex(tex.map) : undefined;
-          const bumpMap = tex.bumpMap ? trackWaterTex(tex.bumpMap) : undefined;
-          if (usePhysical) {
-            return new THREE.MeshPhysicalMaterial({
+        break;
+      }
+      case 'wood': {
+        const tex = getPair('wood', () => buildWoodTextures(texSize, anisotropy));
+        mat = new THREE.MeshStandardMaterial({
+          color,
+          map: tex.map,
+          bumpMap: tex.bumpMap,
+          bumpScale: 0.025,
+          roughness: 0.72,
+          metalness: 0.02,
+          side,
+        });
+        break;
+      }
+      case 'brick': {
+        const tex = getPair('brick', () => buildBrickTextures(texSize, anisotropy));
+        mat = new THREE.MeshStandardMaterial({
+          color,
+          map: tex.map,
+          bumpMap: tex.bumpMap,
+          bumpScale: 0.045,
+          roughness: 0.88,
+          metalness: 0.0,
+          side,
+        });
+        break;
+      }
+      case 'grass': {
+        const tex = getPair('grass', () => buildGrassTextures(texSize, anisotropy));
+        mat = new THREE.MeshStandardMaterial({
+          color,
+          map: tex.map,
+          bumpMap: tex.bumpMap,
+          bumpScale: 0.04,
+          roughness: 0.94,
+          metalness: 0.0,
+          polygonOffset: true,
+          polygonOffsetFactor: -1,
+          polygonOffsetUnits: -1,
+          side,
+        });
+        break;
+      }
+      case 'water': {
+        const tex = getPair('water', () => buildWaterTextures(texSize, anisotropy));
+        const map = tex.map ? trackWaterTex(tex.map) : undefined;
+        const bumpMap = tex.bumpMap ? trackWaterTex(tex.bumpMap) : undefined;
+        mat = usePhysical
+          ? new THREE.MeshPhysicalMaterial({
               color,
               map,
               bumpMap,
@@ -691,62 +755,113 @@ export function createMaterialLibrary(anisotropy: number, quality: QualityLevel)
               polygonOffsetUnits: -1,
               envMapIntensity: 1.4,
               side: THREE.DoubleSide,
+            })
+          : new THREE.MeshStandardMaterial({
+              color,
+              map,
+              bumpMap,
+              bumpScale: 0.045,
+              roughness: 0.14,
+              metalness: 0.12,
+              transparent: true,
+              opacity: 0.84,
+              depthWrite: false,
+              polygonOffset: true,
+              polygonOffsetFactor: -1,
+              polygonOffsetUnits: -1,
+              side: THREE.DoubleSide,
             });
-          }
-          return new THREE.MeshStandardMaterial({
-            color,
-            map,
-            bumpMap,
-            bumpScale: 0.045,
-            roughness: 0.14,
-            metalness: 0.12,
-            transparent: true,
-            opacity: 0.84,
-            depthWrite: false,
-            polygonOffset: true,
-            polygonOffsetFactor: -1,
-            polygonOffsetUnits: -1,
-            side: THREE.DoubleSide,
-          });
-        }
-        case 'road': {
-          const tex = getPair('road', () => buildRoadTextures(texSize, anisotropy));
-          return new THREE.MeshStandardMaterial({
-            color,
-            map: tex.map,
-            bumpMap: tex.bumpMap,
-            bumpScale: 0.03,
-            roughness: 0.86,
-            metalness: 0.02,
-            polygonOffset: true,
-            polygonOffsetFactor: -1,
-            polygonOffsetUnits: -1,
-            side,
-          });
-        }
-        case 'roofTile': {
-          const tex = getPair('roofTile', () => buildRoofTileTextures(texSize, anisotropy));
-          return new THREE.MeshStandardMaterial({
-            color,
-            map: tex.map,
-            bumpMap: tex.bumpMap,
-            bumpScale: 0.055,
-            roughness: 0.78,
-            metalness: 0.03,
-            side,
-          });
-        }
-        case 'matte':
-        default: {
-          const tex = getPair('matte', () => buildMatteBump(texSize, anisotropy));
-          return new THREE.MeshStandardMaterial({
-            color,
-            bumpMap: tex.bumpMap,
-            bumpScale: 0.008,
-            roughness: 0.88,
-            metalness: 0.0,
-            side,
-          });
+        break;
+      }
+      case 'road': {
+        const tex = getPair('road', () => buildRoadTextures(texSize, anisotropy));
+        mat = new THREE.MeshStandardMaterial({
+          color,
+          map: tex.map,
+          bumpMap: tex.bumpMap,
+          bumpScale: 0.03,
+          roughness: 0.86,
+          metalness: 0.02,
+          polygonOffset: true,
+          polygonOffsetFactor: -1,
+          polygonOffsetUnits: -1,
+          side,
+        });
+        break;
+      }
+      case 'roofTile': {
+        const tex = getPair('roofTile', () => buildRoofTileTextures(texSize, anisotropy));
+        mat = new THREE.MeshStandardMaterial({
+          color,
+          map: tex.map,
+          bumpMap: tex.bumpMap,
+          bumpScale: 0.055,
+          roughness: 0.78,
+          metalness: 0.03,
+          side,
+        });
+        break;
+      }
+      case 'concrete': {
+        const tex = getPair('concrete', () => buildConcreteTextures(texSize, anisotropy));
+        mat = new THREE.MeshStandardMaterial({
+          color,
+          map: tex.map,
+          bumpMap: tex.bumpMap,
+          bumpScale: 0.022,
+          roughness: 0.88,
+          metalness: 0.0,
+          side,
+        });
+        break;
+      }
+      case 'matte':
+      default: {
+        const tex = getPair('matte', () => buildMatteBump(texSize, anisotropy));
+        mat = new THREE.MeshStandardMaterial({
+          color,
+          bumpMap: tex.bumpMap,
+          bumpScale: 0.008,
+          roughness: 0.88,
+          metalness: 0.0,
+          side,
+        });
+        break;
+      }
+    }
+
+    if (realMaps) {
+      applyMapsToMaterial(mat, preset, realMaps);
+    }
+
+    mat.userData.isShared = true;
+    mat.userData.preset = preset;
+    return mat;
+  };
+
+  return {
+    createMaterial(preset, colorHex, side, activeQuality, opts) {
+      const normalizedHex = colorHex.trim().toLowerCase();
+      const patchKey = opts?.grassPatchBlend ? 'p' : 's';
+      const key = `${preset}|${normalizedHex}|${side}|${activeQuality}|${patchKey}`;
+      const existing = sharedMaterials.get(key);
+      if (existing) return existing;
+
+      const mat = buildMaterial(preset, colorHex, side, activeQuality);
+      if (opts?.grassPatchBlend && opts.configurePatchBlend) {
+        opts.configurePatchBlend(mat);
+      }
+      sharedMaterials.set(key, mat);
+      return mat;
+    },
+
+    applyExternalTextureSet(key, maps) {
+      extMaps.set(key, maps);
+      for (const mat of sharedMaterials.values()) {
+        const preset = mat.userData.preset as MaterialPresetId | undefined;
+        if (!preset) continue;
+        if (materialPresetToCC0Key(preset) === key) {
+          applyMapsToMaterial(mat, preset, maps);
         }
       }
     },
@@ -772,15 +887,23 @@ export function createMaterialLibrary(anisotropy: number, quality: QualityLevel)
 
     getGroundTexture(kind) {
       if (kind === 'grass') {
+        const ext = extMaps.get('grass');
+        if (ext) return ext;
         return getPair('grass', () => buildGrassTextures(texSize, anisotropy));
       }
       if (kind === 'earth') {
         return getPair('earth', () => buildEarthTextures(texSize, anisotropy));
       }
+      const ext = extMaps.get('concrete');
+      if (ext) return ext;
       return getPair('concrete', () => buildConcreteTextures(texSize, anisotropy));
     },
 
     dispose() {
+      for (const mat of sharedMaterials.values()) {
+        mat.dispose();
+      }
+      sharedMaterials.clear();
       for (const tex of waterTexRefs) {
         tex.dispose();
       }

@@ -3,9 +3,10 @@ import { EnvironmentPresetConfig } from '@/lib/environment-presets';
 import { SceneObject } from '@/types/scene';
 
 export interface TexturePairLike {
-  map?: THREE.CanvasTexture;
-  bumpMap?: THREE.CanvasTexture;
-  roughnessMap?: THREE.CanvasTexture;
+  map?: THREE.Texture;
+  bumpMap?: THREE.Texture;
+  normalMap?: THREE.Texture;
+  roughnessMap?: THREE.Texture;
 }
 
 const _boxA = new THREE.Box3();
@@ -349,26 +350,29 @@ export function createAntiTilingTerrainMaterial(
 ): THREE.MeshStandardMaterial {
   const repeat = preset.groundKind === 'concrete' ? 28 : 42;
   const map = groundPair.map ? groundPair.map.clone() : null;
-  const bump = groundPair.bumpMap ? groundPair.bumpMap.clone() : null;
-  if (map) {
-    map.needsUpdate = true;
-    map.wrapS = THREE.RepeatWrapping;
-    map.wrapT = THREE.RepeatWrapping;
-    map.repeat.set(repeat, repeat);
-  }
-  if (bump) {
-    bump.needsUpdate = true;
-    bump.wrapS = THREE.RepeatWrapping;
-    bump.wrapT = THREE.RepeatWrapping;
-    bump.repeat.set(repeat, repeat);
+  const normalMap = groundPair.normalMap ? groundPair.normalMap.clone() : null;
+  const roughnessMap = groundPair.roughnessMap ? groundPair.roughnessMap.clone() : null;
+  const bump = !normalMap && groundPair.bumpMap ? groundPair.bumpMap.clone() : null;
+  for (const tex of [map, normalMap, roughnessMap, bump]) {
+    if (!tex) continue;
+    tex.needsUpdate = true;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(repeat, repeat);
   }
 
   const mat = new THREE.MeshStandardMaterial({
     color: new THREE.Color(preset.groundTint),
     map,
+    normalMap,
+    normalScale: new THREE.Vector2(
+      preset.groundKind === 'concrete' ? 0.45 : 0.65,
+      preset.groundKind === 'concrete' ? 0.45 : 0.65,
+    ),
+    roughnessMap,
     bumpMap: bump,
     bumpScale: preset.groundKind === 'concrete' ? 0.012 : 0.038,
-    roughness: 0.96,
+    roughness: roughnessMap ? 1.0 : 0.96,
     metalness: 0.0,
   });
 

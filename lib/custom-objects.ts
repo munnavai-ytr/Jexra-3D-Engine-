@@ -57,14 +57,14 @@ export function disposeObjectSubtree(root: THREE.Object3D) {
     const mesh = node as THREE.Mesh;
     if (!mesh.isMesh) return;
 
-    if (mesh.geometry && !disposedGeos.has(mesh.geometry)) {
+    if (mesh.geometry && !mesh.geometry.userData?.isShared && !disposedGeos.has(mesh.geometry)) {
       mesh.geometry.dispose();
       disposedGeos.add(mesh.geometry);
     }
 
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     for (const mat of mats) {
-      if (!mat || disposedMats.has(mat)) continue;
+      if (!mat || mat.userData?.isShared || disposedMats.has(mat)) continue;
       const std = mat as THREE.MeshStandardMaterial;
       if (std.map && !disposedTex.has(std.map)) {
         std.map.dispose();

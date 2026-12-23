@@ -1,0 +1,127 @@
+{
+  "hdris": {
+    "day": {
+      "id": "kloofendal_48d_partly_cloudy_puresky",
+      "name": "Kloofendal 48d Partly Cloudy (Pure Sky)",
+      "authors": [
+        "Greg Zaal",
+        "Jarod Guest"
+      ],
+      "path": "/assets/hdri/day.hdr",
+      "pageUrl": "https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky",
+      "downloadUrl": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/kloofendal_48d_partly_cloudy_puresky_1k.hdr",
+      "sizeKB": 1401
+    },
+    "sunset": {
+      "id": "qwantani_sunset_puresky",
+      "name": "Qwantani Sunset (Pure Sky)",
+      "authors": [
+        "Greg Zaal",
+        "Jarod Guest"
+      ],
+      "path": "/assets/hdri/sunset.hdr",
+      "pageUrl": "https://polyhaven.com/a/qwantani_sunset_puresky",
+      "downloadUrl": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/qwantani_sunset_puresky_1k.hdr",
+      "sizeKB": 1037
+    },
+    "night": {
+      "id": "kloppenheim_02_puresky",
+      "name": "Kloppenheim 02 (Pure Sky)",
+      "authors": [
+        "Greg Zaal",
+        "Jarod Guest"
+      ],
+      "path": "/assets/hdri/night.hdr",
+      "pageUrl": "https://polyhaven.com/a/kloppenheim_02_puresky",
+      "downloadUrl": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/kloppenheim_02_puresky_1k.hdr",
+      "sizeKB": 1361
+    }
+  },
+  "textures": {
+    "grass": {
+      "id": "grass_ground",
+      "name": "Grass Ground",
+      "authors": [
+        "Charlotte Baglioni"
+      ],
+      "colorPath": "/assets/textures/grass/color.jpg",
+      "normalPath": "/assets/textures/grass/normal.jpg",
+      "roughnessPath": "/assets/textures/grass/roughness.jpg",
+      "pageUrl": "https://polyhaven.com/a/grass_ground",
+      "sizeKB": 167
+    },
+    "road": {
+      "id": "asphalt_02",
+      "name": "Asphalt 02",
+      "authors": [
+        "Rob Tuytel"
+      ],
+      "colorPath": "/assets/textures/road/color.jpg",
+      "normalPath": "/assets/textures/road/normal.jpg",
+      "roughnessPath": "/assets/textures/road/roughness.jpg",
+      "pageUrl": "https://polyhaven.com/a/asphalt_02",
+      "sizeKB": 330
+    },
+    "wood": {
+      "id": "wood_planks",
+      "name": "Wood Planks",
+      "authors": [
+        "Amal Kumar"
+      ],
+      "colorPath": "/assets/textures/wood/color.jpg",
+      "normalPath": "/assets/textures/wood/normal.jpg",
+      "roughnessPath": "/assets/textures/wood/roughness.jpg",
+      "pageUrl": "https://polyhaven.com/a/wood_planks",
+      "sizeKB": 108
+    },
+    "brick": {
+      "id": "brick_wall_001",
+      "name": "Brick Wall 001",
+      "authors": [
+        "Rob Tuytel",
+        "Dimitrios Savva"
+      ],
+      "colorPath": "/assets/textures/brick/color.jpg",
+      "normalPath": "/assets/textures/brick/normal.jpg",
+      "roughnessPath": "/assets/textures/brick/roughness.jpg",
+      "pageUrl": "https://polyhaven.com/a/brick_wall_001",
+      "sizeKB": 245
+    },
+    "roof": {
+      "id": "clay_roof_tiles",
+      "name": "Clay Roof Tiles",
+      "authors": [
+        "Amal Kumar"
+      ],
+      "colorPath": "/assets/textures/roof/color.jpg",
+      "normalPath": "/assets/textures/roof/normal.jpg",
+      "roughnessPath": "/assets/textures/roof/roughness.jpg",
+      "pageUrl": "https://polyhaven.com/a/clay_roof_tiles",
+      "sizeKB": 224
+    },
+    "concrete": {
+      "id": "concrete_floor_02",
+      "name": "Concrete Floor 02",
+      "authors": [
+        "Rob Tuytel"
+      ],
+      "colorPath": "/assets/textures/concrete/color.jpg",
+      "normalPath": "/assets/textures/concrete/normal.jpg",
+      "roughnessPath": "/assets/textures/concrete/roughness.jpg",
+      "pageUrl": "https://polyhaven.com/a/concrete_floor_02",
+      "sizeKB": 254
+    },
+    "metal": {
+      "id": "metal_plate",
+      "name": "Metal Plate",
+      "authors": [
+        "Rob Tuytel"
+      ],
+      "colorPath": "/assets/textures/metal/color.jpg",
+      "normalPath": "/assets/textures/metal/normal.jpg",
+      "roughnessPath": "/assets/textures/metal/roughness.jpg",
+      "pageUrl": "https://polyhaven.com/a/metal_plate",
+      "sizeKB": 186
+    }
+  }
+}

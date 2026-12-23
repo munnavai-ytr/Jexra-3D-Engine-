@@ -28,7 +28,8 @@ export type MaterialPresetId =
   | 'grass'
   | 'water'
   | 'road'
-  | 'roofTile';
+  | 'roofTile'
+  | 'concrete';
 
 export type EnvironmentPresetId = 'day' | 'sunset' | 'night' | 'studio';
 
