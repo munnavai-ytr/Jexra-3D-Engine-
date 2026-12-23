@@ -12,10 +12,25 @@ import {
   SceneLight,
   SceneLightType,
   SceneObject,
+  SceneTerrain,
+  TerrainBrushTool,
+  TerrainPaintLayer,
+  TerrainPresetId,
   TreeBarkId,
   TreeSpeciesId,
   Vec3Tuple,
+  WORLD_HALF,
+  WORLD_MAX_Y,
+  WORLD_MIN_Y,
 } from '@/types/scene';
+import {
+  applyTerrainBrushStroke,
+  cloneTerrain,
+  createDefaultTerrain,
+  sampleTerrainHeightAt,
+  sampleTerrainNormalAt,
+  sanitizeTerrainPatch,
+} from '@/lib/terrain';
 import {
   canEditObjectMesh,
   convertObjectToEditableMesh,
@@ -121,12 +136,12 @@ const ALLOWED_PRESETS: readonly AnimationPresetId[] = [
 const ALLOWED_CAMERA_PRESETS: readonly CameraPresetId[] = ['orbit', 'zoomIn'];
 
 const MIN_SCALE = 0.05;
-const MAX_SCALE = 20;
-const MAX_LARGE_SURFACE_SCALE = 200;
-const MAX_COORD_XZ = 50;
-const MAX_LARGE_SURFACE_COORD_XZ = 120;
-const MIN_COORD_Y = -5;
-const MAX_COORD_Y = 50;
+const MAX_SCALE = 500;
+const MAX_LARGE_SURFACE_SCALE = 500;
+const MAX_COORD_XZ = WORLD_HALF;
+const MAX_LARGE_SURFACE_COORD_XZ = WORLD_HALF;
+const MIN_COORD_Y = WORLD_MIN_Y;
+const MAX_COORD_Y = WORLD_MAX_Y;
 const MAX_ROT_ABS = Math.PI * 16;
 
 export interface AgentToolContext {
@@ -143,6 +158,8 @@ export interface AgentToolContext {
   setCameras?: (next: SceneCamera[]) => void;
   getActiveCameraId?: () => string | null;
   setActiveCameraId?: (id: string | null) => void;
+  getTerrain?: () => SceneTerrain | undefined;
+  setTerrain?: (next: SceneTerrain | undefined) => void;
   onSavedMaterialsChanged?: () => void;
   getAnimation: () => SceneAnimation;
   getEnvironment?: () => EnvironmentPresetId;
@@ -197,10 +214,14 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'add_shapes',
     description:
-      'Add 1 to 30 primitive 3D shapes (cube, sphere, cylinder, cone, plane, roundedBox, torus, capsule, wedge, tube, rock, ground, water). Use a SINGLE "ground" object for land/fields/islands (up to 200x200 scale, zero tiling/gaps, sharp 90° edges) and a SINGLE "water" object for rivers/ponds/lakes/oceans/moats (up to 200x200 scale, two moving normal maps, sky reflection, Fresnel, depth color, edge foam). Every shape must include type, position, rotation, scale, color (#RRGGBB), name, and groupId. Optionally set material (matte, plastic, metal, glass, wood, brick, grass, water, road, roofTile, concrete). NEVER add foliage/sphere blobs for trees — always use create_tree or add_nature! Ground is y=0.',
+      'Add 1 to 30 primitive 3D shapes across the 500x500 world (-250..250 XZ, -40..250 Y). Set placeOnTerrain: true on items to treat position[1] as height above the active terrain surface instead of y=0. Use a SINGLE "ground" or "water" object up to 500x500 scale for flat surfaces/rivers/moats. NEVER add foliage/sphere blobs for trees — always use create_tree or add_nature!',
     parameters: {
       type: 'OBJECT',
       properties: {
+        placeOnTerrain: {
+          type: 'BOOLEAN',
+          description: 'If true and terrain is enabled, adds the terrain surface height at [x,z] to every shape position[1].',
+        },
         shapes: {
           type: 'ARRAY',
           items: {
@@ -234,6 +255,10 @@ export const AGENT_FUNCTION_DECLARATIONS = [
                 description:
                   'Optional surface material preset. Defaults to matte if omitted. Use water for realistic animated water with reflection, Fresnel, depth color & edge foam.',
               },
+              placeOnTerrain: {
+                type: 'BOOLEAN',
+                description: 'Override per shape: if true, adds terrain surface height at [x,z] to position[1].',
+              },
               name: { type: 'STRING' },
               groupId: { type: 'STRING' },
             },
@@ -261,11 +286,15 @@ export const AGENT_FUNCTION_DECLARATIONS = [
           items: { type: 'NUMBER' },
           minItems: 3,
           maxItems: 3,
-          description: 'Ground position [x, 0, z]. y defaults to 0.',
+          description: 'World position [x, y, z] in -250..250 XZ.',
+        },
+        placeOnTerrain: {
+          type: 'BOOLEAN',
+          description: 'If true (recommended on terrain), adds terrain surface height at [x,z] to y.',
         },
         seed: { type: 'NUMBER', description: 'Optional integer seed (1..99999).' },
-        height: { type: 'NUMBER', description: 'Tree height in meters (0.8..10).' },
-        size: { type: 'NUMBER', description: 'Alias for height in meters (0.8..10).' },
+        height: { type: 'NUMBER', description: 'Tree height in meters (0.8..25).' },
+        size: { type: 'NUMBER', description: 'Alias for height in meters (0.8..25).' },
         trunkThickness: { type: 'NUMBER', description: 'Trunk thickness multiplier (0.4..2.2, default 1.0).' },
         branchCount: { type: 'NUMBER', description: 'Main branch count (2..10, default 5).' },
         leafSize: { type: 'NUMBER', description: 'Leaf card size multiplier (0.4..2.2, default 1.0).' },
@@ -287,7 +316,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'add_nature',
     description:
-      'Add GPU-instanced nature ground cover: grassTuft, bush, flowerPatch, or rockCluster. All instances rest on y=0 with gentle breeze sway on plants.',
+      'Add GPU-instanced nature ground cover: grassTuft, bush, flowerPatch, or rockCluster. Set placeOnTerrain: true on terrain so instances sit on hills.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -296,8 +325,9 @@ export const AGENT_FUNCTION_DECLARATIONS = [
           enum: ['grassTuft', 'bush', 'flowerPatch', 'rockCluster'],
         },
         position: { type: 'ARRAY', items: { type: 'NUMBER' }, minItems: 3, maxItems: 3 },
+        placeOnTerrain: { type: 'BOOLEAN' },
         count: { type: 'NUMBER', description: 'Number of instances (1..120).' },
-        spread: { type: 'NUMBER', description: 'Patch diameter in meters (0.6..12).' },
+        spread: { type: 'NUMBER', description: 'Patch diameter in meters (0.6..60).' },
         seed: { type: 'NUMBER', description: 'Variation seed.' },
         color: { type: 'STRING', description: 'Optional #RRGGBB base tint.' },
         wind: { type: 'NUMBER', description: 'Optional wind sway (0..1.2).' },
@@ -310,7 +340,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'update_objects',
     description:
-      'Update position, rotation, scale, color, material, name, groupId, hidden, locked, or tree parameters (species, seed, height, trunkThickness, branchCount, leafSize, leafDensity, leafColor, bark, wind) of existing objects by exact id.',
+      'Update position, rotation, scale, color, material, name, groupId, hidden, locked, or tree parameters of existing objects by exact id.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -321,6 +351,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
             properties: {
               id: { type: 'STRING' },
               position: { type: 'ARRAY', items: { type: 'NUMBER' }, minItems: 3, maxItems: 3 },
+              placeOnTerrain: { type: 'BOOLEAN', description: 'If true, treats position[1] as offset above terrain surface height.' },
               rotation: { type: 'ARRAY', items: { type: 'NUMBER' }, minItems: 3, maxItems: 3 },
               scale: { type: 'ARRAY', items: { type: 'NUMBER' }, minItems: 3, maxItems: 3 },
               color: { type: 'STRING' },
@@ -468,6 +499,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
       properties: {
         assetId: { type: 'STRING' },
         position: { type: 'ARRAY', items: { type: 'NUMBER' }, minItems: 3, maxItems: 3 },
+        placeOnTerrain: { type: 'BOOLEAN' },
         rotation: { type: 'ARRAY', items: { type: 'NUMBER' }, minItems: 3, maxItems: 3 },
         scale: { type: 'ARRAY', items: { type: 'NUMBER' }, minItems: 3, maxItems: 3 },
         name: { type: 'STRING' },
@@ -856,9 +888,88 @@ export const AGENT_FUNCTION_DECLARATIONS = [
     },
   },
   {
+    name: 'create_or_update_terrain',
+    description:
+      'Create, update, or remove the seamless 500x500 open-world terrain (-250..250 XZ). Uses exact 1:1 parameters matching the Terrain panel: enabled, preset (plains, hills, mountains, valley, island, custom), seed, hillsHeight (0..60), hillsScale (0.3..3.0), valleyDepth (0..35), flatness (0..0.95), roughness (0..1), cliffAngle (20..70), snowHeight (5..90), scatterDensity (0..1), grassColor/dirtColor/rockColor/snowColor (#RRGGBB). Set resetSculpt: true to discard brush sculpts.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        enabled: { type: 'BOOLEAN' },
+        preset: { type: 'STRING', enum: ['plains', 'hills', 'mountains', 'valley', 'island', 'custom'] },
+        seed: { type: 'NUMBER' },
+        hillsHeight: { type: 'NUMBER' },
+        hillsScale: { type: 'NUMBER' },
+        valleyDepth: { type: 'NUMBER' },
+        flatness: { type: 'NUMBER' },
+        roughness: { type: 'NUMBER' },
+        cliffAngle: { type: 'NUMBER' },
+        snowHeight: { type: 'NUMBER' },
+        scatterDensity: { type: 'NUMBER' },
+        grassColor: { type: 'STRING' },
+        dirtColor: { type: 'STRING' },
+        rockColor: { type: 'STRING' },
+        snowColor: { type: 'STRING' },
+        resetSculpt: { type: 'BOOLEAN' },
+      },
+    },
+  },
+  {
+    name: 'sculpt_terrain',
+    description:
+      'Apply 1 to 40 sculpt or paint brush strokes on the 500x500 terrain to carve river beds, raise hills/ridges, flatten town plateaus, smooth slopes, or paint dirt paths, rock, grass, or snow.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        strokes: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              tool: {
+                type: 'STRING',
+                enum: ['raise', 'lower', 'hills', 'valleys', 'flatten', 'smooth', 'paint'],
+              },
+              paintLayer: {
+                type: 'STRING',
+                enum: ['grass', 'dirt', 'rock', 'snow'],
+              },
+              x: { type: 'NUMBER', description: 'World X (-250..250).' },
+              z: { type: 'NUMBER', description: 'World Z (-250..250).' },
+              size: { type: 'NUMBER', description: 'Brush radius in meters (2..60).' },
+              strength: { type: 'NUMBER', description: 'Brush strength (0.05..1.0).' },
+              targetHeight: { type: 'NUMBER', description: 'Optional target elevation for flatten tool.' },
+            },
+            required: ['tool', 'x', 'z'],
+          },
+        },
+      },
+      required: ['strokes'],
+    },
+  },
+  {
+    name: 'get_terrain_height',
+    description:
+      'Sample exact terrain surface elevation (y) and slope angle (slopeDeg) at 1 to 50 [x, z] world coordinates before placing buildings or roads.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        points: {
+          type: 'ARRAY',
+          items: {
+            type: 'ARRAY',
+            items: { type: 'NUMBER' },
+            minItems: 2,
+            maxItems: 2,
+          },
+        },
+      },
+      required: ['points'],
+    },
+  },
+  {
     name: 'report_missing_tool',
     description:
-      'Log a missing app capability to the Wishlist page whenever the user asks for something no tool supports (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a web URL directly, skeletal rigging, or un-uploaded logos/GLB files). Note: realistic animated water IS supported via the "water" shape/material (two moving normal maps, sky reflection, Fresnel, depth color, edge foam), and large terrain sheets up to 200 units are supported via "ground". Never pretend an unsupported feature was done.',
+      'Log a missing app capability to the Wishlist page whenever the user asks for something no tool supports (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a web URL directly, skeletal rigging, or un-uploaded logos/GLB files). Note: 500x500 sculpted terrain, realistic animated water, trees, and PBR textures ARE supported. Never pretend an unsupported feature was done.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -900,7 +1011,7 @@ function validatePos(value: unknown, shapeType?: unknown): Vec3Tuple | string {
     value[1] > MAX_COORD_Y ||
     Math.abs(value[2]) > maxXZ
   ) {
-    return `position outside limits (X/Z -${maxXZ}..${maxXZ}, Y -5..50)`;
+    return `position outside limits (X/Z -${maxXZ}..${maxXZ}, Y ${MIN_COORD_Y}..${MAX_COORD_Y})`;
   }
   return roundVec3(value, 3);
 }
@@ -1037,6 +1148,16 @@ export function describeToolCall(name: string, args: Record<string, unknown>): s
       return args.cameraId && args.cameraId !== 'free' ? 'Switch active camera' : 'Return to free camera';
     case 'add_camera_switch':
       return `Camera switch at ${Number(args.time ?? 0).toFixed(1)}s`;
+    case 'create_or_update_terrain':
+      return args.enabled === false
+        ? 'Remove terrain'
+        : `Set terrain (${String(args.preset ?? 'hills')})`;
+    case 'sculpt_terrain': {
+      const count = Array.isArray(args.strokes) ? args.strokes.length : 0;
+      return `Sculpt terrain (${count} ${count === 1 ? 'stroke' : 'strokes'})`;
+    }
+    case 'get_terrain_height':
+      return 'Sample terrain height';
     case 'report_missing_tool':
       return `Save to Wishlist: ${String(args.capability ?? 'feature').slice(0, 28)}`;
     default:
@@ -1063,13 +1184,34 @@ export async function executeAgentTool(
       case 'get_scene': {
         const objects = ctx.getObjects();
         const assets = await getAssetsForProject(ctx.projectId).catch(() => []);
+        const terrainState = ctx.getTerrain?.();
         return {
           ok: true,
           toolName: name,
           label,
           response: {
+            worldSize: 500,
             selectedId: ctx.selectedId,
             environment: ctx.getEnvironment?.() ?? 'day',
+            terrain: terrainState
+              ? {
+                  enabled: terrainState.enabled,
+                  preset: terrainState.preset,
+                  seed: terrainState.seed,
+                  hillsHeight: terrainState.hillsHeight,
+                  hillsScale: terrainState.hillsScale,
+                  valleyDepth: terrainState.valleyDepth,
+                  flatness: terrainState.flatness,
+                  roughness: terrainState.roughness,
+                  cliffAngle: terrainState.cliffAngle,
+                  snowHeight: terrainState.snowHeight,
+                  scatterDensity: terrainState.scatterDensity,
+                  grassColor: terrainState.grassColor,
+                  dirtColor: terrainState.dirtColor,
+                  rockColor: terrainState.rockColor,
+                  snowColor: terrainState.snowColor,
+                }
+              : { enabled: false },
             objectCount: objects.length,
             objects: serializeForAi(objects),
             groupModifiers: ctx.getGroupModifiers?.() ?? {},
@@ -1189,10 +1331,31 @@ export async function executeAgentTool(
           while (usedIds.has(id)) id = createId(type as PrimitiveShapeType);
           usedIds.add(id);
 
+          const activeTerrain = ctx.getTerrain?.();
+          const groundSnap =
+            item.placeOnTerrain !== undefined
+              ? item.placeOnTerrain === true
+              : args.placeOnTerrain === true;
+          const rawVec = pos as Vec3Tuple;
+          const finalPos: Vec3Tuple =
+            groundSnap && activeTerrain?.enabled
+              ? roundVec3(
+                  [
+                    rawVec[0],
+                    Math.max(
+                      MIN_COORD_Y,
+                      Math.min(MAX_COORD_Y, rawVec[1] + sampleTerrainHeightAt(activeTerrain, rawVec[0], rawVec[2])),
+                    ),
+                    rawVec[2],
+                  ],
+                  3,
+                )
+              : rawVec;
+
           newObjs.push({
             id,
             type: type as PrimitiveShapeType,
-            position: pos as Vec3Tuple,
+            position: finalPos,
             rotation: rot as Vec3Tuple,
             scale: sc as Vec3Tuple,
             color: color as string,
@@ -1281,7 +1444,22 @@ export async function executeAgentTool(
               issues.push(`updates[${i}]: ${p}`);
               continue;
             }
-            target.position = p;
+            const activeTerrain = ctx.getTerrain?.();
+            if (patch.placeOnTerrain === true && activeTerrain?.enabled) {
+              target.position = roundVec3(
+                [
+                  p[0],
+                  Math.max(
+                    MIN_COORD_Y,
+                    Math.min(MAX_COORD_Y, p[1] + sampleTerrainHeightAt(activeTerrain, p[0], p[2])),
+                  ),
+                  p[2],
+                ],
+                3,
+              );
+            } else {
+              target.position = p;
+            }
           }
           if (patch.rotation !== undefined) {
             const r = validateRot(patch.rotation);
@@ -1333,7 +1511,7 @@ export async function executeAgentTool(
             }
             const hVal = typeof patch.height === 'number' ? patch.height : patch.size;
             if (typeof hVal === 'number' && Number.isFinite(hVal)) {
-              target.treeSize = roundNum(Math.max(0.8, Math.min(10, hVal)), 2);
+              target.treeSize = roundNum(Math.max(0.8, Math.min(25, hVal)), 2);
             }
             if (typeof patch.trunkThickness === 'number' && Number.isFinite(patch.trunkThickness)) {
               target.treeTrunkThickness = roundNum(Math.max(0.4, Math.min(2.2, patch.trunkThickness)), 2);
@@ -1447,13 +1625,13 @@ export async function executeAgentTool(
         const targetId = typeof args.targetId === 'string' ? args.targetId.trim() : '';
         const offX =
           typeof args.offsetX === 'number' && Number.isFinite(args.offsetX)
-            ? Math.max(-20, Math.min(20, args.offsetX))
+            ? Math.max(-MAX_COORD_XZ, Math.min(MAX_COORD_XZ, args.offsetX))
             : kind === 'group'
               ? 2.2
               : 1.4;
         const offZ =
           typeof args.offsetZ === 'number' && Number.isFinite(args.offsetZ)
-            ? Math.max(-20, Math.min(20, args.offsetZ))
+            ? Math.max(-MAX_COORD_XZ, Math.min(MAX_COORD_XZ, args.offsetZ))
             : 0;
 
         const current = ctx.getObjects();
@@ -1670,7 +1848,7 @@ export async function executeAgentTool(
           typeof rawPos[0] === 'number' && Number.isFinite(rawPos[0])
             ? roundNum(Math.max(-MAX_COORD_XZ, Math.min(MAX_COORD_XZ, rawPos[0])), 3)
             : 0;
-        const y =
+        const rawY =
           typeof rawPos[1] === 'number' && Number.isFinite(rawPos[1])
             ? roundNum(Math.max(MIN_COORD_Y, Math.min(MAX_COORD_Y, rawPos[1])), 3)
             : 0;
@@ -1678,12 +1856,20 @@ export async function executeAgentTool(
           typeof rawPos[2] === 'number' && Number.isFinite(rawPos[2])
             ? roundNum(Math.max(-MAX_COORD_XZ, Math.min(MAX_COORD_XZ, rawPos[2])), 3)
             : 0;
+        const activeTerrain = ctx.getTerrain?.();
+        const y =
+          args.placeOnTerrain === true && activeTerrain?.enabled
+            ? roundNum(
+                Math.max(MIN_COORD_Y, Math.min(MAX_COORD_Y, rawY + sampleTerrainHeightAt(activeTerrain, x, z))),
+                3,
+              )
+            : rawY;
         const defaultSize =
           species === 'pine' ? 4.0 : species === 'bush' ? 1.35 : species === 'aspen' ? 3.5 : 3.4;
         const heightInput = typeof args.height === 'number' ? args.height : args.size;
         const size =
           typeof heightInput === 'number' && Number.isFinite(heightInput)
-            ? roundNum(Math.max(0.8, Math.min(10, heightInput)), 2)
+            ? roundNum(Math.max(0.8, Math.min(25, heightInput)), 2)
             : defaultSize;
         const seed =
           typeof args.seed === 'number' && Number.isFinite(args.seed)
@@ -1790,6 +1976,18 @@ export async function executeAgentTool(
           typeof rawPos[2] === 'number' && Number.isFinite(rawPos[2])
             ? roundNum(Math.max(-MAX_COORD_XZ, Math.min(MAX_COORD_XZ, rawPos[2])), 3)
             : 0;
+        const rawY =
+          typeof rawPos[1] === 'number' && Number.isFinite(rawPos[1])
+            ? roundNum(Math.max(MIN_COORD_Y, Math.min(MAX_COORD_Y, rawPos[1])), 3)
+            : 0;
+        const activeTerrain = ctx.getTerrain?.();
+        const y =
+          args.placeOnTerrain === true && activeTerrain?.enabled
+            ? roundNum(
+                Math.max(MIN_COORD_Y, Math.min(MAX_COORD_Y, rawY + sampleTerrainHeightAt(activeTerrain, x, z))),
+                3,
+              )
+            : rawY;
         const defaultCount =
           kind === 'grassTuft' ? 36 : kind === 'flowerPatch' ? 22 : kind === 'bush' ? 6 : 7;
         const defaultColor =
@@ -1806,7 +2004,7 @@ export async function executeAgentTool(
             : defaultCount;
         const spread =
           typeof args.spread === 'number' && Number.isFinite(args.spread)
-            ? roundNum(Math.max(0.6, Math.min(12, args.spread)), 2)
+            ? roundNum(Math.max(0.6, Math.min(60, args.spread)), 2)
             : 3.2;
         const seed =
           typeof args.seed === 'number' && Number.isFinite(args.seed)
@@ -1823,7 +2021,7 @@ export async function executeAgentTool(
         const cluster: SceneObject = {
           id: createId('nature'),
           type: 'nature',
-          position: [x, 0, z],
+          position: [x, y, z],
           rotation: [0, 0, 0],
           scale: [1, 1, 1],
           color,
@@ -1994,10 +2192,25 @@ export async function executeAgentTool(
         }
         const current = ctx.getObjects();
         const fallback = findNextSpawnPosition('glb', current);
-        const pos =
+        const basePos =
           args.position !== undefined && typeof validatePos(args.position) !== 'string'
             ? (validatePos(args.position) as Vec3Tuple)
             : ([fallback[0], 0, fallback[2]] as Vec3Tuple);
+        const activeTerrain = ctx.getTerrain?.();
+        const pos: Vec3Tuple =
+          args.placeOnTerrain === true && activeTerrain?.enabled
+            ? roundVec3(
+                [
+                  basePos[0],
+                  Math.max(
+                    MIN_COORD_Y,
+                    Math.min(MAX_COORD_Y, basePos[1] + sampleTerrainHeightAt(activeTerrain, basePos[0], basePos[2])),
+                  ),
+                  basePos[2],
+                ],
+                3,
+              )
+            : basePos;
         const rot =
           args.rotation !== undefined && typeof validateRot(args.rotation) !== 'string'
             ? (validateRot(args.rotation) as Vec3Tuple)
@@ -3016,6 +3229,173 @@ export async function executeAgentTool(
           label,
           mutated: true,
           response: { cameraId: cam.id, name: cam.name, time: t, cut },
+        };
+      }
+
+      case 'create_or_update_terrain': {
+        if (!ctx.setTerrain) {
+          return { ok: false, toolName: name, label, response: { error: 'Terrain editing unavailable.' } };
+        }
+        if (args.enabled === false) {
+          ctx.setTerrain(undefined);
+          return {
+            ok: true,
+            toolName: name,
+            label: 'Remove terrain',
+            mutated: true,
+            response: { enabled: false },
+          };
+        }
+        const existing = ctx.getTerrain?.();
+        const presetId = (
+          typeof args.preset === 'string' &&
+          ['plains', 'hills', 'mountains', 'valley', 'island', 'custom'].includes(args.preset)
+            ? args.preset
+            : existing?.preset ?? 'hills'
+        ) as TerrainPresetId;
+
+        const base =
+          !existing?.enabled
+            ? createDefaultTerrain(presetId === 'custom' ? 'hills' : presetId, typeof args.seed === 'number' ? args.seed : 42)
+            : existing;
+
+        const shapeChanged =
+          args.preset !== undefined ||
+          args.seed !== undefined ||
+          args.hillsHeight !== undefined ||
+          args.hillsScale !== undefined ||
+          args.valleyDepth !== undefined ||
+          args.flatness !== undefined ||
+          args.roughness !== undefined ||
+          args.resetSculpt === true;
+
+        const patch: Partial<SceneTerrain> = {
+          enabled: true,
+          ...(args.preset !== undefined ? { preset: presetId } : {}),
+          ...(typeof args.seed === 'number' ? { seed: args.seed } : {}),
+          ...(typeof args.hillsHeight === 'number' ? { hillsHeight: args.hillsHeight } : {}),
+          ...(typeof args.hillsScale === 'number' ? { hillsScale: args.hillsScale } : {}),
+          ...(typeof args.valleyDepth === 'number' ? { valleyDepth: args.valleyDepth } : {}),
+          ...(typeof args.flatness === 'number' ? { flatness: args.flatness } : {}),
+          ...(typeof args.roughness === 'number' ? { roughness: args.roughness } : {}),
+          ...(typeof args.cliffAngle === 'number' ? { cliffAngle: args.cliffAngle } : {}),
+          ...(typeof args.snowHeight === 'number' ? { snowHeight: args.snowHeight } : {}),
+          ...(typeof args.scatterDensity === 'number' ? { scatterDensity: args.scatterDensity } : {}),
+          ...(normalizeColor(args.grassColor) ? { grassColor: normalizeColor(args.grassColor)! } : {}),
+          ...(normalizeColor(args.dirtColor) ? { dirtColor: normalizeColor(args.dirtColor)! } : {}),
+          ...(normalizeColor(args.rockColor) ? { rockColor: normalizeColor(args.rockColor)! } : {}),
+          ...(normalizeColor(args.snowColor) ? { snowColor: normalizeColor(args.snowColor)! } : {}),
+          ...(args.resetSculpt === true ? { splatB64: undefined } : {}),
+        };
+
+        const nextTerrain = sanitizeTerrainPatch(base, patch, shapeChanged);
+        ctx.setTerrain(nextTerrain);
+        return {
+          ok: true,
+          toolName: name,
+          label: `Set terrain (${nextTerrain.preset})`,
+          mutated: true,
+          response: {
+            enabled: nextTerrain.enabled,
+            preset: nextTerrain.preset,
+            seed: nextTerrain.seed,
+            hillsHeight: nextTerrain.hillsHeight,
+            hillsScale: nextTerrain.hillsScale,
+            valleyDepth: nextTerrain.valleyDepth,
+            flatness: nextTerrain.flatness,
+            roughness: nextTerrain.roughness,
+            cliffAngle: nextTerrain.cliffAngle,
+            snowHeight: nextTerrain.snowHeight,
+            scatterDensity: nextTerrain.scatterDensity,
+            grassColor: nextTerrain.grassColor,
+            dirtColor: nextTerrain.dirtColor,
+            rockColor: nextTerrain.rockColor,
+            snowColor: nextTerrain.snowColor,
+          },
+        };
+      }
+
+      case 'sculpt_terrain': {
+        if (!ctx.setTerrain) {
+          return { ok: false, toolName: name, label, response: { error: 'Terrain sculpting unavailable.' } };
+        }
+        const strokes = Array.isArray(args.strokes) ? args.strokes : null;
+        if (!strokes || strokes.length === 0) {
+          return { ok: false, toolName: name, label, response: { error: 'strokes must be a non-empty array.' } };
+        }
+        const capped = strokes.slice(0, 40);
+        let curr = ctx.getTerrain?.();
+        if (!curr?.enabled) {
+          curr = createDefaultTerrain('hills');
+        } else {
+          curr = cloneTerrain(curr)!;
+        }
+        const allowedTools: TerrainBrushTool[] = ['raise', 'lower', 'hills', 'valleys', 'flatten', 'smooth', 'paint'];
+        const allowedLayers: TerrainPaintLayer[] = ['grass', 'dirt', 'rock', 'snow'];
+        let appliedCount = 0;
+
+        for (const item of capped) {
+          if (!item || typeof item !== 'object') continue;
+          const s = item as Record<string, unknown>;
+          const toolRaw = String(s.tool ?? 'raise') as TerrainBrushTool;
+          if (!allowedTools.includes(toolRaw)) continue;
+          const x = typeof s.x === 'number' && Number.isFinite(s.x) ? Math.max(-WORLD_HALF, Math.min(WORLD_HALF, s.x)) : 0;
+          const z = typeof s.z === 'number' && Number.isFinite(s.z) ? Math.max(-WORLD_HALF, Math.min(WORLD_HALF, s.z)) : 0;
+          const size = typeof s.size === 'number' && Number.isFinite(s.size) ? Math.max(2, Math.min(60, s.size)) : 16;
+          const strength = typeof s.strength === 'number' && Number.isFinite(s.strength) ? Math.max(0.05, Math.min(1, s.strength)) : 0.5;
+          const layerRaw = String(s.paintLayer ?? 'dirt') as TerrainPaintLayer;
+          const paintLayer: TerrainPaintLayer = allowedLayers.includes(layerRaw) ? layerRaw : 'dirt';
+          const targetHeight = typeof s.targetHeight === 'number' && Number.isFinite(s.targetHeight) ? s.targetHeight : undefined;
+
+          const res = applyTerrainBrushStroke(curr, toolRaw, paintLayer, x, z, size, strength, targetHeight);
+          curr = res.terrain;
+          appliedCount++;
+        }
+
+        if (appliedCount === 0) {
+          return { ok: false, toolName: name, label, response: { error: 'No valid terrain strokes provided.' } };
+        }
+        ctx.setTerrain(curr);
+        return {
+          ok: true,
+          toolName: name,
+          label: `Sculpt terrain (${appliedCount} ${appliedCount === 1 ? 'stroke' : 'strokes'})`,
+          mutated: true,
+          response: { appliedStrokes: appliedCount },
+        };
+      }
+
+      case 'get_terrain_height': {
+        const points = Array.isArray(args.points) ? args.points.slice(0, 50) : null;
+        if (!points || points.length === 0) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: 'points must be a non-empty array of [x, z] coordinates.' },
+          };
+        }
+        const curr = ctx.getTerrain?.();
+        const samples = points.map((pt) => {
+          const arr = Array.isArray(pt) ? pt : [0, 0];
+          const x = typeof arr[0] === 'number' && Number.isFinite(arr[0]) ? Math.max(-WORLD_HALF, Math.min(WORLD_HALF, arr[0])) : 0;
+          const z = typeof arr[1] === 'number' && Number.isFinite(arr[1]) ? Math.max(-WORLD_HALF, Math.min(WORLD_HALF, arr[1])) : 0;
+          if (!curr?.enabled) {
+            return { x: roundNum(x, 2), z: roundNum(z, 2), y: 0, slopeDeg: 0 };
+          }
+          const y = roundNum(sampleTerrainHeightAt(curr, x, z), 3);
+          const n = sampleTerrainNormalAt(curr, x, z);
+          const slopeDeg = roundNum((Math.acos(Math.max(-1, Math.min(1, n[1]))) * 180) / Math.PI, 1);
+          return { x: roundNum(x, 2), z: roundNum(z, 2), y, slopeDeg };
+        });
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          response: {
+            terrainEnabled: Boolean(curr?.enabled),
+            samples,
+          },
         };
       }
 

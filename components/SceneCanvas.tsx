@@ -13,6 +13,7 @@ import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import {
+  CameraNavMode,
   EditModeState,
   EditableMeshData,
   EnvironmentPresetId,
@@ -25,10 +26,20 @@ import {
   SceneCamera,
   SceneLight,
   SceneObject,
+  SceneTerrain,
   StudioSettings,
+  TerrainBrushState,
   TransformMode,
   Vec3Tuple,
+  WORLD_HALF,
+  WORLD_MIN_Y,
 } from '@/types/scene';
+import {
+  DEFAULT_TERRAIN_BRUSH,
+  TerrainChunkManager,
+  applyTerrainBrushStroke,
+  sampleTerrainHeightAt,
+} from '@/lib/terrain';
 import { SceneAnimation } from '@/types/animation';
 import {
   applyTransformToMeshSelection,
@@ -122,6 +133,7 @@ export interface TransformUpdateItem {
 
 export interface SceneCanvasHandle {
   resetCamera: () => void;
+  focusSelected: () => void;
   captureThumbnail: () => string | null;
   exportPng: (fileName: string) => void;
   exportGlb: (fileName: string) => Promise<void>;
@@ -135,6 +147,12 @@ export interface SceneCanvasHandle {
   captureInspectionViews: () => { front: string; side: string; top: string } | null;
 }
 
+export interface MoveJoystickInput {
+  x: number; // -1..1 strafe
+  y: number; // -1..1 forward/back
+  upDown: number; // -1..1 ascend/descend
+}
+
 interface SceneCanvasProps {
   objects: SceneObject[];
   groupModifiers?: GroupModifiersMap;
@@ -144,6 +162,11 @@ interface SceneCanvasProps {
   activeCameraId?: string | null;
   selectedCameraId?: string | null;
   editMode?: EditModeState | null;
+  terrain?: SceneTerrain;
+  cameraNavMode?: CameraNavMode;
+  navSpeed?: number;
+  moveInputRef?: React.MutableRefObject<MoveJoystickInput>;
+  terrainBrush?: TerrainBrushState;
   selectedIds: string[];
   transformMode: TransformMode | null;
   settings: StudioSettings;
@@ -158,6 +181,8 @@ interface SceneCanvasProps {
   onSelectCamera?: (id: string | null) => void;
   onSelectSubElement?: (index: number, additive: boolean) => void;
   onEditMeshChange?: (objectId: string, nextMesh: EditableMeshData, commit: boolean) => void;
+  onTerrainPreview?: (terrain: SceneTerrain) => void;
+  onTerrainCommit?: (terrain: SceneTerrain, baselineBeforeStroke: SceneTerrain) => void;
   uiScale?: number;
 }
 
@@ -520,12 +545,19 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       animation = null,
       playheadTime = 0,
       isPlaying = false,
+      terrain,
+      cameraNavMode = 'orbit',
+      navSpeed = 14,
+      moveInputRef,
+      terrainBrush = DEFAULT_TERRAIN_BRUSH,
       onSelectObject,
       onTransformCommit,
       onSelectLight,
       onSelectCamera,
       onSelectSubElement,
       onEditMeshChange,
+      onTerrainPreview,
+      onTerrainCommit,
       uiScale = 1,
     },
     ref,
@@ -539,6 +571,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     const onSelectCameraRef = useRef(onSelectCamera);
     const onSelectSubElementRef = useRef(onSelectSubElement);
     const onEditMeshChangeRef = useRef(onEditMeshChange);
+    const onTerrainPreviewRef = useRef(onTerrainPreview);
+    const onTerrainCommitRef = useRef(onTerrainCommit);
     const objectsRef = useRef(objects);
     const groupModifiersRef = useRef<GroupModifiersMap>(groupModifiers);
     const lightsRef = useRef<SceneLight[]>(lights);
@@ -547,6 +581,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     const activeCameraIdRef = useRef<string | null>(activeCameraId);
     const selectedCameraIdRef = useRef<string | null>(selectedCameraId);
     const editModeRef = useRef<EditModeState | null>(editMode);
+    const terrainRef = useRef<SceneTerrain | undefined>(terrain);
+    const cameraNavModeRef = useRef<CameraNavMode>(cameraNavMode);
+    const navSpeedRef = useRef(navSpeed);
+    const moveJoystickRef = useRef(moveInputRef);
+    const terrainBrushRef = useRef<TerrainBrushState>(terrainBrush);
     const selectedIdsRef = useRef(selectedIds);
     const transformModeRef = useRef(transformMode);
     const settingsRef = useRef(settings);
@@ -563,6 +602,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     onSelectCameraRef.current = onSelectCamera;
     onSelectSubElementRef.current = onSelectSubElement;
     onEditMeshChangeRef.current = onEditMeshChange;
+    onTerrainPreviewRef.current = onTerrainPreview;
+    onTerrainCommitRef.current = onTerrainCommit;
     objectsRef.current = objects;
     groupModifiersRef.current = groupModifiers;
     lightsRef.current = lights;
@@ -571,6 +612,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     activeCameraIdRef.current = activeCameraId;
     selectedCameraIdRef.current = selectedCameraId;
     editModeRef.current = editMode;
+    terrainRef.current = terrain;
+    cameraNavModeRef.current = cameraNavMode;
+    navSpeedRef.current = navSpeed;
+    moveJoystickRef.current = moveInputRef;
+    terrainBrushRef.current = terrainBrush;
     selectedIdsRef.current = selectedIds;
     transformModeRef.current = transformMode;
     settingsRef.current = settings;
@@ -589,7 +635,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       syncCustomLights: () => void;
       syncSavedCameras: () => void;
       syncEditOverlay: () => void;
+      syncTerrain: () => void;
+      syncNavMode: () => void;
       resetCamera: () => void;
+      focusSelected: () => void;
       captureThumbnail: () => string | null;
       exportPng: (fileName: string) => void;
       exportGlb: (fileName: string) => Promise<void>;
@@ -605,6 +654,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
     useImperativeHandle(ref, () => ({
       resetCamera: () => apiRef.current?.resetCamera(),
+      focusSelected: () => apiRef.current?.focusSelected(),
       captureThumbnail: () => apiRef.current?.captureThumbnail() ?? null,
       exportPng: (fileName: string) => apiRef.current?.exportPng(fileName),
       exportGlb: async (fileName: string) => {
@@ -646,7 +696,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       const width = container.clientWidth || window.innerWidth;
       const height = container.clientHeight || window.innerHeight;
 
-      const camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 480);
+      const camera = new THREE.PerspectiveCamera(45, width / height, 0.15, 1400);
       camera.position.copy(DEFAULT_CAM_POS);
 
       const getTargetPixelRatio = (q: QualityLevel): number => {
@@ -722,8 +772,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         uSunColor: { value: new THREE.Color(initialEnv.sunColor) },
         uSunIntensity: { value: initWaterSky.sunIntensity },
         uFogColor: { value: new THREE.Color(initialEnv.fogColor) },
-        uFogNear: { value: Math.min(initialEnv.fogNear, 28) },
-        uFogFar: { value: Math.max(initialEnv.fogFar, 138) },
+        uFogNear: { value: initialEnv.fogNear },
+        uFogFar: { value: initialEnv.fogFar },
         uDepthTex: { value: null },
         uUseDepthTex: { value: 0 },
         uResolution: { value: new THREE.Vector2(Math.max(1, width), Math.max(1, height)) },
@@ -779,8 +829,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         } else {
           waterSharedUniforms.uSkyHorizon.value.copy(sky.horizon);
           waterSharedUniforms.uFogColor.value.set(preset.fogColor);
-          waterSharedUniforms.uFogNear.value = Math.min(preset.fogNear, 28);
-          waterSharedUniforms.uFogFar.value = Math.max(preset.fogFar, 138);
+          waterSharedUniforms.uFogNear.value = preset.fogNear;
+          waterSharedUniforms.uFogFar.value = preset.fogFar;
         }
         waterSharedUniforms.uSunDir.value.set(...preset.sunPosition).normalize();
         waterSharedUniforms.uSunColor.value.set(preset.sunColor);
@@ -927,22 +977,56 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       rimLight.position.set(...initialEnv.rimPosition);
       scene.add(rimLight);
 
-      // Large circular anti-tiling terrain disc that dissolves seamlessly into horizon fog
-      const groundGeo = new THREE.CircleGeometry(280, 96);
+      // Large circular anti-tiling ground disc (hidden when seamless 500x500 3D Terrain is enabled)
+      const groundGeo = new THREE.CircleGeometry(620, 96);
       const terrainUniformsRef: { current: TerrainUniformRefs | null } = { current: null };
       const groundPair = matLib.getGroundTexture(initialEnv.groundKind);
       let groundMat = createAntiTilingTerrainMaterial(initialEnv, groundPair, terrainUniformsRef);
       if (terrainUniformsRef.current) {
-        terrainUniformsRef.current.fadeStart.value = 38.0;
-        terrainUniformsRef.current.fadeEnd.value = 148.0;
+        terrainUniformsRef.current.fadeStart.value = 95.0;
+        terrainUniformsRef.current.fadeEnd.value = 340.0;
       }
       const groundMesh = new THREE.Mesh(groundGeo, groundMat);
       groundMesh.rotation.x = -Math.PI / 2;
       groundMesh.position.y = -0.016;
       groundMesh.receiveShadow = settingsRef.current.showShadows;
+      groundMesh.visible = !(terrainRef.current?.enabled);
       groundMesh.renderOrder = -3;
       groundMesh.name = '__env_ground';
       scene.add(groundMesh);
+
+      // 500x500 chunked LOD open-world terrain + near-camera instanced grass/rocks
+      const terrainManager = new TerrainChunkManager();
+      terrainManager.group.visible = Boolean(terrainRef.current?.enabled);
+      scene.add(terrainManager.group);
+
+      // Interactive 3D Terrain Brush ring cursor (hidden during depth/export passes)
+      const brushCursorGroup = new THREE.Group();
+      brushCursorGroup.name = '__terrain_brush_cursor';
+      brushCursorGroup.visible = false;
+      const brushRingMat = new THREE.MeshBasicMaterial({
+        color: '#2563EB',
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.78,
+        depthTest: false,
+      });
+      const brushRingMesh = new THREE.Mesh(new THREE.RingGeometry(0.92, 1.0, 48), brushRingMat);
+      brushRingMesh.rotation.x = -Math.PI / 2;
+      brushRingMesh.renderOrder = 992;
+      brushCursorGroup.add(brushRingMesh);
+      const brushCenterDotMat = new THREE.MeshBasicMaterial({
+        color: '#FFFFFF',
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.9,
+        depthTest: false,
+      });
+      const brushCenterDot = new THREE.Mesh(new THREE.CircleGeometry(0.06, 16), brushCenterDotMat);
+      brushCenterDot.rotation.x = -Math.PI / 2;
+      brushCenterDot.renderOrder = 993;
+      brushCursorGroup.add(brushCenterDot);
+      scene.add(brushCursorGroup);
 
       // Soft atmospheric horizon band that dissolves the far ground edge into the HDRI sky
       const horizonHaze = createHorizonHazeBand(initialEnv.fogColor);
@@ -1025,7 +1109,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       orbitControls.enablePan = true;
       orbitControls.maxPolarAngle = Math.PI / 2 - 0.015;
       orbitControls.minDistance = 1.8;
-      orbitControls.maxDistance = 180;
+      orbitControls.maxDistance = 440;
       orbitControls.target.copy(DEFAULT_CAM_TARGET);
       orbitControls.touches = {
         ONE: THREE.TOUCH.ROTATE,
@@ -1109,9 +1193,33 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       let renderDirty = false;
       let disposed = false;
       let resettingCamera = false;
+      let focusAnimTarget: { pos: THREE.Vector3; target: THREE.Vector3 } | null = null;
       let isGizmoDragging = false;
       let gizmoJustEndedAt = 0;
       let lastResetTime = performance.now();
+
+      // Walk / Fly first-person navigation & terrain brush stroke state
+      let navYaw = 0;
+      let navPitch = -0.18;
+      let lastNavMode: CameraNavMode = cameraNavModeRef.current;
+      let lastWalkFlyMs = performance.now();
+      const pressedKeys = new Set<string>();
+      const _navForward = new THREE.Vector3();
+      const _navRight = new THREE.Vector3();
+      const _navEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+      const _shadowFocusVec = new THREE.Vector3();
+      let terrainStrokeActive = false;
+      let terrainStrokeBaseline: SceneTerrain | null = null;
+      let terrainLatestWorking: SceneTerrain | null = null;
+      let terrainFlattenTargetY: number | null = null;
+      let isLookDragging = false;
+      let lookDragStart = { x: 0, y: 0, yaw: 0, pitch: 0 };
+
+      function syncYawPitchFromCamera() {
+        camera.getWorldDirection(_navForward);
+        navYaw = Math.atan2(-_navForward.x, -_navForward.z);
+        navPitch = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(_navForward.y, -0.98, 0.98)), -1.42, 1.42);
+      }
 
       function releaseGroupPivotToScene() {
         if (activePivotIds.length === 0) return;
@@ -1244,11 +1352,18 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
       function fitShadowCameraNow() {
         const preset = getEnvironmentPreset(environmentRef.current);
+        if (cameraNavModeRef.current === 'orbit') {
+          _shadowFocusVec.copy(orbitControls.target);
+        } else {
+          camera.getWorldDirection(_shadowFocusVec);
+          _shadowFocusVec.multiplyScalar(14).add(camera.position);
+        }
         fitShadowCameraToBounds(
           keyLight,
           preset.sunPosition,
           getShadowWorldBox() ?? getSceneWorldBox(),
           getShadowMapSize(activeQuality),
+          _shadowFocusVec,
         );
       }
 
@@ -1263,6 +1378,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         let usedCount = 0;
         const hiddenNow = getHiddenOrSuppressedIds(objectsRef.current);
+        const activeTerrain = terrainRef.current;
         for (const item of objectsRef.current) {
           if (hiddenNow.has(item.id)) continue;
           if (
@@ -1280,12 +1396,14 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           _tmpBox.setFromObject(obj);
           if (_tmpBox.isEmpty()) continue;
 
-          // Only add contact shadows for objects close to the ground plane
-          const heightAbove = Math.max(0, _tmpBox.min.y);
-          if (heightAbove >= 0.9) continue;
-
           _tmpBox.getSize(_tmpSize);
           _tmpBox.getCenter(_tmpCenter);
+          const surfaceY = sampleTerrainHeightAt(activeTerrain, _tmpCenter.x, _tmpCenter.z);
+
+          // Add contact shadows for objects close to flat ground or sculpted terrain surface
+          const heightAbove = Math.max(0, _tmpBox.min.y - surfaceY);
+          if (heightAbove >= 0.9) continue;
+
           const footprintW = THREE.MathUtils.clamp(_tmpSize.x * 1.18, 0.28, 18);
           const footprintD = THREE.MathUtils.clamp(_tmpSize.z * 1.18, 0.28, 18);
           const fade = 1 - THREE.MathUtils.clamp(heightAbove / 0.9, 0, 1);
@@ -1311,7 +1429,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           }
 
           decal.visible = true;
-          decal.position.set(_tmpCenter.x, 0.005, _tmpCenter.z);
+          decal.position.set(_tmpCenter.x, surfaceY + 0.008, _tmpCenter.z);
           decal.scale.set(footprintW, footprintD, 1);
           (decal.material as THREE.MeshBasicMaterial).opacity = opacity;
           usedCount += 1;
@@ -1387,6 +1505,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const prevLightHelpers = lightHelpersGroup.visible;
         const prevCamHelpers = cameraHelpersGroup.visible;
         const prevEditOverlay = editOverlayGroup.visible;
+        const prevBrush = brushCursorGroup.visible;
         const prevBg = scene.background;
         const hiddenNodes: THREE.Object3D[] = [];
 
@@ -1400,6 +1519,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         lightHelpersGroup.visible = false;
         cameraHelpersGroup.visible = false;
         editOverlayGroup.visible = false;
+        brushCursorGroup.visible = false;
         scene.background = null;
 
         for (const root of objectMap.values()) {
@@ -1432,6 +1552,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         lightHelpersGroup.visible = prevLightHelpers;
         cameraHelpersGroup.visible = prevCamHelpers;
         editOverlayGroup.visible = prevEditOverlay;
+        brushCursorGroup.visible = prevBrush;
 
         waterSharedUniforms.uDepthTex.value = target.depthTexture;
         waterSharedUniforms.uUseDepthTex.value = 1;
@@ -1481,6 +1602,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             const prevLightHelpers = lightHelpersGroup.visible;
             const prevCamHelpers = cameraHelpersGroup.visible;
             const prevEditOverlay = editOverlayGroup.visible;
+            const prevBrush = brushCursorGroup.visible;
             const prevBg = scene.background;
             const hiddenTransparent: THREE.Object3D[] = [];
 
@@ -1495,6 +1617,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             lightHelpersGroup.visible = false;
             cameraHelpersGroup.visible = false;
             editOverlayGroup.visible = false;
+            brushCursorGroup.visible = false;
             scene.background = null;
 
             for (const root of objectMap.values()) {
@@ -1529,6 +1652,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             lightHelpersGroup.visible = prevLightHelpers;
             cameraHelpersGroup.visible = prevCamHelpers;
             editOverlayGroup.visible = prevEditOverlay;
+            brushCursorGroup.visible = prevBrush;
 
             aoPass.uniforms.cameraNear.value = camera.near;
             aoPass.uniforms.cameraFar.value = camera.far;
@@ -1551,33 +1675,113 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           renderDirty = false;
           const frameStartMs = performance.now();
 
-          if (resettingCamera) {
+          if (resettingCamera || focusAnimTarget) {
             const now = frameStartMs;
             const dt = Math.min((now - lastResetTime) / 1000, 0.1);
             lastResetTime = now;
+            const destPos = focusAnimTarget ? focusAnimTarget.pos : DEFAULT_CAM_POS;
+            const destTarget = focusAnimTarget ? focusAnimTarget.target : DEFAULT_CAM_TARGET;
+
             if (isSoftwareGl) {
-              camera.position.copy(DEFAULT_CAM_POS);
-              orbitControls.target.copy(DEFAULT_CAM_TARGET);
+              camera.position.copy(destPos);
+              orbitControls.target.copy(destTarget);
               resettingCamera = false;
+              focusAnimTarget = null;
             } else {
               const lambda = 9;
-              camera.position.x = THREE.MathUtils.damp(camera.position.x, DEFAULT_CAM_POS.x, lambda, dt);
-              camera.position.y = THREE.MathUtils.damp(camera.position.y, DEFAULT_CAM_POS.y, lambda, dt);
-              camera.position.z = THREE.MathUtils.damp(camera.position.z, DEFAULT_CAM_POS.z, lambda, dt);
-              orbitControls.target.x = THREE.MathUtils.damp(orbitControls.target.x, DEFAULT_CAM_TARGET.x, lambda, dt);
-              orbitControls.target.y = THREE.MathUtils.damp(orbitControls.target.y, DEFAULT_CAM_TARGET.y, lambda, dt);
-              orbitControls.target.z = THREE.MathUtils.damp(orbitControls.target.z, DEFAULT_CAM_TARGET.z, lambda, dt);
+              camera.position.x = THREE.MathUtils.damp(camera.position.x, destPos.x, lambda, dt);
+              camera.position.y = THREE.MathUtils.damp(camera.position.y, destPos.y, lambda, dt);
+              camera.position.z = THREE.MathUtils.damp(camera.position.z, destPos.z, lambda, dt);
+              orbitControls.target.x = THREE.MathUtils.damp(orbitControls.target.x, destTarget.x, lambda, dt);
+              orbitControls.target.y = THREE.MathUtils.damp(orbitControls.target.y, destTarget.y, lambda, dt);
+              orbitControls.target.z = THREE.MathUtils.damp(orbitControls.target.z, destTarget.z, lambda, dt);
 
-              const distPos = camera.position.distanceTo(DEFAULT_CAM_POS);
-              const distTarget = orbitControls.target.distanceTo(DEFAULT_CAM_TARGET);
-              if (distPos < 0.02 && distTarget < 0.02) {
-                camera.position.copy(DEFAULT_CAM_POS);
-                orbitControls.target.copy(DEFAULT_CAM_TARGET);
+              const distPos = camera.position.distanceTo(destPos);
+              const distTarget = orbitControls.target.distanceTo(destTarget);
+              if (distPos < 0.03 && distTarget < 0.03) {
+                camera.position.copy(destPos);
+                orbitControls.target.copy(destTarget);
                 resettingCamera = false;
+                focusAnimTarget = null;
               } else {
                 renderDirty = true;
               }
             }
+            if (cameraNavModeRef.current !== 'orbit') {
+              camera.lookAt(orbitControls.target);
+              syncYawPitchFromCamera();
+            }
+          }
+
+          // Walk & Fly continuous locomotion via keyboard + touch joystick
+          const navModeNow = cameraNavModeRef.current;
+          if ((navModeNow === 'walk' || navModeNow === 'fly') && !videoExportBackup && !isExportingPng) {
+            const dt = Math.min(0.08, Math.max(0.001, (frameStartMs - lastWalkFlyMs) / 1000));
+            lastWalkFlyMs = frameStartMs;
+
+            let moveRight = 0;
+            let moveFwd = 0;
+            let moveUp = 0;
+
+            const joy = moveJoystickRef.current?.current;
+            if (joy) {
+              moveRight += joy.x;
+              moveFwd += joy.y;
+              moveUp += joy.upDown;
+            }
+            if (pressedKeys.has('KeyD') || pressedKeys.has('ArrowRight')) moveRight += 1;
+            if (pressedKeys.has('KeyA') || pressedKeys.has('ArrowLeft')) moveRight -= 1;
+            if (pressedKeys.has('KeyW') || pressedKeys.has('ArrowUp')) moveFwd += 1;
+            if (pressedKeys.has('KeyS') || pressedKeys.has('ArrowDown')) moveFwd -= 1;
+            if (pressedKeys.has('Space') || pressedKeys.has('KeyE')) moveUp += 1;
+            if (pressedKeys.has('ShiftLeft') || pressedKeys.has('ShiftRight') || pressedKeys.has('KeyQ')) moveUp -= 1;
+
+            _navEuler.set(navPitch, navYaw, 0, 'YXZ');
+            camera.quaternion.setFromEuler(_navEuler);
+
+            const hasMove = Math.abs(moveRight) > 0.01 || Math.abs(moveFwd) > 0.01 || Math.abs(moveUp) > 0.01;
+            if (hasMove) {
+              const speed = Math.max(2, Math.min(60, navSpeedRef.current));
+              if (navModeNow === 'walk') {
+                _navForward.set(-Math.sin(navYaw), 0, -Math.cos(navYaw));
+                _navRight.set(Math.cos(navYaw), 0, -Math.sin(navYaw));
+              } else {
+                camera.getWorldDirection(_navForward);
+                _navRight.crossVectors(_navForward, new THREE.Vector3(0, 1, 0)).normalize();
+              }
+
+              const lenH = Math.hypot(moveRight, moveFwd);
+              const nR = lenH > 1 ? moveRight / lenH : moveRight;
+              const nF = lenH > 1 ? moveFwd / lenH : moveFwd;
+
+              camera.position.addScaledVector(_navForward, nF * speed * dt);
+              camera.position.addScaledVector(_navRight, nR * speed * dt);
+              if (navModeNow === 'fly') {
+                camera.position.y += moveUp * speed * 0.85 * dt;
+              }
+              renderDirty = true;
+            }
+
+            camera.position.x = THREE.MathUtils.clamp(camera.position.x, -WORLD_HALF + 3, WORLD_HALF - 3);
+            camera.position.z = THREE.MathUtils.clamp(camera.position.z, -WORLD_HALF + 3, WORLD_HALF - 3);
+
+            const groundY = sampleTerrainHeightAt(terrainRef.current, camera.position.x, camera.position.z);
+            if (navModeNow === 'walk') {
+              const targetEyeY = Math.max(WORLD_MIN_Y + 2, groundY + 1.75);
+              if (Math.abs(camera.position.y - targetEyeY) > 0.02) {
+                camera.position.y = THREE.MathUtils.damp(camera.position.y, targetEyeY, 12, dt);
+                if (hasMove) renderDirty = true;
+              } else {
+                camera.position.y = targetEyeY;
+              }
+            } else {
+              camera.position.y = THREE.MathUtils.clamp(camera.position.y, Math.max(WORLD_MIN_Y + 2, groundY + 0.6), 260);
+            }
+
+            camera.getWorldDirection(_navForward);
+            orbitControls.target.copy(camera.position).addScaledVector(_navForward, 10);
+          } else {
+            lastWalkFlyMs = frameStartMs;
           }
 
           if ((hasWaterObjects || hasNatureObjects) && !videoExportBackup && !isExportingPng) {
@@ -1598,7 +1802,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             }
           }
 
-          orbitControls.update();
+          if (navModeNow === 'orbit') {
+            orbitControls.update();
+          }
+          if (terrainRef.current?.enabled) {
+            terrainManager.updateLodAndScatter(terrainRef.current, activeQuality, camera.position);
+          }
           if (selectionBox.visible) {
             updateSelectionBounds();
           }
@@ -2133,10 +2342,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const prevGroundMat = groundMat;
         groundMat = createAntiTilingTerrainMaterial(preset, gPair, terrainUniformsRef);
         if (terrainUniformsRef.current) {
-          terrainUniformsRef.current.fadeStart.value = 38.0;
-          terrainUniformsRef.current.fadeEnd.value = 148.0;
+          terrainUniformsRef.current.fadeStart.value = 95.0;
+          terrainUniformsRef.current.fadeEnd.value = 340.0;
         }
         groundMesh.material = groundMat;
+        groundMesh.visible = !(terrainRef.current?.enabled);
         groundMesh.receiveShadow = settingsRef.current.showShadows;
         prevGroundMat.map?.dispose();
         prevGroundMat.normalMap?.dispose();
@@ -2870,8 +3080,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         scene.background = currentSkyTex;
         scene.fog = new THREE.Fog(
           preset.fogColor,
-          Math.min(preset.fogNear, 28),
-          Math.max(preset.fogFar, 138),
+          preset.fogNear,
+          preset.fogFar,
         );
         horizonHaze.mesh.visible = environmentRef.current !== 'studio';
         applyHorizonColor(new THREE.Color(preset.fogColor));
@@ -2956,8 +3166,98 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         requestRender();
       }
 
+      function syncTerrain() {
+        const t = terrainRef.current;
+        const enabled = Boolean(t?.enabled);
+        groundMesh.visible = !enabled;
+        terrainManager.update(t, activeQuality, camera.position);
+        if (!enabled || !terrainBrushRef.current?.active) {
+          brushCursorGroup.visible = false;
+        }
+        updateContactShadows();
+        fitShadowCameraNow();
+        requestRender();
+      }
+
+      function syncNavMode() {
+        const nextMode = cameraNavModeRef.current;
+        if (nextMode !== lastNavMode) {
+          if (lastNavMode === 'orbit' && (nextMode === 'walk' || nextMode === 'fly')) {
+            syncYawPitchFromCamera();
+            orbitControls.enabled = false;
+            lastWalkFlyMs = performance.now();
+            if (nextMode === 'walk') {
+              const gy = sampleTerrainHeightAt(terrainRef.current, camera.position.x, camera.position.z);
+              camera.position.y = Math.max(camera.position.y, gy + 1.75);
+            }
+          } else if (nextMode === 'orbit') {
+            camera.getWorldDirection(_navForward);
+            orbitControls.target.copy(camera.position).addScaledVector(_navForward, 10);
+            orbitControls.enabled = !isGizmoDragging;
+            orbitControls.update();
+          }
+          lastNavMode = nextMode;
+        }
+        requestRender();
+      }
+
       function resetCamera() {
+        focusAnimTarget = null;
         resettingCamera = true;
+        lastResetTime = performance.now();
+        requestRender();
+      }
+
+      function focusSelected() {
+        _tmpUnion.makeEmpty();
+        const ids = selectedIdsRef.current;
+        if (ids.length > 0) {
+          for (const id of ids) {
+            const obj = objectMap.get(id);
+            if (!obj) continue;
+            obj.updateMatrixWorld(true);
+            _tmpBox.setFromObject(obj);
+            if (!_tmpBox.isEmpty()) _tmpUnion.union(_tmpBox);
+          }
+        }
+        if (_tmpUnion.isEmpty()) {
+          for (const [id, obj] of objectMap.entries()) {
+            if (!obj.visible && !instancedIdSet.has(id)) continue;
+            const item = objectsRef.current.find((o) => o.id === id);
+            if (item?.type === 'ground' || item?.type === 'water') continue;
+            obj.updateMatrixWorld(true);
+            _tmpBox.setFromObject(obj);
+            if (!_tmpBox.isEmpty()) _tmpUnion.union(_tmpBox);
+          }
+        }
+
+        if (_tmpUnion.isEmpty()) {
+          const gy = sampleTerrainHeightAt(terrainRef.current, 0, 0);
+          _tmpCenter.set(0, gy + 0.8, 0);
+          _tmpSize.set(4, 3, 4);
+        } else {
+          _tmpUnion.getCenter(_tmpCenter);
+          _tmpUnion.getSize(_tmpSize);
+        }
+
+        const radius = Math.max(1.6, Math.hypot(_tmpSize.x, _tmpSize.y, _tmpSize.z) * 0.5);
+        const fitDist = THREE.MathUtils.clamp(radius * 2.5, 3.6, 360);
+        const dir = new THREE.Vector3().subVectors(camera.position, orbitControls.target);
+        if (dir.lengthSq() < 0.01) dir.set(0.55, 0.42, 0.72);
+        dir.normalize();
+        if (dir.y < 0.22) {
+          dir.y = 0.34;
+          dir.normalize();
+        }
+        const destPos = _tmpCenter.clone().addScaledVector(dir, fitDist);
+        const groundAtDest = sampleTerrainHeightAt(terrainRef.current, destPos.x, destPos.z);
+        destPos.y = Math.max(destPos.y, groundAtDest + 1.2);
+
+        resettingCamera = false;
+        focusAnimTarget = {
+          pos: destPos,
+          target: _tmpCenter.clone(),
+        };
         lastResetTime = performance.now();
         requestRender();
       }
@@ -2968,10 +3268,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           const prevGizmoVis = transformHelper.visible;
           const prevGridVis = gridHelper.visible;
           const prevOriginVis = originGroup.visible;
+          const prevBrushVis = brushCursorGroup.visible;
           selectionBox.visible = false;
           transformHelper.visible = false;
           gridHelper.visible = false;
           originGroup.visible = false;
+          brushCursorGroup.visible = false;
 
           renderActiveFrame();
           const dataUrl = renderer.domElement.toDataURL('image/jpeg', 0.74);
@@ -2980,6 +3282,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           transformHelper.visible = prevGizmoVis;
           gridHelper.visible = prevGridVis;
           originGroup.visible = prevOriginVis;
+          brushCursorGroup.visible = prevBrushVis;
           requestRender();
           return dataUrl;
         } catch {
@@ -3003,6 +3306,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const prevLightHelpers = lightHelpersGroup.visible;
         const prevCamHelpers = cameraHelpersGroup.visible;
         const prevEditOverlay = editOverlayGroup.visible;
+        const prevBrushVis = brushCursorGroup.visible;
 
         try {
           // Temporarily elevate to High quality with tight 2048 shadows & MSAA AO for crisp export
@@ -3030,6 +3334,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           lightHelpersGroup.visible = false;
           cameraHelpersGroup.visible = false;
           editOverlayGroup.visible = false;
+          brushCursorGroup.visible = false;
 
           applyCoplanarOffsets();
           updateContactShadows();
@@ -3090,6 +3395,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           lightHelpersGroup.visible = prevLightHelpers;
           cameraHelpersGroup.visible = prevCamHelpers;
           editOverlayGroup.visible = prevEditOverlay;
+          brushCursorGroup.visible = prevBrushVis;
 
           if (!isSoftwareGl && activeQuality !== prevQuality) {
             applyQualityLevel(prevQuality);
@@ -3141,6 +3447,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             repClone.visible = true;
             repClone.name = `modifier_replica_${i + 1}`;
             exportRoot.add(repClone);
+          }
+          // Include sculpted open-world terrain mesh when enabled
+          const terrainClone = terrainManager.createExportClone(terrainRef.current);
+          if (terrainClone) {
+            exportRoot.add(terrainClone);
           }
 
           // Swap custom GLSL water shaders to standard transparent physical water for GLB export
@@ -3315,6 +3626,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         lightHelpersGroup.visible = false;
         cameraHelpersGroup.visible = false;
         editOverlayGroup.visible = false;
+        brushCursorGroup.visible = false;
 
         // Keep environment sky, textured ground, fog, lighting, shadows, AO & DoF identical to editor
         renderer.setPixelRatio(1);
@@ -3506,7 +3818,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         syncCustomLights,
         syncSavedCameras,
         syncEditOverlay,
+        syncTerrain,
+        syncNavMode,
         resetCamera,
+        focusSelected,
         captureThumbnail,
         exportPng,
         exportGlb,
@@ -3523,6 +3838,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       const handleOrbitChange = () => requestRender();
       const handleOrbitStart = () => {
         resettingCamera = false;
+        focusAnimTarget = null;
       };
       orbitControls.addEventListener('change', handleOrbitChange);
       orbitControls.addEventListener('start', handleOrbitStart);
@@ -3596,7 +3912,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       const handleDraggingChanged = (event: { value: unknown }) => {
         const dragging = Boolean(event.value);
         isGizmoDragging = dragging;
-        orbitControls.enabled = !dragging;
+        orbitControls.enabled = !dragging && cameraNavModeRef.current === 'orbit';
 
         const em = editModeRef.current;
         if (em?.active && em.objectId && transformControls.object === editPivotDummy) {
@@ -3730,14 +4046,69 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       transformControls.addEventListener('change', handleTransformChange);
       transformControls.addEventListener('dragging-changed', handleDraggingChanged);
 
-      // Tap-to-select (recursive across subtrees for text, svg, image, glb)
+      // Tap-to-select, Terrain Brush sculpting/painting, and Walk/Fly canvas look
       let pointerDownPos: { x: number; y: number; time: number; id: number } | null = null;
       let multiTouchActive = false;
+
+      const updateRayFromClient = (clientX: number, clientY: number) => {
+        const rect = renderer.domElement.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        pointerNDC.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+        pointerNDC.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(pointerNDC, camera);
+        return true;
+      };
+
+      const raycastTerrainPoint = (clientX: number, clientY: number): THREE.Vector3 | null => {
+        if (!terrainRef.current?.enabled) return null;
+        if (!updateRayFromClient(clientX, clientY)) return null;
+        const hits = raycaster.intersectObjects(terrainManager.chunksGroup.children, false);
+        return hits.length > 0 ? hits[0].point : null;
+      };
+
+      const applyBrushAtPoint = (pt: THREE.Vector3) => {
+        const working = terrainLatestWorking ?? terrainRef.current;
+        const brush = terrainBrushRef.current;
+        if (!working || !working.enabled) return;
+        const strokeRes = applyTerrainBrushStroke(
+          working,
+          brush.tool,
+          brush.paintLayer,
+          pt.x,
+          pt.z,
+          brush.size,
+          brush.strength,
+          terrainFlattenTargetY,
+        );
+        if (brush.tool === 'flatten' && terrainFlattenTargetY === null) {
+          terrainFlattenTargetY = strokeRes.centerHeight;
+        }
+        terrainLatestWorking = strokeRes.terrain;
+        terrainRef.current = strokeRes.terrain;
+        terrainManager.update(strokeRes.terrain, activeQuality, camera.position, strokeRes.dirtyChunkCoords);
+        onTerrainPreviewRef.current?.(strokeRes.terrain);
+
+        const yAtPt = sampleTerrainHeightAt(strokeRes.terrain, pt.x, pt.z);
+        brushCursorGroup.visible = true;
+        brushCursorGroup.position.set(pt.x, yAtPt + 0.14, pt.z);
+        brushRingMesh.scale.setScalar(brush.size);
+        updateContactShadows();
+        requestRender();
+      };
 
       const handlePointerDown = (e: PointerEvent) => {
         if (!e.isPrimary) {
           multiTouchActive = true;
           pointerDownPos = null;
+          isLookDragging = false;
+          if (terrainStrokeActive && terrainLatestWorking && terrainStrokeBaseline) {
+            onTerrainCommitRef.current?.(terrainLatestWorking, terrainStrokeBaseline);
+          }
+          terrainStrokeActive = false;
+          terrainStrokeBaseline = null;
+          terrainLatestWorking = null;
+          terrainFlattenTargetY = null;
+          orbitControls.enabled = cameraNavModeRef.current === 'orbit' && !isGizmoDragging;
           return;
         }
         multiTouchActive = false;
@@ -3747,9 +4118,108 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           time: performance.now(),
           id: e.pointerId,
         };
+
+        // Terrain Brush active on primary click / 1-finger touch
+        const brush = terrainBrushRef.current;
+        if (
+          brush?.active &&
+          terrainRef.current?.enabled &&
+          !editModeRef.current?.active &&
+          e.button === 0 &&
+          !isGizmoDragging
+        ) {
+          const hitPt = raycastTerrainPoint(e.clientX, e.clientY);
+          if (hitPt) {
+            orbitControls.enabled = false;
+            terrainStrokeActive = true;
+            terrainStrokeBaseline = { ...terrainRef.current };
+            terrainLatestWorking = terrainRef.current;
+            terrainFlattenTargetY = brush.flattenHeight;
+            applyBrushAtPoint(hitPt);
+            return;
+          }
+        }
+
+        // In Walk/Fly mode, dragging looks around seamlessly
+        if (cameraNavModeRef.current !== 'orbit') {
+          isLookDragging = true;
+          lookDragStart = {
+            x: e.clientX,
+            y: e.clientY,
+            yaw: navYaw,
+            pitch: navPitch,
+          };
+        }
+      };
+
+      const handlePointerMove = (e: PointerEvent) => {
+        if (!e.isPrimary || multiTouchActive) return;
+
+        if (terrainStrokeActive) {
+          const hitPt = raycastTerrainPoint(e.clientX, e.clientY);
+          if (hitPt) {
+            applyBrushAtPoint(hitPt);
+          }
+          return;
+        }
+
+        if (isLookDragging && cameraNavModeRef.current !== 'orbit') {
+          const dx = e.clientX - lookDragStart.x;
+          const dy = e.clientY - lookDragStart.y;
+          const sens = 0.0042;
+          navYaw = lookDragStart.yaw - dx * sens;
+          navPitch = THREE.MathUtils.clamp(lookDragStart.pitch - dy * sens, -1.42, 1.42);
+          _navEuler.set(navPitch, navYaw, 0, 'YXZ');
+          camera.quaternion.setFromEuler(_navEuler);
+          camera.getWorldDirection(_navForward);
+          orbitControls.target.copy(camera.position).addScaledVector(_navForward, 10);
+          requestRender();
+          return;
+        }
+
+        const brush = terrainBrushRef.current;
+        if (brush?.active && terrainRef.current?.enabled && !editModeRef.current?.active) {
+          const hitPt = raycastTerrainPoint(e.clientX, e.clientY);
+          if (hitPt) {
+            brushCursorGroup.visible = true;
+            brushCursorGroup.position.set(hitPt.x, hitPt.y + 0.14, hitPt.z);
+            brushRingMesh.scale.setScalar(brush.size);
+            brushRingMat.color.set(
+              brush.tool === 'lower' || brush.tool === 'valleys'
+                ? '#F97316'
+                : brush.tool === 'paint'
+                  ? '#10B981'
+                  : '#2563EB',
+            );
+            requestRender();
+          } else if (brushCursorGroup.visible) {
+            brushCursorGroup.visible = false;
+            requestRender();
+          }
+        }
       };
 
       const handlePointerUp = (e: PointerEvent) => {
+        if (terrainStrokeActive && e.isPrimary) {
+          const committed = terrainLatestWorking;
+          const baseline = terrainStrokeBaseline;
+          terrainStrokeActive = false;
+          terrainStrokeBaseline = null;
+          terrainLatestWorking = null;
+          terrainFlattenTargetY = null;
+          orbitControls.enabled = cameraNavModeRef.current === 'orbit' && !isGizmoDragging;
+          if (committed && baseline) {
+            onTerrainCommitRef.current?.(committed, baseline);
+          }
+          fitShadowCameraNow();
+          pointerDownPos = null;
+          return;
+        }
+
+        if (isLookDragging && e.isPrimary) {
+          isLookDragging = false;
+        }
+
         if (multiTouchActive || !pointerDownPos || e.pointerId !== pointerDownPos.id) {
           if (e.isPrimary) multiTouchActive = false;
           return;
@@ -3832,8 +4302,30 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         onSelectRef.current(null);
       };
 
+      const handleKeyDown = (e: KeyboardEvent) => {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        pressedKeys.add(e.code);
+        if (cameraNavModeRef.current !== 'orbit') {
+          if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) {
+            requestRender();
+          }
+        }
+      };
+      const handleKeyUp = (e: KeyboardEvent) => {
+        pressedKeys.delete(e.code);
+      };
+      const handleBlur = () => {
+        pressedKeys.clear();
+        isLookDragging = false;
+      };
+
       renderer.domElement.addEventListener('pointerdown', handlePointerDown);
+      renderer.domElement.addEventListener('pointermove', handlePointerMove);
       renderer.domElement.addEventListener('pointerup', handlePointerUp);
+      window.addEventListener('keydown', handleKeyDown);
+      window.addEventListener('keyup', handleKeyUp);
+      window.addEventListener('blur', handleBlur);
 
       const handleContextLost = (e: Event) => {
         e.preventDefault();
@@ -3847,6 +4339,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       renderer.domElement.addEventListener('webglcontextrestored', handleContextRestored);
 
       syncObjects();
+      syncTerrain();
+      syncNavMode();
       syncSettings();
       syncCustomLights();
       syncSavedCameras();
@@ -3883,7 +4377,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         transformControls.removeEventListener('dragging-changed', handleDraggingChanged);
 
         renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
+        renderer.domElement.removeEventListener('pointermove', handlePointerMove);
         renderer.domElement.removeEventListener('pointerup', handlePointerUp);
+        window.removeEventListener('keydown', handleKeyDown);
+        window.removeEventListener('keyup', handleKeyUp);
+        window.removeEventListener('blur', handleBlur);
         renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
         renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
 
@@ -3911,6 +4409,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         groundMat.roughnessMap?.dispose();
         groundMat.bumpMap?.dispose();
         groundMat.dispose();
+        terrainManager.dispose();
+        brushRingMesh.geometry.dispose();
+        brushRingMat.dispose();
+        brushCenterDot.geometry.dispose();
+        brushCenterDotMat.dispose();
         horizonHaze.mesh.geometry.dispose();
         (horizonHaze.mesh.material as THREE.Material).dispose();
         floorGeo.dispose();
@@ -3986,6 +4489,14 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     useEffect(() => {
       apiRef.current?.syncEditOverlay();
     }, [editMode, transformMode]);
+
+    useEffect(() => {
+      apiRef.current?.syncTerrain();
+    }, [terrain, terrainBrush]);
+
+    useEffect(() => {
+      apiRef.current?.syncNavMode();
+    }, [cameraNavMode]);
 
     useEffect(() => {
       if (animateMode) {

@@ -138,6 +138,50 @@ export interface SceneLight {
   enabled: boolean;
 }
 
+export const WORLD_SIZE = 500;
+export const WORLD_HALF = 250;
+export const WORLD_MIN_Y = -40;
+export const WORLD_MAX_Y = 250;
+
+export type CameraNavMode = 'orbit' | 'walk' | 'fly';
+
+export type TerrainBrushTool = 'raise' | 'lower' | 'hills' | 'valleys' | 'flatten' | 'smooth' | 'paint';
+
+export type TerrainPaintLayer = 'grass' | 'dirt' | 'rock' | 'snow';
+
+export type TerrainPresetId = 'plains' | 'hills' | 'mountains' | 'valley' | 'island' | 'custom';
+
+export interface TerrainBrushState {
+  active: boolean;
+  tool: TerrainBrushTool;
+  paintLayer: TerrainPaintLayer;
+  size: number; // radius in meters (2..60)
+  strength: number; // 0.05..1.0
+  flattenHeight: number | null; // null = sample at stroke start
+}
+
+export interface SceneTerrain {
+  enabled: boolean;
+  preset: TerrainPresetId;
+  seed: number;
+  hillsHeight: number; // 0..60
+  hillsScale: number; // 0.3..3.0 (frequency multiplier)
+  valleyDepth: number; // 0..35
+  flatness: number; // 0..0.95 (central flat plateau blend)
+  roughness: number; // 0..1 (detail octaves strength)
+  cliffAngle: number; // 20..70 degrees slope threshold for cliff rock
+  snowHeight: number; // 10..80 elevation where snow begins
+  scatterDensity: number; // 0..1 near-camera instanced grass/rock scatter
+  grassColor: string;
+  dirtColor: string;
+  rockColor: string;
+  snowColor: string;
+  /** Compact Float32 base64 (129x129) of user/AI sculpted elevation grid. */
+  heightsB64?: string;
+  /** Compact Uint8 RGBA base64 (129x129) of painted surface weights [grass, dirt, rock, snow]. */
+  splatB64?: string;
+}
+
 export interface SceneCamera {
   id: string;
   name: string;
@@ -145,7 +189,7 @@ export interface SceneCamera {
   target: Vec3Tuple;
   fov: number; // degrees 15..110
   dofEnabled: boolean;
-  dofFocus: number; // meters 0.5..60
+  dofFocus: number; // meters 0.5..250
   dofAperture: number; // 0..0.05 (gentle bokeh scaling)
   dofMaxBlur: number; // 0..0.02
 }
@@ -213,6 +257,7 @@ export interface SceneProject {
   lights?: SceneLight[];
   cameras?: SceneCamera[];
   activeCameraId?: string | null;
+  terrain?: SceneTerrain;
   thumbnail?: string;
   animation?: SceneAnimation;
   environment?: EnvironmentPresetId;

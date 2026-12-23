@@ -366,9 +366,9 @@ export function ModifiersSection({
                               key={label}
                               label={`Offset ${label}`}
                               value={mod.offset[axIdx]}
-                              min={-5}
-                              max={5}
-                              step={0.1}
+                              min={-50}
+                              max={50}
+                              step={0.5}
                               format={(v) => `${v.toFixed(1)} m`}
                               onPreview={(v) => {
                                 const nextOff: [number, number, number] = [...mod.offset];
@@ -388,8 +388,8 @@ export function ModifiersSection({
                             label="Radius"
                             value={mod.radius}
                             min={0.3}
-                            max={10}
-                            step={0.1}
+                            max={120}
+                            step={0.5}
                             format={(v) => `${v.toFixed(1)} m`}
                             onPreview={(v) =>
                               onPreviewModifier(mod.id, sanitizeArrayPatch(mod as ArrayModifier, { radius: v }))

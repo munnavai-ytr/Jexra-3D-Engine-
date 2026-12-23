@@ -2,6 +2,7 @@
 
 import {
   BoxSelect,
+  Crosshair,
   Film,
   Maximize2,
   Move,
@@ -26,6 +27,7 @@ interface DesktopLeftBarProps {
   onToggleEditMode?: () => void;
   onToggleAi: () => void;
   onToggleAnimate: () => void;
+  onFocusSelected?: () => void;
   onResetCamera: () => void;
   onDelete: () => void;
 }
@@ -94,6 +96,7 @@ export function DesktopLeftBar({
   onToggleEditMode,
   onToggleAi,
   onToggleAnimate,
+  onFocusSelected,
   onResetCamera,
   onDelete,
 }: DesktopLeftBarProps) {
@@ -171,6 +174,15 @@ export function DesktopLeftBar({
 
       <div className="flex flex-col items-center gap-1">
         <div className="my-1 h-px w-9 bg-slate-200" aria-hidden="true" />
+        {onFocusSelected && (
+          <LeftToolButton
+            label="Focus"
+            tooltip="Focus selected (F)"
+            icon={<Crosshair className="h-4.5 w-4.5" />}
+            disabled={!hasSelection}
+            onClick={onFocusSelected}
+          />
+        )}
         <LeftToolButton
           label="Reset"
           tooltip="Reset camera view"

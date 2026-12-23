@@ -29,7 +29,10 @@ import {
   SceneLight,
   SceneLightType,
   SceneObject,
+  SceneTerrain,
   StudioSettings,
+  TerrainBrushState,
+  TerrainPresetId,
 } from '@/types/scene';
 import { exportSceneJson, getObjectDisplayName } from '@/lib/scene-helpers';
 import { ENVIRONMENT_PRESETS } from '@/lib/environment-presets';
@@ -39,8 +42,9 @@ import {
   CamerasPanelSection,
   LightsPanelSection,
 } from '@/components/LightsAndCamerasPanel';
+import { TerrainPanel } from '@/components/TerrainPanel';
 
-export type SceneSheetTab = 'objects' | 'lights' | 'cameras' | 'environment' | 'json';
+export type SceneSheetTab = 'objects' | 'terrain' | 'lights' | 'cameras' | 'environment' | 'json';
 
 interface SceneSheetProps {
   open: boolean;
@@ -54,6 +58,16 @@ interface SceneSheetProps {
   selectedCameraId?: string | null;
   selectedIds: string[];
   selectedGroupId: string | null;
+  terrain?: SceneTerrain;
+  terrainBrush?: TerrainBrushState;
+  activeTab?: SceneSheetTab;
+  onTabChange?: (tab: SceneSheetTab) => void;
+  onEnableTerrain?: (preset?: TerrainPresetId) => void;
+  onDisableTerrain?: () => void;
+  onPreviewTerrain?: (next: SceneTerrain) => void;
+  onCommitTerrainPreview?: () => void;
+  onCommitTerrain?: (next: SceneTerrain) => void;
+  onChangeTerrainBrush?: (patch: Partial<TerrainBrushState>) => void;
   environment: EnvironmentPresetId;
   settings: StudioSettings;
   saveStatus: 'idle' | 'saving' | 'saved' | 'error';
@@ -98,6 +112,16 @@ export function SceneSheet({
   selectedCameraId = null,
   selectedIds,
   selectedGroupId,
+  terrain,
+  terrainBrush,
+  activeTab,
+  onTabChange,
+  onEnableTerrain,
+  onDisableTerrain,
+  onPreviewTerrain,
+  onCommitTerrainPreview,
+  onCommitTerrain,
+  onChangeTerrainBrush,
   environment,
   settings,
   saveStatus,
@@ -125,7 +149,12 @@ export function SceneSheet({
   onResetCamera,
   onSave,
 }: SceneSheetProps) {
-  const [tab, setTab] = useState<SceneSheetTab>('objects');
+  const [localTab, setLocalTab] = useState<SceneSheetTab>('objects');
+  const tab = activeTab ?? localTab;
+  const setTab = (next: SceneSheetTab) => {
+    setLocalTab(next);
+    onTabChange?.(next);
+  };
   const [copied, setCopied] = useState(false);
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -308,6 +337,7 @@ export function SceneSheet({
               {(
                 [
                   { id: 'objects', label: 'Objects' },
+                  { id: 'terrain', label: 'Terrain' },
                   { id: 'lights', label: lights.length > 0 ? `Lights (${lights.length})` : 'Lights' },
                   { id: 'cameras', label: cameras.length > 0 ? `Cams (${cameras.length})` : 'Cams' },
                   { id: 'environment', label: 'Sky' },
@@ -320,7 +350,7 @@ export function SceneSheet({
                     key={item.id}
                     type="button"
                     onClick={() => setTab(item.id)}
-                    className={`shrink-0 flex-1 rounded-lg px-2 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                    className={`shrink-0 rounded-lg px-2.5 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                       isEmbedded ? 'h-8' : 'h-10'
                     } ${
                       active
@@ -443,6 +473,26 @@ export function SceneSheet({
                   })}
                 </ul>
               ))}
+
+            {tab === 'terrain' &&
+              terrainBrush &&
+              onEnableTerrain &&
+              onDisableTerrain &&
+              onPreviewTerrain &&
+              onCommitTerrainPreview &&
+              onCommitTerrain &&
+              onChangeTerrainBrush && (
+                <TerrainPanel
+                  terrain={terrain}
+                  brush={terrainBrush}
+                  onEnableTerrain={onEnableTerrain}
+                  onDisableTerrain={onDisableTerrain}
+                  onPreviewTerrain={onPreviewTerrain}
+                  onCommitTerrainPreview={onCommitTerrainPreview}
+                  onCommitTerrain={onCommitTerrain}
+                  onChangeBrush={onChangeTerrainBrush}
+                />
+              )}
 
             {tab === 'lights' && onSelectLight && onAddLight && onUpdateLight && onDeleteLight && (
               <LightsPanelSection

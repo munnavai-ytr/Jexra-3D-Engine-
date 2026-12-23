@@ -6,6 +6,7 @@ import {
   FileBox,
   Flower2,
   Image as ImageIcon,
+  Mountain,
   Search,
   Shapes,
   Trees,
@@ -34,6 +35,7 @@ interface AddSheetProps {
   onPickSvg: () => void;
   onPickImage: () => void;
   onPickGlb: () => void;
+  onOpenTerrain?: () => void;
 }
 
 const CATEGORY_TABS: readonly { id: AddCategory; label: string }[] = [
@@ -61,6 +63,7 @@ export function AddSheet({
   onPickSvg,
   onPickImage,
   onPickGlb,
+  onOpenTerrain,
 }: AddSheetProps) {
   const isDesktop = variant === 'desktop';
   const [category, setCategory] = useState<AddCategory>('shapes');
@@ -145,8 +148,14 @@ export function AddSheet({
     [q, onClose, onOpenAddText, onPickSvg, onPickImage, onPickGlb],
   );
 
+  const showTerrainCard = Boolean(
+    onOpenTerrain &&
+      (!q || 'terrain mountain hills valley island world open world landscape'.includes(q) || 'terrain mountain hills valley island open-world landscape'.split(' ').some((w) => w.includes(q))),
+  );
   const showShapes = q ? shapeItems.length > 0 : category === 'shapes';
-  const showNature = q ? treeItems.length > 0 || natureItems.length > 0 : category === 'nature';
+  const showNature = q
+    ? treeItems.length > 0 || natureItems.length > 0 || showTerrainCard
+    : category === 'nature';
   const showMedia = q ? mediaItems.length > 0 : category === 'media';
   const noMatches = q && !showShapes && !showNature && !showMedia;
 
@@ -264,6 +273,27 @@ export function AddSheet({
 
             {showNature && (
               <div className={q && showMedia ? 'mb-4' : ''}>
+                {showTerrainCard && onOpenTerrain && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onOpenTerrain();
+                      onClose();
+                    }}
+                    className="mb-3.5 flex min-h-[54px] w-full items-center gap-3 rounded-xl border border-blue-200 bg-blue-50/70 px-3 py-2 text-left transition-colors hover:border-blue-300 hover:bg-blue-50 cursor-pointer"
+                  >
+                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-white">
+                      <Mountain className="h-4.5 w-4.5" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-semibold text-slate-900">500×500 World Terrain</p>
+                      <p className="text-[11px] text-slate-600">
+                        Hills, valleys, sculpt &amp; paint brushes
+                      </p>
+                    </div>
+                  </button>
+                )}
+
                 {treeItems.length > 0 && (
                   <div>
                     <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-500">

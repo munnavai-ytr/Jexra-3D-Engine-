@@ -285,7 +285,7 @@ export function evaluateModifierInstances(
         }
       } else {
         // Circular array around anchorWorldPos offset by radius along perpendicular axis
-        const radius = Math.max(0, Math.min(20, Number.isFinite(mod.radius) ? mod.radius : 2));
+        const radius = Math.max(0, Math.min(120, Number.isFinite(mod.radius) ? mod.radius : 2));
         const totalDeg = Math.max(15, Math.min(360, Number.isFinite(mod.angle) ? mod.angle : 360));
         const isFullCircle = totalDeg >= 359.5;
         const stepRad = THREE.MathUtils.degToRad(
@@ -495,7 +495,7 @@ export function sanitizeMirrorPatch(
       ? { axis: patch.axis }
       : {}),
     ...(typeof patch.offset === 'number' && Number.isFinite(patch.offset)
-      ? { offset: roundNum(Math.max(-10, Math.min(10, patch.offset)), 2) }
+      ? { offset: roundNum(Math.max(-250, Math.min(250, patch.offset)), 2) }
       : {}),
     ...(patch.pivot === 'local' || patch.pivot === 'world' ? { pivot: patch.pivot } : {}),
   };
@@ -515,14 +515,14 @@ export function sanitizeArrayPatch(
     ...(Array.isArray(patch.offset) && patch.offset.length === 3
       ? {
           offset: roundVec3([
-            Math.max(-10, Math.min(10, Number(patch.offset[0]) || 0)),
-            Math.max(-10, Math.min(10, Number(patch.offset[1]) || 0)),
-            Math.max(-10, Math.min(10, Number(patch.offset[2]) || 0)),
+            Math.max(-250, Math.min(250, Number(patch.offset[0]) || 0)),
+            Math.max(-250, Math.min(250, Number(patch.offset[1]) || 0)),
+            Math.max(-250, Math.min(250, Number(patch.offset[2]) || 0)),
           ], 2),
         }
       : {}),
     ...(typeof patch.radius === 'number' && Number.isFinite(patch.radius)
-      ? { radius: roundNum(Math.max(0.1, Math.min(15, patch.radius)), 2) }
+      ? { radius: roundNum(Math.max(0.1, Math.min(120, patch.radius)), 2) }
       : {}),
     ...(typeof patch.angle === 'number' && Number.isFinite(patch.angle)
       ? { angle: Math.round(Math.max(15, Math.min(360, patch.angle))) }

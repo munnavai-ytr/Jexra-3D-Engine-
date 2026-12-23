@@ -873,8 +873,8 @@ export function buildCameraPresetKeyframes(
     const fitTall = computeFitDistanceForBox(bounds, viewDir, 45, 9 / 16, 1.18);
     const safeMinDist = Math.max(fitWide, fitTall, 3.5);
 
-    const nearDist = Math.min(54, safeMinDist * 1.03);
-    const farDist = Math.min(68, nearDist * 1.24);
+    const nearDist = Math.min(400, safeMinDist * 1.03);
+    const farDist = Math.min(440, nearDist * 1.24);
 
     return [
       {
@@ -912,7 +912,7 @@ export function buildCameraPresetKeyframes(
   const nx = dx / dist;
   const ny = dy / dist;
   const nz = dz / dist;
-  const farDist = Math.min(34, dist * 1.22);
+  const farDist = Math.min(400, dist * 1.22);
   const nearDist = Math.max(2.6, dist * 0.96);
 
   return [

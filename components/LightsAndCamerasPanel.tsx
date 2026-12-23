@@ -316,8 +316,8 @@ export function LightsPanelSection({
               <input
                 type="range"
                 min={0}
-                max={60}
-                step={1}
+                max={500}
+                step={2}
                 value={selected.distance}
                 onChange={(e) => onUpdateLight(selected.id, { distance: Number(e.target.value) })}
                 className="h-2 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
@@ -353,7 +353,7 @@ export function LightsPanelSection({
                 value={selected.width}
                 step={0.5}
                 min={0.5}
-                max={20}
+                max={100}
                 onChange={(v) => onUpdateLight(selected.id, { width: v })}
               />
               <NumberField
@@ -361,7 +361,7 @@ export function LightsPanelSection({
                 value={selected.height}
                 step={0.5}
                 min={0.5}
-                max={20}
+                max={100}
                 onChange={(v) => onUpdateLight(selected.id, { height: v })}
               />
             </div>
@@ -613,8 +613,8 @@ export function CamerasPanelSection({
                   <input
                     type="range"
                     min={0.5}
-                    max={40}
-                    step={0.2}
+                    max={250}
+                    step={0.5}
                     value={selected.dofFocus}
                     onChange={(e) =>
                       onUpdateCamera(selected.id, { dofFocus: Number(e.target.value) })

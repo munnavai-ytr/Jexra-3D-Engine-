@@ -15,6 +15,7 @@ import {
   Undo2,
 } from 'lucide-react';
 import {
+  CameraNavMode,
   EditModeState,
   EditSubMode,
   EditableMeshData,
@@ -30,10 +31,19 @@ import {
   SceneLightType,
   SceneObject,
   SceneProject,
+  SceneTerrain,
   StudioSettings,
+  TerrainBrushState,
+  TerrainPresetId,
   TransformMode,
   Vec3Tuple,
 } from '@/types/scene';
+import {
+  DEFAULT_TERRAIN_BRUSH,
+  cloneTerrain,
+  createDefaultTerrain,
+  sampleTerrainHeightAt,
+} from '@/lib/terrain';
 import {
   AnimationPresetId,
   AnimationTargetKind,
@@ -132,6 +142,7 @@ import {
 import { AgentToolContext } from '@/lib/agent-tools';
 import { isValidGlbHeader } from '@/lib/custom-objects';
 import {
+  MoveJoystickInput,
   SceneCanvas,
   SceneCanvasHandle,
   TransformUpdateItem,
@@ -140,7 +151,8 @@ import { BottomNavTab, StudioToolbar } from '@/components/StudioToolbar';
 import { DesktopLeftBar } from '@/components/DesktopLeftBar';
 import { AddSheet } from '@/components/AddSheet';
 import { PropertiesSheet } from '@/components/PropertiesSheet';
-import { SceneSheet } from '@/components/SceneSheet';
+import { SceneSheet, SceneSheetTab } from '@/components/SceneSheet';
+import { CameraJoystick } from '@/components/CameraJoystick';
 import { useStudioLayout } from '@/hooks/use-studio-layout';
 import { AiAskSheet, AiChatMessage } from '@/components/AiAskSheet';
 import { AddTextOptions, AddTextSheet } from '@/components/AddTextSheet';
@@ -163,6 +175,7 @@ interface SceneSnapshot {
   activeCameraId: string | null;
   animation: SceneAnimation;
   environment: EnvironmentPresetId;
+  terrain?: SceneTerrain;
 }
 
 export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
@@ -192,8 +205,17 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const [savedMaterials, setSavedMaterials] = useState<SavedMaterial[]>([]);
   const [animation, setAnimation] = useState<SceneAnimation>(() => createEmptyAnimation());
   const [environment, setEnvironment] = useState<EnvironmentPresetId>('day');
+  const [terrain, setTerrain] = useState<SceneTerrain | undefined>(undefined);
   const [past, setPast] = useState<SceneSnapshot[]>([]);
   const [future, setFuture] = useState<SceneSnapshot[]>([]);
+
+  const [cameraNavMode, setCameraNavMode] = useState<CameraNavMode>('orbit');
+  const [navSpeed, setNavSpeed] = useState<number>(14);
+  const [terrainBrush, setTerrainBrush] = useState<TerrainBrushState>(() => ({
+    ...DEFAULT_TERRAIN_BRUSH,
+  }));
+  const [sceneTab, setSceneTab] = useState<SceneSheetTab>('objects');
+  const moveInputRef = useRef<MoveJoystickInput>({ x: 0, y: 0, upDown: 0 });
 
   const studioLayout = useStudioLayout();
   const isDesktopLayout = studioLayout.mode === 'desktop';
@@ -263,6 +285,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const activeCameraIdRef = useRef<string | null>(activeCameraId);
   const animationRef = useRef<SceneAnimation>(animation);
   const environmentRef = useRef<EnvironmentPresetId>(environment);
+  const terrainRef = useRef<SceneTerrain | undefined>(terrain);
   const playheadRef = useRef<number>(playheadTime);
   const selectedIdRef = useRef<string | null>(selectedId);
 
@@ -303,6 +326,10 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   useEffect(() => {
     environmentRef.current = environment;
   }, [environment]);
+
+  useEffect(() => {
+    terrainRef.current = terrain;
+  }, [terrain]);
 
   useEffect(() => {
     playheadRef.current = playheadTime;
@@ -419,6 +446,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
             : null;
         const loadedAnim = cloneAnimation(found.animation);
         const loadedEnv: EnvironmentPresetId = found.environment ?? 'day';
+        const loadedTerrain = cloneTerrain(found.terrain);
         setObjects(loadedObjects);
         setGroupModifiers(loadedGroupMods);
         setLights(loadedLights);
@@ -426,6 +454,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setActiveCameraId(loadedActiveCamId);
         setAnimation(loadedAnim);
         setEnvironment(loadedEnv);
+        setTerrain(loadedTerrain);
         objectsRef.current = loadedObjects;
         groupModifiersRef.current = loadedGroupMods;
         lightsRef.current = loadedLights;
@@ -433,6 +462,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         activeCameraIdRef.current = loadedActiveCamId;
         animationRef.current = loadedAnim;
         environmentRef.current = loadedEnv;
+        terrainRef.current = loadedTerrain;
+        setTerrainBrush({ ...DEFAULT_TERRAIN_BRUSH });
+        setCameraNavMode('orbit');
         setPast([]);
         setFuture([]);
         setIsDirty(false);
@@ -492,6 +524,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       nextLights?: SceneLight[],
       nextCameras?: SceneCamera[],
       nextActiveCameraId?: string | null,
+      nextTerrain?: SceneTerrain | null,
     ) => {
       const prevSnapshot: SceneSnapshot = {
         objects: cloneSceneObjects(objectsRef.current),
@@ -501,6 +534,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
+        terrain: cloneTerrain(terrainRef.current),
       };
       setPast((h) => {
         const updated = [...h, prevSnapshot];
@@ -522,6 +556,12 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         nextActiveCameraId !== undefined
           ? nextActiveCameraId
           : activeCameraIdRef.current;
+      const resolvedTerrain =
+        nextTerrain === undefined
+          ? cloneTerrain(terrainRef.current)
+          : nextTerrain === null
+            ? undefined
+            : cloneTerrain(nextTerrain);
       objectsRef.current = nextObjects;
       groupModifiersRef.current = resolvedGroupMods;
       lightsRef.current = resolvedLights;
@@ -529,6 +569,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       activeCameraIdRef.current = resolvedActiveCam;
       animationRef.current = resolvedAnim;
       environmentRef.current = resolvedEnv;
+      terrainRef.current = resolvedTerrain;
       setObjects(nextObjects);
       setGroupModifiers(resolvedGroupMods);
       setLights(resolvedLights);
@@ -536,6 +577,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       setActiveCameraId(resolvedActiveCam);
       setAnimation(resolvedAnim);
       setEnvironment(resolvedEnv);
+      setTerrain(resolvedTerrain);
       setFuture([]);
       setIsDirty(true);
       setSaveStatus('idle');
@@ -557,6 +599,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     [commitSceneState],
   );
 
+  const sampleSurfaceY = useCallback((x: number, z: number) => {
+    const t = terrainRef.current;
+    return t?.enabled ? sampleTerrainHeightAt(t, x, z) : 0;
+  }, []);
+
   const handleAddShape = useCallback(
     (type: PrimitiveShapeType) => {
       const list = objectsRef.current;
@@ -570,7 +617,22 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               : list.length % 5 === 3
                 ? '#F59E0B'
                 : '#14B8A6';
-      const newObj = createSceneObject(type, list, nextColor);
+      const rawObj = createSceneObject(type, list, nextColor);
+      const surfaceY =
+        type !== 'ground' && type !== 'water'
+          ? sampleSurfaceY(rawObj.position[0], rawObj.position[2])
+          : 0;
+      const newObj: SceneObject =
+        surfaceY !== 0
+          ? {
+              ...rawObj,
+              position: [
+                rawObj.position[0],
+                roundVec3([0, rawObj.position[1] + surfaceY, 0])[1],
+                rawObj.position[2],
+              ],
+            }
+          : rawObj;
       commitObjects([...list, newObj]);
       setEditPartMode(false);
       setSelectedId(newObj.id);
@@ -582,7 +644,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setActiveSheet('edit');
       }
     },
-    [commitObjects, isDesktopLayout],
+    [commitObjects, isDesktopLayout, sampleSurfaceY],
   );
 
   const handleAddTree = useCallback(
@@ -591,10 +653,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       const meta = getTreeSpeciesMeta(species);
       const pos = findNextSpawnPosition('tree', list);
       const seed = Math.floor(Math.random() * 9000) + 10;
+      const surfaceY = sampleSurfaceY(pos[0], pos[2]);
       const newObj: SceneObject = {
         id: createId('tree'),
         type: 'tree',
-        position: [pos[0], 0, pos[2]],
+        position: [pos[0], roundVec3([0, surfaceY, 0])[1], pos[2]],
         rotation: [0, 0, 0],
         scale: [1, 1, 1],
         color: '#FFFFFF',
@@ -621,7 +684,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setActiveSheet('edit');
       }
     },
-    [commitObjects, isDesktopLayout],
+    [commitObjects, isDesktopLayout, sampleSurfaceY],
   );
 
   const handleAddNature = useCallback(
@@ -630,10 +693,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       const meta = getNatureKindMeta(kind);
       const pos = findNextSpawnPosition('nature', list);
       const seed = Math.floor(Math.random() * 9000) + 10;
+      const surfaceY = sampleSurfaceY(pos[0], pos[2]);
       const newObj: SceneObject = {
         id: createId('nature'),
         type: 'nature',
-        position: [pos[0], 0, pos[2]],
+        position: [pos[0], roundVec3([0, surfaceY, 0])[1], pos[2]],
         rotation: [0, 0, 0],
         scale: [1, 1, 1],
         color: meta.defaultColor,
@@ -656,7 +720,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setActiveSheet('edit');
       }
     },
-    [commitObjects, isDesktopLayout],
+    [commitObjects, isDesktopLayout, sampleSurfaceY],
   );
 
   const handleCommitObjectPatch = useCallback(
@@ -678,6 +742,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           activeCameraId: activeCameraIdRef.current,
           animation: cloneAnimation(animationRef.current),
           environment: environmentRef.current,
+          terrain: cloneTerrain(terrainRef.current),
         };
       }
       const next = objectsRef.current.map((obj) => (obj.id === id ? { ...obj, ...patch } : obj));
@@ -765,10 +830,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     (opts: AddTextOptions) => {
       const list = objectsRef.current;
       const pos = findNextSpawnPosition('text', list);
+      const surfaceY = sampleSurfaceY(pos[0], pos[2]);
       const obj: SceneObject = {
         id: createId('text'),
         type: 'text',
-        position: [pos[0], Math.max(opts.size * 0.5, 0.5), pos[2]],
+        position: [pos[0], roundVec3([0, surfaceY + Math.max(opts.size * 0.5, 0.5), 0])[1], pos[2]],
         rotation: [0, 0, 0],
         scale: [1, 1, 1],
         color: opts.color,
@@ -789,7 +855,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setActiveSheet('edit');
       }
     },
-    [commitObjects, isDesktopLayout],
+    [commitObjects, isDesktopLayout, sampleSurfaceY],
   );
 
   const handleSvgFileSelected = useCallback(
@@ -844,10 +910,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
         const list = objectsRef.current;
         const pos = findNextSpawnPosition('svg', list);
+        const surfaceY = sampleSurfaceY(pos[0], pos[2]);
         const newObj: SceneObject = {
           id: createId('svg'),
           type: 'svg',
-          position: [pos[0], 1.0, pos[2]],
+          position: [pos[0], roundVec3([0, surfaceY + 1.0, 0])[1], pos[2]],
           rotation: [0, 0, 0],
           scale: [1, 1, 1],
           color: '#2563EB',
@@ -869,7 +936,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         showNotice('error', 'Could not save the SVG logo to browser storage.');
       }
     },
-    [depthTarget, projectId, commitObjects, showNotice, isDesktopLayout],
+    [depthTarget, projectId, commitObjects, showNotice, isDesktopLayout, sampleSurfaceY],
   );
 
   const handleImageFileSelected = useCallback(
@@ -909,10 +976,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
         const list = objectsRef.current;
         const pos = findNextSpawnPosition('image', list);
+        const surfaceY = sampleSurfaceY(pos[0], pos[2]);
         const newObj: SceneObject = {
           id: createId('image'),
           type: 'image',
-          position: [pos[0], 1.0, pos[2]],
+          position: [pos[0], roundVec3([0, surfaceY + 1.0, 0])[1], pos[2]],
           rotation: [0, 0, 0],
           scale: [1, 1, 1],
           color: '#FFFFFF',
@@ -933,7 +1001,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         showNotice('error', 'Could not import the image file.');
       }
     },
-    [projectId, commitObjects, showNotice, isDesktopLayout],
+    [projectId, commitObjects, showNotice, isDesktopLayout, sampleSurfaceY],
   );
 
   const handleGlbFileSelected = useCallback(
@@ -973,10 +1041,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
         const list = objectsRef.current;
         const pos = findNextSpawnPosition('glb', list);
+        const surfaceY = sampleSurfaceY(pos[0], pos[2]);
         const newObj: SceneObject = {
           id: createId('glb'),
           type: 'glb',
-          position: [pos[0], 0, pos[2]],
+          position: [pos[0], roundVec3([0, surfaceY, 0])[1], pos[2]],
           rotation: [0, 0, 0],
           scale: [1, 1, 1],
           color: '#FFFFFF',
@@ -1006,7 +1075,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         showNotice('error', 'Could not save the GLB model to browser storage.');
       }
     },
-    [projectId, commitObjects, showNotice, isDesktopLayout],
+    [projectId, commitObjects, showNotice, isDesktopLayout, sampleSurfaceY],
   );
 
   const handleSelectObject = useCallback(
@@ -1261,6 +1330,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           activeCameraId: activeCameraIdRef.current,
           animation: cloneAnimation(animationRef.current),
           environment: environmentRef.current,
+          terrain: cloneTerrain(terrainRef.current),
         };
       }
       const targetSet = new Set(ids);
@@ -1402,6 +1472,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           activeCameraId: activeCameraIdRef.current,
           animation: cloneAnimation(animationRef.current),
           environment: environmentRef.current,
+          terrain: cloneTerrain(terrainRef.current),
         };
       }
 
@@ -1617,6 +1688,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
+        terrain: cloneTerrain(terrainRef.current),
       },
       ...prevFuture,
     ]);
@@ -1630,6 +1702,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         : null;
     const restoredAnim = cloneAnimation(previous.animation);
     const restoredEnv = previous.environment ?? 'day';
+    const restoredTerrain = cloneTerrain(previous.terrain);
     objectsRef.current = restoredObjs;
     groupModifiersRef.current = restoredGroupMods;
     lightsRef.current = restoredLights;
@@ -1637,6 +1710,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     activeCameraIdRef.current = restoredActiveCam;
     animationRef.current = restoredAnim;
     environmentRef.current = restoredEnv;
+    terrainRef.current = restoredTerrain;
     setObjects(restoredObjs);
     setGroupModifiers(restoredGroupMods);
     setLights(restoredLights);
@@ -1644,6 +1718,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     setActiveCameraId(restoredActiveCam);
     setAnimation(restoredAnim);
     setEnvironment(restoredEnv);
+    setTerrain(restoredTerrain);
     setSelectedId((curr) =>
       curr && restoredObjs.some((o) => o.id === curr) ? curr : null,
     );
@@ -1680,6 +1755,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
+        terrain: cloneTerrain(terrainRef.current),
       },
     ]);
     const restoredObjs = cloneSceneObjects(nextState.objects);
@@ -1692,6 +1768,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         : null;
     const restoredAnim = cloneAnimation(nextState.animation);
     const restoredEnv = nextState.environment ?? 'day';
+    const restoredTerrain = cloneTerrain(nextState.terrain);
     objectsRef.current = restoredObjs;
     groupModifiersRef.current = restoredGroupMods;
     lightsRef.current = restoredLights;
@@ -1699,6 +1776,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     activeCameraIdRef.current = restoredActiveCam;
     animationRef.current = restoredAnim;
     environmentRef.current = restoredEnv;
+    terrainRef.current = restoredTerrain;
     setObjects(restoredObjs);
     setGroupModifiers(restoredGroupMods);
     setLights(restoredLights);
@@ -1706,6 +1784,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     setActiveCameraId(restoredActiveCam);
     setAnimation(restoredAnim);
     setEnvironment(restoredEnv);
+    setTerrain(restoredTerrain);
     setSelectedId((curr) =>
       curr && restoredObjs.some((o) => o.id === curr) ? curr : null,
     );
@@ -1727,6 +1806,146 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     setIsDirty(true);
     setSaveStatus('idle');
   }, [future]);
+
+  // --- Terrain handlers ---
+  const handleEnableTerrain = useCallback(
+    (preset?: TerrainPresetId) => {
+      const next = createDefaultTerrain(preset ?? 'hills');
+      commitSceneState(
+        objectsRef.current,
+        animationRef.current,
+        environmentRef.current,
+        groupModifiersRef.current,
+        lightsRef.current,
+        camerasRef.current,
+        activeCameraIdRef.current,
+        next,
+      );
+      showNotice('info', 'Created 500×500 open-world terrain.');
+    },
+    [commitSceneState, showNotice],
+  );
+
+  const handleDisableTerrain = useCallback(() => {
+    commitSceneState(
+      objectsRef.current,
+      animationRef.current,
+      environmentRef.current,
+      groupModifiersRef.current,
+      lightsRef.current,
+      camerasRef.current,
+      activeCameraIdRef.current,
+      null,
+    );
+    setTerrainBrush((prev) => ({ ...prev, active: false }));
+  }, [commitSceneState]);
+
+  const handlePreviewTerrain = useCallback((nextTerrain: SceneTerrain) => {
+    if (!previewStartSnapshotRef.current) {
+      previewStartSnapshotRef.current = {
+        objects: cloneSceneObjects(objectsRef.current),
+        groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        lights: cloneLights(lightsRef.current),
+        cameras: cloneCameras(camerasRef.current),
+        activeCameraId: activeCameraIdRef.current,
+        animation: cloneAnimation(animationRef.current),
+        environment: environmentRef.current,
+        terrain: cloneTerrain(terrainRef.current),
+      };
+    }
+    const cloned = cloneTerrain(nextTerrain);
+    terrainRef.current = cloned;
+    setTerrain(cloned);
+    setIsDirty(true);
+    setSaveStatus('idle');
+  }, []);
+
+  const handleCommitTerrain = useCallback(
+    (nextTerrain: SceneTerrain) => {
+      commitSceneState(
+        objectsRef.current,
+        animationRef.current,
+        environmentRef.current,
+        groupModifiersRef.current,
+        lightsRef.current,
+        camerasRef.current,
+        activeCameraIdRef.current,
+        nextTerrain,
+      );
+    },
+    [commitSceneState],
+  );
+
+  const handleTerrainStrokePreview = useCallback((nextTerrain: SceneTerrain) => {
+    terrainRef.current = nextTerrain;
+    setTerrain(nextTerrain);
+    setIsDirty(true);
+    setSaveStatus('idle');
+  }, []);
+
+  const handleTerrainStrokeCommit = useCallback(
+    (finalTerrain: SceneTerrain, baselineBeforeStroke: SceneTerrain) => {
+      const snap: SceneSnapshot = {
+        objects: cloneSceneObjects(objectsRef.current),
+        groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        lights: cloneLights(lightsRef.current),
+        cameras: cloneCameras(camerasRef.current),
+        activeCameraId: activeCameraIdRef.current,
+        animation: cloneAnimation(animationRef.current),
+        environment: environmentRef.current,
+        terrain: cloneTerrain(baselineBeforeStroke),
+      };
+      setPast((h) => {
+        const updated = [...h, snap];
+        return updated.length > MAX_HISTORY
+          ? updated.slice(updated.length - MAX_HISTORY)
+          : updated;
+      });
+      const cloned = cloneTerrain(finalTerrain);
+      terrainRef.current = cloned;
+      setTerrain(cloned);
+      setFuture([]);
+      setIsDirty(true);
+      setSaveStatus('idle');
+    },
+    [],
+  );
+
+  const handleChangeTerrainBrush = useCallback((patch: Partial<TerrainBrushState>) => {
+    setTerrainBrush((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleChangeNavMode = useCallback((mode: CameraNavMode) => {
+    if (mode === 'orbit') {
+      moveInputRef.current.x = 0;
+      moveInputRef.current.y = 0;
+      moveInputRef.current.upDown = 0;
+    }
+    setCameraNavMode(mode);
+  }, []);
+
+  const handleOpenTerrainPanel = useCallback(() => {
+    if (!terrainRef.current?.enabled) {
+      const next = createDefaultTerrain('hills');
+      commitSceneState(
+        objectsRef.current,
+        animationRef.current,
+        environmentRef.current,
+        groupModifiersRef.current,
+        lightsRef.current,
+        camerasRef.current,
+        activeCameraIdRef.current,
+        next,
+      );
+      showNotice('info', 'Created 500×500 open-world terrain.');
+    }
+    setSceneTab('terrain');
+    if (isDesktopLayout) {
+      setDesktopRightTab('scene');
+    } else {
+      setActiveSheet('scene');
+    }
+  }, [commitSceneState, isDesktopLayout, showNotice]);
 
   // --- Edit Mode handlers ---
   const handleEnterEditMode = useCallback(
@@ -1825,6 +2044,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
             activeCameraId: activeCameraIdRef.current,
             animation: cloneAnimation(animationRef.current),
             environment: environmentRef.current,
+            terrain: cloneTerrain(terrainRef.current),
           };
         }
         const liveNext = objectsRef.current.map((o) =>
@@ -2146,6 +2366,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
+        terrain: cloneTerrain(terrainRef.current),
         thumbnail,
       };
       await saveProject(record);
@@ -2565,6 +2786,15 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           setSaveStatus('idle');
           aiTaskMutatedRef.current = true;
         },
+        getTerrain: () => terrainRef.current,
+        setTerrain: (nextTerrain) => {
+          const cloned = cloneTerrain(nextTerrain);
+          terrainRef.current = cloned;
+          setTerrain(cloned);
+          setIsDirty(true);
+          setSaveStatus('idle');
+          aiTaskMutatedRef.current = true;
+        },
         getCameraPose: () =>
           canvasRef.current?.getCameraPose() ?? {
             position: [7, 5.5, 9],
@@ -2750,6 +2980,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
+        terrain: cloneTerrain(terrainRef.current),
       };
       aiTaskMutatedRef.current = false;
       aiCreatedIdsRef.current = new Set();
@@ -2848,19 +3079,26 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       } else if (mod && lower === 's') {
         e.preventDefault();
         void handleSave();
-      } else if (!mod && !e.altKey && lower === 'g') {
+      } else if (!mod && !e.altKey && lower === 'f') {
+        e.preventDefault();
+        canvasRef.current?.focusSelected();
+      } else if (!mod && !e.altKey && cameraNavMode === 'orbit' && lower === 'g') {
         e.preventDefault();
         setTransformMode('translate');
-      } else if (!mod && !e.altKey && lower === 'r') {
+      } else if (!mod && !e.altKey && cameraNavMode === 'orbit' && lower === 'r') {
         e.preventDefault();
         setTransformMode('rotate');
-      } else if (!mod && !e.altKey && lower === 's') {
+      } else if (!mod && !e.altKey && cameraNavMode === 'orbit' && lower === 's') {
         e.preventDefault();
         setTransformMode('scale');
       } else if (!mod && !e.altKey && e.key === 'Tab') {
         e.preventDefault();
         handleToggleEditMode();
       } else if (e.key === 'Escape') {
+        if (terrainBrush.active) {
+          setTerrainBrush((prev) => ({ ...prev, active: false }));
+          return;
+        }
         if (editMode.active) {
           handleExitEditMode();
           return;
@@ -2903,6 +3141,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     handleToggleEditMode,
     handleExitEditMode,
     handleEditDeleteSelection,
+    cameraNavMode,
+    terrainBrush.active,
     editMode.active,
     editMode.selectedIndices.length,
     selectionInfo.selectedIds.length,
@@ -2989,6 +3229,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           activeCameraId={activeCameraId}
           selectedCameraId={selectedCameraId}
           editMode={editMode.active ? editMode : null}
+          terrain={terrain}
+          cameraNavMode={cameraNavMode}
+          navSpeed={navSpeed}
+          moveInputRef={moveInputRef}
+          terrainBrush={terrainBrush}
           selectedIds={selectionInfo.selectedIds}
           transformMode={
             editMode.active || selectionInfo.selectedIds.length > 0 ? transformMode : null
@@ -3011,6 +3256,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           onSelectCamera={handleSelectCamera}
           onSelectSubElement={handleSelectSubElement}
           onEditMeshChange={handleEditMeshChange}
+          onTerrainPreview={handleTerrainStrokePreview}
+          onTerrainCommit={handleTerrainStrokeCommit}
           onTransformCommit={handleTransformCommit}
         />
       </div>
@@ -3140,7 +3387,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
             <button
               type="button"
-              disabled={objects.length === 0 || exportingGlb}
+              disabled={(objects.length === 0 && !terrain?.enabled) || exportingGlb}
               onClick={() => setExportOpen((prev) => !prev)}
               aria-label="Export scene"
               title="Export PNG, GLB, or MP4"
@@ -3187,8 +3434,27 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           </div>
         </header>
 
+        {/* Floating Camera Navigation HUD & Walk/Fly Joystick */}
+        <CameraJoystick
+          cameraNavMode={cameraNavMode}
+          navSpeed={navSpeed}
+          terrainBrush={terrainBrush}
+          moveInputRef={moveInputRef}
+          hasSelection={selectionInfo.selectedIds.length > 0}
+          isDesktopLayout={isDesktopLayout}
+          desktopAddOpen={isDesktopLayout && activeSheet === 'add'}
+          hideJoystick={
+            !isDesktopLayout &&
+            Boolean(activeSheet || animateMode || (aiOpen && !aiMinimized) || editMode.active)
+          }
+          onChangeNavMode={handleChangeNavMode}
+          onChangeNavSpeed={setNavSpeed}
+          onFocusSelected={() => canvasRef.current?.focusSelected()}
+          onStopBrush={() => handleChangeTerrainBrush({ active: false })}
+        />
+
         {/* Subtle inline hint when scene is empty */}
-        {objects.length === 0 && !activeSheet && (
+        {objects.length === 0 && !terrain?.enabled && !activeSheet && (
           <div
             className={`pointer-events-none fixed z-10 flex justify-center px-4 ${
               isDesktopLayout
@@ -3198,8 +3464,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           >
             <p className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-center text-sm font-medium text-slate-600 shadow-sm shadow-slate-900/5">
               {isDesktopLayout
-                ? 'Click Add on the left toolbar to place shapes, trees, text, or models.'
-                : 'Tap Add below to place shapes, trees, text, or models.'}
+                ? 'Click Add on the left toolbar to place shapes, trees, terrain, or models.'
+                : 'Tap Add below to place shapes, trees, terrain, or models.'}
             </p>
           </div>
         )}
@@ -3258,6 +3524,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                 }
               }}
               onToggleAnimate={handleToggleAnimateMode}
+              onFocusSelected={() => canvasRef.current?.focusSelected()}
               onResetCamera={() => canvasRef.current?.resetCamera()}
               onDelete={handleDeleteSelected}
             />
@@ -3273,6 +3540,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               onPickSvg={() => svgInputRef.current?.click()}
               onPickImage={() => imageInputRef.current?.click()}
               onPickGlb={() => glbInputRef.current?.click()}
+              onOpenTerrain={handleOpenTerrainPanel}
             />
 
             {/* Right Docked Panel: Scene & Properties */}
@@ -3318,6 +3586,16 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                   selectedCameraId={selectedCameraId}
                   selectedIds={selectionInfo.selectedIds}
                   selectedGroupId={selectionInfo.selectedGroupId}
+                  terrain={terrain}
+                  terrainBrush={terrainBrush}
+                  activeTab={sceneTab}
+                  onTabChange={setSceneTab}
+                  onEnableTerrain={handleEnableTerrain}
+                  onDisableTerrain={handleDisableTerrain}
+                  onPreviewTerrain={handlePreviewTerrain}
+                  onCommitTerrainPreview={handleCommitObjectPreview}
+                  onCommitTerrain={handleCommitTerrain}
+                  onChangeTerrainBrush={handleChangeTerrainBrush}
                   environment={environment}
                   settings={settings}
                   saveStatus={saveStatus}
@@ -3512,6 +3790,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               onPickSvg={() => svgInputRef.current?.click()}
               onPickImage={() => imageInputRef.current?.click()}
               onPickGlb={() => glbInputRef.current?.click()}
+              onOpenTerrain={handleOpenTerrainPanel}
             />
 
             <PropertiesSheet
@@ -3587,6 +3866,16 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               selectedCameraId={selectedCameraId}
               selectedIds={selectionInfo.selectedIds}
               selectedGroupId={selectionInfo.selectedGroupId}
+              terrain={terrain}
+              terrainBrush={terrainBrush}
+              activeTab={sceneTab}
+              onTabChange={setSceneTab}
+              onEnableTerrain={handleEnableTerrain}
+              onDisableTerrain={handleDisableTerrain}
+              onPreviewTerrain={handlePreviewTerrain}
+              onCommitTerrainPreview={handleCommitObjectPreview}
+              onCommitTerrain={handleCommitTerrain}
+              onChangeTerrainBrush={handleChangeTerrainBrush}
               environment={environment}
               settings={settings}
               saveStatus={saveStatus}

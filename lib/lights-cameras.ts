@@ -213,7 +213,7 @@ export function sanitizeLightPatch(
     );
   }
   if (typeof patch.distance === 'number' && Number.isFinite(patch.distance)) {
-    next.distance = roundNum(Math.max(0, Math.min(100, patch.distance)), 1);
+    next.distance = roundNum(Math.max(0, Math.min(500, patch.distance)), 1);
   }
   if (typeof patch.angle === 'number' && Number.isFinite(patch.angle)) {
     next.angle = roundNum(Math.max(5, Math.min(85, patch.angle)), 1);
@@ -222,10 +222,10 @@ export function sanitizeLightPatch(
     next.penumbra = roundNum(Math.max(0, Math.min(1, patch.penumbra)), 2);
   }
   if (typeof patch.width === 'number' && Number.isFinite(patch.width)) {
-    next.width = roundNum(Math.max(0.5, Math.min(20, patch.width)), 1);
+    next.width = roundNum(Math.max(0.5, Math.min(100, patch.width)), 1);
   }
   if (typeof patch.height === 'number' && Number.isFinite(patch.height)) {
-    next.height = roundNum(Math.max(0.5, Math.min(20, patch.height)), 1);
+    next.height = roundNum(Math.max(0.5, Math.min(100, patch.height)), 1);
   }
   if (typeof patch.enabled === 'boolean') {
     next.enabled = patch.enabled;
@@ -297,7 +297,7 @@ export function sanitizeCameraPatch(
     next.dofEnabled = patch.dofEnabled;
   }
   if (typeof patch.dofFocus === 'number' && Number.isFinite(patch.dofFocus)) {
-    next.dofFocus = roundNum(Math.max(0.5, Math.min(60, patch.dofFocus)), 2);
+    next.dofFocus = roundNum(Math.max(0.5, Math.min(250, patch.dofFocus)), 2);
   }
   if (typeof patch.dofAperture === 'number' && Number.isFinite(patch.dofAperture)) {
     next.dofAperture = roundNum(Math.max(0, Math.min(0.04, patch.dofAperture)), 4);

@@ -793,7 +793,7 @@ export function PropertiesSheet({
                           label="Height"
                           value={primary.treeSize ?? treeMeta?.defaultSize ?? 3.4}
                           min={0.8}
-                          max={10.0}
+                          max={25.0}
                           step={0.1}
                           format={(v) => `${v.toFixed(1)} m`}
                           onPreview={(v) => onPreviewObjectPatch(primary.id, { treeSize: v })}
@@ -980,8 +980,8 @@ export function PropertiesSheet({
                           label="Spread"
                           value={primary.natureSpread ?? 3.2}
                           min={0.8}
-                          max={10}
-                          step={0.2}
+                          max={60}
+                          step={0.5}
                           format={(v) => `${v.toFixed(1)} m`}
                           onPreview={(v) => onPreviewObjectPatch(primary.id, { natureSpread: v })}
                           onCommit={onCommitObjectPreview}

@@ -199,27 +199,47 @@ export function fitShadowCameraToBounds(
   sunDirectionOffset: [number, number, number],
   sceneBox: THREE.Box3 | null,
   shadowMapSize: number,
+  focusCenter?: THREE.Vector3 | null,
 ): void {
   const dir = new THREE.Vector3(...sunDirectionOffset).normalize();
 
-  if (!sceneBox || sceneBox.isEmpty()) {
-    _tmpCenter.set(0, 0.5, 0);
-    _tmpSize.set(8, 4, 8);
-  } else {
-    sceneBox.getCenter(_tmpCenter);
-    sceneBox.getSize(_tmpSize);
+  const rawBox =
+    sceneBox && !sceneBox.isEmpty()
+      ? sceneBox
+      : new THREE.Box3(new THREE.Vector3(-4, 0, -4), new THREE.Vector3(4, 3, 4));
+
+  rawBox.getSize(_tmpSize);
+  let fitBox = rawBox;
+  if (focusCenter && (_tmpSize.x > 120 || _tmpSize.z > 120)) {
+    const windowRadius = 62;
+    const min = new THREE.Vector3(
+      Math.max(rawBox.min.x, focusCenter.x - windowRadius),
+      Math.min(rawBox.min.y, focusCenter.y - 24),
+      Math.max(rawBox.min.z, focusCenter.z - windowRadius),
+    );
+    const max = new THREE.Vector3(
+      Math.min(rawBox.max.x, focusCenter.x + windowRadius),
+      Math.max(rawBox.max.y, focusCenter.y + 42),
+      Math.min(rawBox.max.z, focusCenter.z + windowRadius),
+    );
+    if (min.x < max.x && min.z < max.z) {
+      fitBox = new THREE.Box3(min, max);
+    }
   }
+
+  fitBox.getCenter(_tmpCenter);
+  fitBox.getSize(_tmpSize);
 
   // Clamp center near world ground so light follows scene cleanly
   const targetX = _tmpCenter.x;
-  const targetY = Math.max(0, _tmpCenter.y * 0.45);
+  const targetY = Math.max(-20, _tmpCenter.y * 0.35);
   const targetZ = _tmpCenter.z;
 
   const boundingRadius = Math.max(
-    2.6,
-    Math.min(44, Math.hypot(_tmpSize.x, _tmpSize.y, _tmpSize.z) * 0.62 + 1.8),
+    4.5,
+    Math.min(72, Math.hypot(_tmpSize.x, _tmpSize.y, _tmpSize.z) * 0.62 + 1.8),
   );
-  const lightDist = Math.max(18, boundingRadius * 2.2);
+  const lightDist = Math.max(24, boundingRadius * 2.4);
 
   keyLight.target.position.set(targetX, targetY, targetZ);
   keyLight.target.updateMatrixWorld(true);
@@ -249,13 +269,8 @@ export function fitShadowCameraToBounds(
   let minZ = Infinity;
   let maxZ = -Infinity;
 
-  const fitBox =
-    sceneBox && !sceneBox.isEmpty()
-      ? sceneBox
-      : new THREE.Box3(new THREE.Vector3(-4, 0, -4), new THREE.Vector3(4, 3, 4));
-
   const xs = [fitBox.min.x, fitBox.max.x];
-  const ys = [Math.min(0, fitBox.min.y), fitBox.max.y];
+  const ys = [Math.min(-12, fitBox.min.y), fitBox.max.y];
   const zs = [fitBox.min.z, fitBox.max.z];
 
   for (const x of xs) {
@@ -286,7 +301,7 @@ export function fitShadowCameraToBounds(
   let top = maxY + padY;
 
   // Enforce square world texels & snap center to texel grid to prevent edge swimming
-  const frustumSize = Math.min(84, Math.max(right - left, top - bottom));
+  const frustumSize = Math.min(115, Math.max(right - left, top - bottom));
   const texelSize = frustumSize / Math.max(256, shadowMapSize);
   const cx = Math.round(((left + right) * 0.5) / texelSize) * texelSize;
   const cy = Math.round(((bottom + top) * 0.5) / texelSize) * texelSize;
@@ -300,8 +315,8 @@ export function fitShadowCameraToBounds(
   shadowCam.right = right;
   shadowCam.bottom = bottom;
   shadowCam.top = top;
-  shadowCam.near = Math.max(1, minZ - Math.max(4, boundingRadius * 0.6));
-  shadowCam.far = Math.max(shadowCam.near + 8, maxZ + Math.max(8, boundingRadius * 1.1));
+  shadowCam.near = Math.max(1, minZ - Math.max(6, boundingRadius * 0.6));
+  shadowCam.far = Math.max(shadowCam.near + 12, maxZ + Math.max(12, boundingRadius * 1.2), 260);
   shadowCam.updateProjectionMatrix();
 
   // Scale biases tightly from shadow texel size to avoid both acne & floating shadows
@@ -484,8 +499,8 @@ export function createHorizonHazeBand(initialColorHex: string): {
   colorUniform: { value: THREE.Color };
 } {
   const colorUniform = { value: new THREE.Color(initialColorHex) };
-  const geo = new THREE.CylinderGeometry(250, 250, 56, 64, 1, true);
-  geo.translate(0, 18, 0);
+  const geo = new THREE.CylinderGeometry(480, 480, 120, 64, 1, true);
+  geo.translate(0, 38, 0);
 
   const mat = new THREE.ShaderMaterial({
     uniforms: {
