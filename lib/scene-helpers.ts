@@ -1,4 +1,4 @@
-import { PrimitiveShapeType, SceneObject, SceneObjectType, Vec3Tuple } from '@/types/scene';
+import { PrimitiveShapeType, SceneObject, SceneObjectType, ShapeParams, Vec3Tuple } from '@/types/scene';
 import { cloneMaterialOverride } from '@/lib/materials-library';
 import { cloneModifierList } from '@/lib/modifiers';
 import { cloneEditableMesh, summarizeEditableMesh } from '@/lib/editable-mesh';
@@ -206,6 +206,9 @@ export function cloneSceneObject(obj: SceneObject): SceneObject {
     ...(obj.editableMesh !== undefined
       ? { editableMesh: cloneEditableMesh(obj.editableMesh) }
       : {}),
+    ...(obj.shapeParams !== undefined
+      ? { shapeParams: { ...obj.shapeParams } }
+      : {}),
     ...(obj.name !== undefined ? { name: obj.name } : {}),
     ...(obj.groupId !== undefined ? { groupId: obj.groupId } : {}),
     ...(obj.hidden !== undefined ? { hidden: obj.hidden } : {}),
@@ -309,6 +312,7 @@ export function serializeForAi(objects: SceneObject[]) {
     ...(obj.materialOverride ? { materialOverride: obj.materialOverride } : {}),
     ...(obj.modifiers && obj.modifiers.length > 0 ? { modifiers: obj.modifiers } : {}),
     ...(obj.editableMesh ? { editableMesh: summarizeEditableMesh(obj.editableMesh) } : {}),
+    ...(obj.shapeParams && Object.keys(obj.shapeParams).length > 0 ? { shapeParams: obj.shapeParams } : {}),
     ...(obj.name ? { name: obj.name } : {}),
     ...(obj.groupId ? { groupId: obj.groupId } : {}),
     ...(obj.hidden ? { hidden: true } : {}),
@@ -336,4 +340,16 @@ export function serializeForAi(objects: SceneObject[]) {
         }
       : {}),
   }));
+}
+
+export function serializeShapeParamsKey(p?: ShapeParams): string {
+  if (!p) return '';
+  return [
+    p.cornerRadius ?? '',
+    p.segments ?? '',
+    p.topRatio ?? '',
+    p.holeSize ?? '',
+    p.archCurve ?? '',
+    p.openEnded ? 1 : '',
+  ].join(',');
 }

@@ -13,6 +13,7 @@ import {
   Folder,
   Lock,
   Moon,
+  Mountain,
   Pencil,
   RotateCcw,
   Save,
@@ -81,15 +82,21 @@ interface SceneSheetProps {
   onDeleteObject: (id: string) => void;
   onSelectLight?: (id: string | null) => void;
   onAddLight?: (type: SceneLightType) => void;
+  onPreviewLight?: (id: string, patch: Partial<SceneLight>) => void;
+  onCommitLightPreview?: () => void;
   onUpdateLight?: (id: string, patch: Partial<SceneLight>) => void;
   onDeleteLight?: (id: string) => void;
   onAddCameraFromView?: () => void;
   onSelectCamera?: (id: string | null) => void;
   onSetActiveCamera?: (id: string | null) => void;
+  onPreviewCamera?: (id: string, patch: Partial<SceneCamera>) => void;
+  onCommitCameraPreview?: () => void;
   onUpdateCamera?: (id: string, patch: Partial<SceneCamera>) => void;
   onMatchCurrentView?: (id: string) => void;
   onDeleteCamera?: (id: string) => void;
   onAddSwitchToAnimation?: (cam: SceneCamera) => void;
+  terrainSelected?: boolean;
+  onSelectTerrain?: () => void;
   onChangeEnvironment: (env: EnvironmentPresetId) => void;
   onChangeSettings: (next: StudioSettings) => void;
   onResetCamera: () => void;
@@ -135,15 +142,21 @@ export function SceneSheet({
   onDeleteObject,
   onSelectLight,
   onAddLight,
+  onPreviewLight,
+  onCommitLightPreview,
   onUpdateLight,
   onDeleteLight,
   onAddCameraFromView,
   onSelectCamera,
   onSetActiveCamera,
+  onPreviewCamera,
+  onCommitCameraPreview,
   onUpdateCamera,
   onMatchCurrentView,
   onDeleteCamera,
   onAddSwitchToAnimation,
+  terrainSelected = false,
+  onSelectTerrain,
   onChangeEnvironment,
   onChangeSettings,
   onResetCamera,
@@ -367,17 +380,43 @@ export function SceneSheet({
 
           {/* Body */}
           <div className="flex-1 overflow-y-auto px-3 py-2.5">
-            {tab === 'objects' &&
-              (objects.length === 0 ? (
-                <div className="py-10 text-center">
-                  <p className="text-sm font-medium text-slate-700">No objects yet</p>
-                  <p className="mt-1 text-xs text-slate-500">
-                    Tap Add in the bottom bar to place shapes, trees, text, or models.
-                  </p>
-                </div>
-              ) : (
-                <ul className="divide-y divide-slate-100">
-                  {entries.map((entry) => {
+            {tab === 'objects' && (
+              <div className="space-y-2">
+                {terrain?.enabled && onSelectTerrain && (
+                  <button
+                    type="button"
+                    onClick={onSelectTerrain}
+                    className={`flex min-h-[48px] w-full items-center justify-between gap-2.5 rounded-xl border px-2.5 text-left transition-colors cursor-pointer ${
+                      terrainSelected
+                        ? 'border-blue-500 bg-blue-50 text-blue-900'
+                        : 'border-slate-200 bg-slate-50/70 text-slate-900 hover:bg-slate-100'
+                    }`}
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-600">
+                        <Mountain className="h-4 w-4" />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-semibold">500×500 World Terrain</p>
+                        <p className="text-[11px] capitalize text-slate-500">
+                          {terrain.preset} · Tap to customize
+                        </p>
+                      </div>
+                    </div>
+                    <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
+                  </button>
+                )}
+
+                {objects.length === 0 ? (
+                  <div className="py-10 text-center">
+                    <p className="text-sm font-medium text-slate-700">No objects yet</p>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Tap Add in the bottom bar to place shapes, trees, text, or models.
+                    </p>
+                  </div>
+                ) : (
+                  <ul className="divide-y divide-slate-100">
+                    {entries.map((entry) => {
                     if (entry.kind === 'single') {
                       return (
                         <li key={entry.object.id} className="py-1">
@@ -472,7 +511,9 @@ export function SceneSheet({
                     );
                   })}
                 </ul>
-              ))}
+                )}
+              </div>
+            )}
 
             {tab === 'terrain' &&
               terrainBrush &&
@@ -501,6 +542,8 @@ export function SceneSheet({
                 isEmbedded={isEmbedded}
                 onSelectLight={onSelectLight}
                 onAddLight={onAddLight}
+                onPreviewLight={onPreviewLight}
+                onCommitLightPreview={onCommitLightPreview}
                 onUpdateLight={onUpdateLight}
                 onDeleteLight={onDeleteLight}
               />
@@ -522,6 +565,8 @@ export function SceneSheet({
                   onAddCameraFromView={onAddCameraFromView}
                   onSelectCamera={onSelectCamera}
                   onSetActiveCamera={onSetActiveCamera}
+                  onPreviewCamera={onPreviewCamera}
+                  onCommitCameraPreview={onCommitCameraPreview}
                   onUpdateCamera={onUpdateCamera}
                   onMatchCurrentView={onMatchCurrentView}
                   onDeleteCamera={onDeleteCamera}

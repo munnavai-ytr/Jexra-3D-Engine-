@@ -109,6 +109,11 @@ import {
   serializeForAi,
 } from '@/lib/scene-helpers';
 import { addWishlistItem } from '@/lib/wishlist';
+import {
+  ParameterEntityKind,
+  applyEntityParameters,
+  readEntityParameters,
+} from '@/lib/object-parameters';
 
 const ALLOWED_SHAPES: readonly PrimitiveShapeType[] = [
   'cube',
@@ -148,6 +153,10 @@ export interface AgentToolContext {
   projectId: string;
   userPrompt: string;
   selectedId: string | null;
+  getSelectedGroupId?: () => string | null;
+  getSelectedLightId?: () => string | null;
+  getSelectedCameraId?: () => string | null;
+  getTerrainSelected?: () => boolean;
   createdObjectIdsInTask: Set<string>;
   getObjects: () => SceneObject[];
   getGroupModifiers?: () => GroupModifiersMap;
@@ -967,6 +976,122 @@ export const AGENT_FUNCTION_DECLARATIONS = [
     },
   },
   {
+    name: 'get_parameters',
+    description:
+      'Read all editable Customize parameters for a single object, group, terrain, light, or camera. If targetKind and targetId are omitted, inspects the currently selected item in the Studio.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetKind: {
+          type: 'STRING',
+          enum: ['object', 'group', 'terrain', 'light', 'camera'],
+          description: 'Optional target category. Omit to inspect the active selection.',
+        },
+        targetId: {
+          type: 'STRING',
+          description: 'Optional id, groupId, or exact name. Omit to inspect the active selection.',
+        },
+      },
+    },
+  },
+  {
+    name: 'set_parameters',
+    description:
+      'Update any Customize parameter on a single object, group, terrain, light, or camera using the exact same sliders as the Customize panel (e.g., make this taller/wider, adjust cornerRadius/topRatio/holeSize/segments/archCurve/openEnded, tree height/species/leafColor, terrain, light, camera, or group sizeMultiplier). If targetKind and targetId are omitted, edits the currently selected item.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetKind: {
+          type: 'STRING',
+          enum: ['object', 'group', 'terrain', 'light', 'camera'],
+        },
+        targetId: {
+          type: 'STRING',
+          description: 'Optional id, groupId, or exact name. Omit to edit the active selection.',
+        },
+        parameters: {
+          type: 'OBJECT',
+          description: 'Key/value map of parameters to update.',
+          properties: {
+            name: { type: 'STRING' },
+            position: { type: 'ARRAY', items: { type: 'NUMBER' } },
+            rotationDeg: { type: 'ARRAY', items: { type: 'NUMBER' } },
+            rotationDegY: { type: 'NUMBER' },
+            deltaRotationDegY: { type: 'NUMBER' },
+            scale: { type: 'ARRAY', items: { type: 'NUMBER' } },
+            width: { type: 'NUMBER' },
+            height: { type: 'NUMBER' },
+            depth: { type: 'NUMBER' },
+            size: { type: 'NUMBER' },
+            sizeMultiplier: { type: 'NUMBER' },
+            deltaWidth: { type: 'NUMBER' },
+            deltaHeight: { type: 'NUMBER' },
+            deltaDepth: { type: 'NUMBER' },
+            color: { type: 'STRING' },
+            material: { type: 'STRING', enum: [...ALLOWED_MATERIALS] },
+            roughness: { type: 'NUMBER' },
+            metalness: { type: 'NUMBER' },
+            opacity: { type: 'NUMBER' },
+            emissive: { type: 'STRING' },
+            emissiveIntensity: { type: 'NUMBER' },
+            textureScale: { type: 'NUMBER' },
+            textureRotation: { type: 'NUMBER' },
+            cornerRadius: { type: 'NUMBER' },
+            segments: { type: 'NUMBER' },
+            topRatio: { type: 'NUMBER' },
+            holeSize: { type: 'NUMBER' },
+            archCurve: { type: 'NUMBER' },
+            openEnded: { type: 'BOOLEAN' },
+            species: { type: 'STRING', enum: ['oak', 'pine', 'ash', 'aspen', 'bush'] },
+            seed: { type: 'NUMBER' },
+            trunkThickness: { type: 'NUMBER' },
+            branchCount: { type: 'NUMBER' },
+            leafSize: { type: 'NUMBER' },
+            leafDensity: { type: 'NUMBER' },
+            leafColor: { type: 'STRING' },
+            bark: { type: 'STRING', enum: ['oak', 'pine', 'birch', 'willow'] },
+            wind: { type: 'NUMBER' },
+            natureKind: { type: 'STRING', enum: ['grassTuft', 'bush', 'flowerPatch', 'rockCluster'] },
+            natureCount: { type: 'NUMBER' },
+            natureSpread: { type: 'NUMBER' },
+            natureSeed: { type: 'NUMBER' },
+            text: { type: 'STRING' },
+            textSize: { type: 'NUMBER' },
+            textDepth: { type: 'NUMBER' },
+            extrudeDepth: { type: 'NUMBER' },
+            hidden: { type: 'BOOLEAN' },
+            locked: { type: 'BOOLEAN' },
+            preset: { type: 'STRING' },
+            hillsHeight: { type: 'NUMBER' },
+            hillsScale: { type: 'NUMBER' },
+            valleyDepth: { type: 'NUMBER' },
+            flatness: { type: 'NUMBER' },
+            cliffAngle: { type: 'NUMBER' },
+            snowHeight: { type: 'NUMBER' },
+            scatterDensity: { type: 'NUMBER' },
+            grassColor: { type: 'STRING' },
+            dirtColor: { type: 'STRING' },
+            rockColor: { type: 'STRING' },
+            snowColor: { type: 'STRING' },
+            intensity: { type: 'NUMBER' },
+            distance: { type: 'NUMBER' },
+            angle: { type: 'NUMBER' },
+            penumbra: { type: 'NUMBER' },
+            castShadow: { type: 'BOOLEAN' },
+            enabled: { type: 'BOOLEAN' },
+            fov: { type: 'NUMBER' },
+            target: { type: 'ARRAY', items: { type: 'NUMBER' } },
+            dofEnabled: { type: 'BOOLEAN' },
+            dofFocus: { type: 'NUMBER' },
+            dofAperture: { type: 'NUMBER' },
+            dofMaxBlur: { type: 'NUMBER' },
+          },
+        },
+      },
+      required: ['parameters'],
+    },
+  },
+  {
     name: 'report_missing_tool',
     description:
       'Log a missing app capability to the Wishlist page whenever the user asks for something no tool supports (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a web URL directly, skeletal rigging, or un-uploaded logos/GLB files). Note: 500x500 sculpted terrain, realistic animated water, trees, and PBR textures ARE supported. Never pretend an unsupported feature was done.',
@@ -1158,6 +1283,10 @@ export function describeToolCall(name: string, args: Record<string, unknown>): s
     }
     case 'get_terrain_height':
       return 'Sample terrain height';
+    case 'get_parameters':
+      return `Inspect ${String(args.targetId ?? args.targetKind ?? 'selected')} parameters`;
+    case 'set_parameters':
+      return `Customize ${String(args.targetId ?? args.targetKind ?? 'selected')}`;
     case 'report_missing_tool':
       return `Save to Wishlist: ${String(args.capability ?? 'feature').slice(0, 28)}`;
     default:
@@ -1192,6 +1321,10 @@ export async function executeAgentTool(
           response: {
             worldSize: 500,
             selectedId: ctx.selectedId,
+            selectedGroupId: ctx.getSelectedGroupId?.() ?? null,
+            selectedLightId: ctx.getSelectedLightId?.() ?? null,
+            selectedCameraId: ctx.getSelectedCameraId?.() ?? null,
+            terrainSelected: ctx.getTerrainSelected?.() ?? false,
             environment: ctx.getEnvironment?.() ?? 'day',
             terrain: terrainState
               ? {
@@ -3395,6 +3528,164 @@ export async function executeAgentTool(
           response: {
             terrainEnabled: Boolean(curr?.enabled),
             samples,
+          },
+        };
+      }
+
+      case 'get_parameters': {
+        const allowedKinds: readonly ParameterEntityKind[] = [
+          'object',
+          'group',
+          'terrain',
+          'light',
+          'camera',
+        ];
+        const targetKind =
+          typeof args.targetKind === 'string' &&
+          allowedKinds.includes(args.targetKind as ParameterEntityKind)
+            ? (args.targetKind as ParameterEntityKind)
+            : undefined;
+        const targetId = sanitizeText(args.targetId, 80);
+
+        const readRes = readEntityParameters({
+          targetKind,
+          targetId,
+          selectedId: ctx.selectedId,
+          selectedGroupId: ctx.getSelectedGroupId?.() ?? null,
+          selectedLightId: ctx.getSelectedLightId?.() ?? null,
+          selectedCameraId: ctx.getSelectedCameraId?.() ?? null,
+          terrainSelected: ctx.getTerrainSelected?.() ?? false,
+          objects: ctx.getObjects(),
+          lights: ctx.getLights?.() ?? [],
+          cameras: ctx.getCameras?.() ?? [],
+          terrain: ctx.getTerrain?.(),
+        });
+
+        if (!readRes.ok) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: readRes.error ?? 'Could not inspect target parameters.' },
+          };
+        }
+
+        return {
+          ok: true,
+          toolName: name,
+          label: `Inspect ${readRes.name ?? readRes.targetId ?? 'parameters'}`,
+          response: {
+            targetKind: readRes.targetKind,
+            targetId: readRes.targetId,
+            name: readRes.name,
+            typeLabel: readRes.typeLabel,
+            editableFields: readRes.editableFields,
+            parameters: readRes.parameters,
+          },
+        };
+      }
+
+      case 'set_parameters': {
+        const allowedKinds: readonly ParameterEntityKind[] = [
+          'object',
+          'group',
+          'terrain',
+          'light',
+          'camera',
+        ];
+        const targetKind =
+          typeof args.targetKind === 'string' &&
+          allowedKinds.includes(args.targetKind as ParameterEntityKind)
+            ? (args.targetKind as ParameterEntityKind)
+            : undefined;
+        const targetId = sanitizeText(args.targetId, 80);
+
+        let values: Record<string, unknown> =
+          args.parameters && typeof args.parameters === 'object' && !Array.isArray(args.parameters)
+            ? (args.parameters as Record<string, unknown>)
+            : {};
+        if (Object.keys(values).length === 0) {
+          const fallbackValues: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(args)) {
+            if (k !== 'targetKind' && k !== 'targetId' && k !== 'parameters') {
+              fallbackValues[k] = v;
+            }
+          }
+          values = fallbackValues;
+        }
+
+        if (Object.keys(values).length === 0) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: 'parameters must contain at least one field to update.' },
+          };
+        }
+
+        const writeRes = applyEntityParameters({
+          targetKind,
+          targetId,
+          selectedId: ctx.selectedId,
+          selectedGroupId: ctx.getSelectedGroupId?.() ?? null,
+          selectedLightId: ctx.getSelectedLightId?.() ?? null,
+          selectedCameraId: ctx.getSelectedCameraId?.() ?? null,
+          terrainSelected: ctx.getTerrainSelected?.() ?? false,
+          values,
+          objects: ctx.getObjects(),
+          lights: ctx.getLights?.() ?? [],
+          cameras: ctx.getCameras?.() ?? [],
+          terrain: ctx.getTerrain?.(),
+        });
+
+        if (!writeRes.ok) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: writeRes.error ?? 'Could not apply parameters.' },
+          };
+        }
+
+        if (writeRes.nextObjects) {
+          ctx.applyObjectsAndAnimation(writeRes.nextObjects);
+        }
+        if (writeRes.nextLights && ctx.setLights) {
+          ctx.setLights(writeRes.nextLights);
+        }
+        if (writeRes.nextCameras && ctx.setCameras) {
+          ctx.setCameras(writeRes.nextCameras);
+        }
+        if (writeRes.targetKind === 'terrain' && ctx.setTerrain) {
+          ctx.setTerrain(writeRes.nextTerrain);
+        }
+
+        const refreshed = readEntityParameters({
+          targetKind: writeRes.targetKind,
+          targetId: writeRes.targetId,
+          selectedId: ctx.selectedId,
+          selectedGroupId: ctx.getSelectedGroupId?.() ?? null,
+          selectedLightId: ctx.getSelectedLightId?.() ?? null,
+          selectedCameraId: ctx.getSelectedCameraId?.() ?? null,
+          terrainSelected: ctx.getTerrainSelected?.() ?? false,
+          objects: writeRes.nextObjects ?? ctx.getObjects(),
+          lights: writeRes.nextLights ?? ctx.getLights?.() ?? [],
+          cameras: writeRes.nextCameras ?? ctx.getCameras?.() ?? [],
+          terrain:
+            writeRes.targetKind === 'terrain' ? writeRes.nextTerrain : ctx.getTerrain?.(),
+        });
+
+        return {
+          ok: true,
+          toolName: name,
+          label: `Customize ${refreshed.name ?? writeRes.targetId ?? 'target'}`,
+          mutated: (writeRes.applied?.length ?? 0) > 0 || Boolean(writeRes.nextObjects || writeRes.nextLights || writeRes.nextCameras || writeRes.targetKind === 'terrain'),
+          response: {
+            targetKind: writeRes.targetKind,
+            targetId: writeRes.targetId,
+            applied: writeRes.applied ?? [],
+            warnings: writeRes.warnings ?? [],
+            parameters: refreshed.ok ? refreshed.parameters : writeRes.updatedSnapshot,
           },
         };
       }

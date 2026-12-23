@@ -24,6 +24,7 @@ import {
   MaterialOverride,
   MaterialPresetId,
   ModifierItem,
+  MyLibraryItem,
   PrimitiveShapeType,
   SavedMaterial,
   SceneCamera,
@@ -104,6 +105,13 @@ import {
   normalizeMaterialOverride,
   saveUserMaterial,
 } from '@/lib/materials-library';
+import {
+  deleteMyLibraryItem,
+  instantiateMyLibraryItem,
+  loadMyLibrary,
+  saveSelectionToMyLibrary,
+} from '@/lib/my-library';
+import { transformGroupMembers } from '@/lib/object-parameters';
 import {
   bakeModifierOnObjects,
   cloneGroupModifiers,
@@ -203,6 +211,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const [cameras, setCameras] = useState<SceneCamera[]>([]);
   const [activeCameraId, setActiveCameraId] = useState<string | null>(null);
   const [savedMaterials, setSavedMaterials] = useState<SavedMaterial[]>([]);
+  const [myLibraryItems, setMyLibraryItems] = useState<MyLibraryItem[]>([]);
   const [animation, setAnimation] = useState<SceneAnimation>(() => createEmptyAnimation());
   const [environment, setEnvironment] = useState<EnvironmentPresetId>('day');
   const [terrain, setTerrain] = useState<SceneTerrain | undefined>(undefined);
@@ -225,6 +234,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedLightId, setSelectedLightId] = useState<string | null>(null);
   const [selectedCameraId, setSelectedCameraId] = useState<string | null>(null);
+  const [terrainSelected, setTerrainSelected] = useState(false);
   const [editMode, setEditMode] = useState<EditModeState>({
     active: false,
     objectId: null,
@@ -288,6 +298,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const terrainRef = useRef<SceneTerrain | undefined>(terrain);
   const playheadRef = useRef<number>(playheadTime);
   const selectedIdRef = useRef<string | null>(selectedId);
+  const selectedLightIdRef = useRef<string | null>(selectedLightId);
+  const selectedCameraIdRef = useRef<string | null>(selectedCameraId);
+  const terrainSelectedRef = useRef<boolean>(terrainSelected);
 
   const aiAbortRef = useRef<AbortController | null>(null);
   const aiCheckpointRef = useRef<AgentRunCheckpoint | null>(null);
@@ -338,6 +351,18 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   useEffect(() => {
     selectedIdRef.current = selectedId;
   }, [selectedId]);
+
+  useEffect(() => {
+    selectedLightIdRef.current = selectedLightId;
+  }, [selectedLightId]);
+
+  useEffect(() => {
+    selectedCameraIdRef.current = selectedCameraId;
+  }, [selectedCameraId]);
+
+  useEffect(() => {
+    terrainSelectedRef.current = terrainSelected;
+  }, [terrainSelected]);
 
   useEffect(() => {
     aiConfigRef.current = aiConfig;
@@ -425,6 +450,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setSettings(loadStudioSettings());
         setAiConfig(loadAiConfig());
         setSavedMaterials(loadSavedMaterials());
+        setMyLibraryItems(loadMyLibrary());
         if (!found) {
           setNotFound(true);
           setLoading(false);
@@ -635,6 +661,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           : rawObj;
       commitObjects([...list, newObj]);
       setEditPartMode(false);
+      setSelectedLightId(null);
+      setSelectedCameraId(null);
+      setTerrainSelected(false);
       setSelectedId(newObj.id);
       setTransformMode('translate');
       if (isDesktopLayout) {
@@ -675,6 +704,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       };
       commitObjects([...list, newObj]);
       setEditPartMode(false);
+      setSelectedLightId(null);
+      setSelectedCameraId(null);
+      setTerrainSelected(false);
       setSelectedId(newObj.id);
       setTransformMode('translate');
       if (isDesktopLayout) {
@@ -711,6 +743,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       };
       commitObjects([...list, newObj]);
       setEditPartMode(false);
+      setSelectedLightId(null);
+      setSelectedCameraId(null);
+      setTerrainSelected(false);
       setSelectedId(newObj.id);
       setTransformMode('translate');
       if (isDesktopLayout) {
@@ -846,6 +881,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       };
       commitObjects([...list, obj]);
       setEditPartMode(false);
+      setSelectedLightId(null);
+      setSelectedCameraId(null);
+      setTerrainSelected(false);
       setSelectedId(obj.id);
       setTransformMode('translate');
       if (isDesktopLayout) {
@@ -924,6 +962,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         };
         commitObjects([...list, newObj]);
         setEditPartMode(false);
+        setSelectedLightId(null);
+        setSelectedCameraId(null);
+        setTerrainSelected(false);
         setSelectedId(newObj.id);
         setTransformMode('translate');
         if (isDesktopLayout) {
@@ -989,6 +1030,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         };
         commitObjects([...list, newObj]);
         setEditPartMode(false);
+        setSelectedLightId(null);
+        setSelectedCameraId(null);
+        setTerrainSelected(false);
         setSelectedId(newObj.id);
         setTransformMode('translate');
         if (isDesktopLayout) {
@@ -1055,6 +1099,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         };
         commitObjects([...list, newObj]);
         setEditPartMode(false);
+        setSelectedLightId(null);
+        setSelectedCameraId(null);
+        setTerrainSelected(false);
         setSelectedId(newObj.id);
         setTransformMode('translate');
         if (isDesktopLayout) {
@@ -1081,6 +1128,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const handleSelectObject = useCallback(
     (id: string | null) => {
       setSelectedId(id);
+      if (id) {
+        setSelectedLightId(null);
+        setSelectedCameraId(null);
+        setTerrainSelected(false);
+      }
       if (!id) {
         setEditPartMode(false);
         setActiveSheet((curr) => (curr === 'edit' ? null : curr));
@@ -1102,6 +1154,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       const first = objectsRef.current.find((o) => o.groupId === groupId);
       if (!first) return;
       setEditPartMode(false);
+      setSelectedLightId(null);
+      setSelectedCameraId(null);
+      setTerrainSelected(false);
       setSelectedId(first.id);
       if (isDesktopLayout) {
         setDesktopRightTab('properties');
@@ -1115,6 +1170,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const handleSelectSinglePartFromList = useCallback(
     (id: string) => {
       setEditPartMode(true);
+      setSelectedLightId(null);
+      setSelectedCameraId(null);
+      setTerrainSelected(false);
       setSelectedId(id);
       if (isDesktopLayout) {
         setDesktopRightTab('properties');
@@ -1124,6 +1182,87 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     },
     [isDesktopLayout],
   );
+
+  const handlePreviewGroupTransform = useCallback(
+    (
+      groupId: string,
+      opts: { sizeMultiplier?: number; deltaRotationDegY?: number; targetCentroid?: Vec3Tuple },
+    ) => {
+      if (!previewStartSnapshotRef.current) {
+        previewStartSnapshotRef.current = {
+          objects: cloneSceneObjects(objectsRef.current),
+          groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+          lights: cloneLights(lightsRef.current),
+          cameras: cloneCameras(camerasRef.current),
+          activeCameraId: activeCameraIdRef.current,
+          animation: cloneAnimation(animationRef.current),
+          environment: environmentRef.current,
+          terrain: cloneTerrain(terrainRef.current),
+        };
+      }
+      const next = transformGroupMembers(objectsRef.current, groupId, {
+        ...opts,
+        baseSnapshot: previewStartSnapshotRef.current.objects,
+      });
+      objectsRef.current = next;
+      setObjects(next);
+      setIsDirty(true);
+      setSaveStatus('idle');
+    },
+    [],
+  );
+
+  const handleSaveToMyLibrary = useCallback(
+    async (name: string, targetObjects: SceneObject[], groupMods?: ModifierItem[]) => {
+      const next = await saveSelectionToMyLibrary(name, targetObjects, groupMods);
+      setMyLibraryItems(next);
+      showNotice('info', `Saved "${name}" to My Library.`);
+    },
+    [showNotice],
+  );
+
+  const handlePlaceLibraryItem = useCallback(
+    async (item: MyLibraryItem) => {
+      const res = await instantiateMyLibraryItem(
+        item,
+        objectsRef.current,
+        projectId,
+        sampleSurfaceY,
+      );
+      if (res.newObjects.length === 0) return;
+      const nextGroupMods = cloneGroupModifiers(groupModifiersRef.current);
+      if (res.newGroupId && res.groupModifiers && res.groupModifiers.length > 0) {
+        const clonedMods = cloneModifierList(res.groupModifiers);
+        if (clonedMods && clonedMods.length > 0) {
+          nextGroupMods[res.newGroupId] = clonedMods;
+        }
+      }
+      commitSceneState(
+        [...objectsRef.current, ...res.newObjects],
+        animationRef.current,
+        environmentRef.current,
+        nextGroupMods,
+      );
+      setEditPartMode(false);
+      setSelectedLightId(null);
+      setSelectedCameraId(null);
+      setTerrainSelected(false);
+      setSelectedId(res.newObjects[0].id);
+      setTransformMode('translate');
+      if (isDesktopLayout) {
+        setActiveSheet(null);
+        setDesktopRightTab('properties');
+      } else {
+        setActiveSheet('edit');
+      }
+      showNotice('info', `Placed "${item.name}".`);
+    },
+    [commitSceneState, isDesktopLayout, projectId, sampleSurfaceY, showNotice],
+  );
+
+  const handleDeleteLibraryItem = useCallback((id: string) => {
+    setMyLibraryItems(deleteMyLibraryItem(id));
+  }, []);
 
   const activeAnimTarget = useMemo((): {
     kind: AnimationTargetKind;
@@ -1728,6 +1867,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     setSelectedCameraId((curr) =>
       curr && restoredCameras.some((c) => c.id === curr) ? curr : null,
     );
+    setTerrainSelected((curr) => (curr && Boolean(restoredTerrain?.enabled) ? curr : false));
     setEditMode((curr) => {
       if (!curr.active || !curr.objectId) return curr;
       const target = restoredObjs.find((o) => o.id === curr.objectId);
@@ -1794,6 +1934,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     setSelectedCameraId((curr) =>
       curr && restoredCameras.some((c) => c.id === curr) ? curr : null,
     );
+    setTerrainSelected((curr) => (curr && Boolean(restoredTerrain?.enabled) ? curr : false));
     setEditMode((curr) => {
       if (!curr.active || !curr.objectId) return curr;
       const target = restoredObjs.find((o) => o.id === curr.objectId);
@@ -1808,6 +1949,20 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   }, [future]);
 
   // --- Terrain handlers ---
+  const handleSelectTerrain = useCallback(() => {
+    if (!terrainRef.current?.enabled) return;
+    setSelectedId(null);
+    setEditPartMode(false);
+    setSelectedLightId(null);
+    setSelectedCameraId(null);
+    setTerrainSelected(true);
+    if (isDesktopLayout) {
+      setDesktopRightTab('properties');
+    } else {
+      setActiveSheet('edit');
+    }
+  }, [isDesktopLayout]);
+
   const handleEnableTerrain = useCallback(
     (preset?: TerrainPresetId) => {
       const next = createDefaultTerrain(preset ?? 'hills');
@@ -1837,6 +1992,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       activeCameraIdRef.current,
       null,
     );
+    setTerrainSelected(false);
     setTerrainBrush((prev) => ({ ...prev, active: false }));
   }, [commitSceneState]);
 
@@ -2139,8 +2295,25 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     if (id) {
       setSelectedId(null);
       setSelectedCameraId(null);
+      setTerrainSelected(false);
     }
   }, []);
+
+  const handleSelectLightFromViewport = useCallback(
+    (id: string | null) => {
+      handleSelectLight(id);
+      if (id && !animateMode && !aiRunning) {
+        setExportOpen(false);
+        if (isDesktopLayout) {
+          setDesktopRightTab('properties');
+        } else {
+          setAiOpen(false);
+          setActiveSheet('edit');
+        }
+      }
+    },
+    [handleSelectLight, animateMode, aiRunning, isDesktopLayout],
+  );
 
   const handleAddLight = useCallback(
     (type: SceneLightType) => {
@@ -2157,6 +2330,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       setSelectedLightId(newLight.id);
       setSelectedId(null);
       setSelectedCameraId(null);
+      setTerrainSelected(false);
       if (capped || (newLight.castShadow && countActiveShadowLights(curr) >= MAX_SHADOW_LIGHTS)) {
         showNotice(
           'info',
@@ -2166,6 +2340,33 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     },
     [commitSceneState, showNotice],
   );
+
+  const handlePreviewLight = useCallback((id: string, patch: Partial<SceneLight>) => {
+    if (!previewStartSnapshotRef.current) {
+      previewStartSnapshotRef.current = {
+        objects: cloneSceneObjects(objectsRef.current),
+        groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        lights: cloneLights(lightsRef.current),
+        cameras: cloneCameras(camerasRef.current),
+        activeCameraId: activeCameraIdRef.current,
+        animation: cloneAnimation(animationRef.current),
+        environment: environmentRef.current,
+        terrain: cloneTerrain(terrainRef.current),
+      };
+    }
+    const curr = lightsRef.current;
+    const existing = curr.find((l) => l.id === id);
+    if (!existing) return;
+    const updated = sanitizeLightPatch(existing, patch);
+    let next = curr.map((l) => (l.id === id ? updated : l));
+    if (patch.castShadow === true && updated.type !== 'area') {
+      next = enforceShadowLightLimit(next, id).lights;
+    }
+    lightsRef.current = next;
+    setLights(next);
+    setIsDirty(true);
+    setSaveStatus('idle');
+  }, []);
 
   const handleUpdateLight = useCallback(
     (id: string, patch: Partial<SceneLight>) => {
@@ -2216,8 +2417,25 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     if (id) {
       setSelectedId(null);
       setSelectedLightId(null);
+      setTerrainSelected(false);
     }
   }, []);
+
+  const handleSelectCameraFromViewport = useCallback(
+    (id: string | null) => {
+      handleSelectCamera(id);
+      if (id && !animateMode && !aiRunning) {
+        setExportOpen(false);
+        if (isDesktopLayout) {
+          setDesktopRightTab('properties');
+        } else {
+          setAiOpen(false);
+          setActiveSheet('edit');
+        }
+      }
+    },
+    [handleSelectCamera, animateMode, aiRunning, isDesktopLayout],
+  );
 
   const handleAddCameraFromView = useCallback(() => {
     const pose = canvasRef.current?.getCameraPose() ?? {
@@ -2238,8 +2456,36 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     setSelectedCameraId(newCam.id);
     setSelectedId(null);
     setSelectedLightId(null);
+    setTerrainSelected(false);
     showNotice('info', `Saved "${newCam.name}" from current view.`);
   }, [commitSceneState, showNotice]);
+
+  const handlePreviewCamera = useCallback((id: string, patch: Partial<SceneCamera>) => {
+    if (!previewStartSnapshotRef.current) {
+      previewStartSnapshotRef.current = {
+        objects: cloneSceneObjects(objectsRef.current),
+        groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        lights: cloneLights(lightsRef.current),
+        cameras: cloneCameras(camerasRef.current),
+        activeCameraId: activeCameraIdRef.current,
+        animation: cloneAnimation(animationRef.current),
+        environment: environmentRef.current,
+        terrain: cloneTerrain(terrainRef.current),
+      };
+    }
+    const curr = camerasRef.current;
+    const existing = curr.find((c) => c.id === id);
+    if (!existing) return;
+    const updated = sanitizeCameraPatch(existing, patch);
+    const next = curr.map((c) => (c.id === id ? updated : c));
+    camerasRef.current = next;
+    setCameras(next);
+    setIsDirty(true);
+    setSaveStatus('idle');
+    if (activeCameraIdRef.current === id) {
+      canvasRef.current?.setCameraPose(updated.position, updated.target, updated.fov);
+    }
+  }, []);
 
   const handleUpdateCamera = useCallback(
     (id: string, patch: Partial<SceneCamera>) => {
@@ -2731,6 +2977,16 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         projectId,
         userPrompt: aiPromptRef.current,
         selectedId: selectedIdRef.current,
+        getSelectedGroupId: () => {
+          if (editPartMode || !selectedIdRef.current) return null;
+          const obj = objectsRef.current.find((o) => o.id === selectedIdRef.current);
+          if (!obj?.groupId) return null;
+          const count = objectsRef.current.filter((o) => o.groupId === obj.groupId).length;
+          return count > 1 ? obj.groupId : null;
+        },
+        getSelectedLightId: () => selectedLightIdRef.current,
+        getSelectedCameraId: () => selectedCameraIdRef.current,
+        getTerrainSelected: () => terrainSelectedRef.current,
         createdObjectIdsInTask: aiCreatedIdsRef.current,
         getObjects: () => objectsRef.current,
         getGroupModifiers: () => groupModifiersRef.current,
@@ -2791,6 +3047,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           const cloned = cloneTerrain(nextTerrain);
           terrainRef.current = cloned;
           setTerrain(cloned);
+          if (!cloned?.enabled) setTerrainSelected(false);
           setIsDirty(true);
           setSaveStatus('idle');
           aiTaskMutatedRef.current = true;
@@ -2952,6 +3209,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     },
     [
       projectId,
+      editPartMode,
       applyObjectsAndAnimLive,
       saveProjectNow,
       handleExportPng,
@@ -3115,6 +3373,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setSelectedId(null);
         setSelectedLightId(null);
         setSelectedCameraId(null);
+        setTerrainSelected(false);
       } else if (
         (e.key === 'Delete' || e.key === 'Backspace') &&
         editMode.active &&
@@ -3246,14 +3505,15 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           isPlaying={isPlaying}
           uiScale={uiScale}
           onSelectObject={(id) => {
-            if (id) {
+            if (!id) {
               setSelectedLightId(null);
               setSelectedCameraId(null);
+              setTerrainSelected(false);
             }
             handleSelectObject(id);
           }}
-          onSelectLight={handleSelectLight}
-          onSelectCamera={handleSelectCamera}
+          onSelectLight={handleSelectLightFromViewport}
+          onSelectCamera={handleSelectCameraFromViewport}
           onSelectSubElement={handleSelectSubElement}
           onEditMeshChange={handleEditMeshChange}
           onTerrainPreview={handleTerrainStrokePreview}
@@ -3453,22 +3713,27 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           onStopBrush={() => handleChangeTerrainBrush({ active: false })}
         />
 
-        {/* Subtle inline hint when scene is empty */}
-        {objects.length === 0 && !terrain?.enabled && !activeSheet && (
-          <div
-            className={`pointer-events-none fixed z-10 flex justify-center px-4 ${
-              isDesktopLayout
-                ? 'right-[320px] bottom-6 left-[68px]'
-                : 'inset-x-0 bottom-[76px]'
-            }`}
-          >
-            <p className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-center text-sm font-medium text-slate-600 shadow-sm shadow-slate-900/5">
-              {isDesktopLayout
-                ? 'Click Add on the left toolbar to place shapes, trees, terrain, or models.'
-                : 'Tap Add below to place shapes, trees, terrain, or models.'}
-            </p>
-          </div>
-        )}
+        {/* Subtle inline hint when scene is empty in Orbit mode */}
+        {objects.length === 0 &&
+          !terrain?.enabled &&
+          !activeSheet &&
+          cameraNavMode === 'orbit' &&
+          !animateMode &&
+          !(aiOpen && !aiMinimized) && (
+            <div
+              className={`pointer-events-none fixed z-10 flex justify-center px-4 ${
+                isDesktopLayout
+                  ? 'right-[320px] bottom-6 left-[68px]'
+                  : 'inset-x-0 bottom-[76px]'
+              }`}
+            >
+              <p className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-center text-sm font-medium text-slate-600 shadow-sm shadow-slate-900/5">
+                {isDesktopLayout
+                  ? 'Click Add on the left toolbar to place shapes, trees, terrain, or models.'
+                  : 'Tap Add below to place shapes, trees, terrain, or models.'}
+              </p>
+            </div>
+          )}
 
         {/* Notices / errors */}
         {(notice || saveStatus === 'error') && (
@@ -3533,9 +3798,12 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               variant="desktop"
               open={activeSheet === 'add'}
               onClose={() => setActiveSheet(null)}
+              myLibraryItems={myLibraryItems}
               onAddShape={handleAddShape}
               onAddTree={handleAddTree}
               onAddNature={handleAddNature}
+              onPlaceLibraryItem={(item) => void handlePlaceLibraryItem(item)}
+              onDeleteLibraryItem={handleDeleteLibraryItem}
               onOpenAddText={() => setTextSheetOpen(true)}
               onPickSvg={() => svgInputRef.current?.click()}
               onPickImage={() => imageInputRef.current?.click()}
@@ -3543,9 +3811,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               onOpenTerrain={handleOpenTerrainPanel}
             />
 
-            {/* Right Docked Panel: Scene & Properties */}
+            {/* Right Docked Panel: Scene & Customize */}
             <aside
-              aria-label="Scene and properties inspector"
+              aria-label="Scene and customize inspector"
               className="pointer-events-auto fixed top-12 right-0 bottom-0 z-25 flex w-[320px] flex-col border-l border-slate-200 bg-white"
             >
               <div className="grid grid-cols-2 border-b border-slate-200 bg-slate-50/70 p-1">
@@ -3569,7 +3837,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Properties
+                  Customize
                 </button>
               </div>
 
@@ -3587,9 +3855,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                   selectedIds={selectionInfo.selectedIds}
                   selectedGroupId={selectionInfo.selectedGroupId}
                   terrain={terrain}
+                  terrainSelected={terrainSelected}
                   terrainBrush={terrainBrush}
                   activeTab={sceneTab}
                   onTabChange={setSceneTab}
+                  onSelectTerrain={handleSelectTerrain}
                   onEnableTerrain={handleEnableTerrain}
                   onDisableTerrain={handleDisableTerrain}
                   onPreviewTerrain={handlePreviewTerrain}
@@ -3609,11 +3879,15 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                   onDeleteObject={(id) => handleDeleteByIds([id])}
                   onSelectLight={handleSelectLight}
                   onAddLight={handleAddLight}
+                  onPreviewLight={handlePreviewLight}
+                  onCommitLightPreview={handleCommitObjectPreview}
                   onUpdateLight={handleUpdateLight}
                   onDeleteLight={handleDeleteLight}
                   onAddCameraFromView={handleAddCameraFromView}
                   onSelectCamera={handleSelectCamera}
                   onSetActiveCamera={handleSetActiveCamera}
+                  onPreviewCamera={handlePreviewCamera}
+                  onCommitCameraPreview={handleCommitObjectPreview}
                   onUpdateCamera={handleUpdateCamera}
                   onMatchCurrentView={handleMatchCurrentView}
                   onDeleteCamera={handleDeleteCamera}
@@ -3686,6 +3960,33 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                     )
                   }
                   onEnterEditMode={handleEnterEditMode}
+                  onSelectGroupPart={handleSelectSinglePartFromList}
+                  onPreviewGroupTransform={handlePreviewGroupTransform}
+                  onSaveToMyLibrary={handleSaveToMyLibrary}
+                  lights={lights}
+                  selectedLight={lights.find((l) => l.id === selectedLightId) ?? null}
+                  onPreviewLight={handlePreviewLight}
+                  onCommitLightPreview={handleCommitObjectPreview}
+                  onUpdateLight={handleUpdateLight}
+                  onDeleteLight={handleDeleteLight}
+                  cameras={cameras}
+                  selectedCamera={cameras.find((c) => c.id === selectedCameraId) ?? null}
+                  activeCameraId={activeCameraId}
+                  onPreviewCamera={handlePreviewCamera}
+                  onCommitCameraPreview={handleCommitObjectPreview}
+                  onUpdateCamera={handleUpdateCamera}
+                  onSetActiveCamera={handleSetActiveCamera}
+                  onMatchCurrentView={handleMatchCurrentView}
+                  onDeleteCamera={handleDeleteCamera}
+                  onAddSwitchToAnimation={handleAddSwitchToAnimationFromSheet}
+                  terrain={terrain}
+                  terrainSelected={terrainSelected}
+                  terrainBrush={terrainBrush}
+                  onDisableTerrain={handleDisableTerrain}
+                  onPreviewTerrain={handlePreviewTerrain}
+                  onCommitTerrainPreview={handleCommitObjectPreview}
+                  onCommitTerrain={handleCommitTerrain}
+                  onChangeTerrainBrush={handleChangeTerrainBrush}
                 />
               )}
             </aside>
@@ -3783,9 +4084,12 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               variant="mobile"
               open={activeSheet === 'add'}
               onClose={() => setActiveSheet(null)}
+              myLibraryItems={myLibraryItems}
               onAddShape={handleAddShape}
               onAddTree={handleAddTree}
               onAddNature={handleAddNature}
+              onPlaceLibraryItem={(item) => void handlePlaceLibraryItem(item)}
+              onDeleteLibraryItem={handleDeleteLibraryItem}
               onOpenAddText={() => setTextSheetOpen(true)}
               onPickSvg={() => svgInputRef.current?.click()}
               onPickImage={() => imageInputRef.current?.click()}
@@ -3852,6 +4156,33 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                 )
               }
               onEnterEditMode={handleEnterEditMode}
+              onSelectGroupPart={handleSelectSinglePartFromList}
+              onPreviewGroupTransform={handlePreviewGroupTransform}
+              onSaveToMyLibrary={handleSaveToMyLibrary}
+              lights={lights}
+              selectedLight={lights.find((l) => l.id === selectedLightId) ?? null}
+              onPreviewLight={handlePreviewLight}
+              onCommitLightPreview={handleCommitObjectPreview}
+              onUpdateLight={handleUpdateLight}
+              onDeleteLight={handleDeleteLight}
+              cameras={cameras}
+              selectedCamera={cameras.find((c) => c.id === selectedCameraId) ?? null}
+              activeCameraId={activeCameraId}
+              onPreviewCamera={handlePreviewCamera}
+              onCommitCameraPreview={handleCommitObjectPreview}
+              onUpdateCamera={handleUpdateCamera}
+              onSetActiveCamera={handleSetActiveCamera}
+              onMatchCurrentView={handleMatchCurrentView}
+              onDeleteCamera={handleDeleteCamera}
+              onAddSwitchToAnimation={handleAddSwitchToAnimationFromSheet}
+              terrain={terrain}
+              terrainSelected={terrainSelected}
+              terrainBrush={terrainBrush}
+              onDisableTerrain={handleDisableTerrain}
+              onPreviewTerrain={handlePreviewTerrain}
+              onCommitTerrainPreview={handleCommitObjectPreview}
+              onCommitTerrain={handleCommitTerrain}
+              onChangeTerrainBrush={handleChangeTerrainBrush}
             />
 
             <SceneSheet
@@ -3867,9 +4198,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               selectedIds={selectionInfo.selectedIds}
               selectedGroupId={selectionInfo.selectedGroupId}
               terrain={terrain}
+              terrainSelected={terrainSelected}
               terrainBrush={terrainBrush}
               activeTab={sceneTab}
               onTabChange={setSceneTab}
+              onSelectTerrain={handleSelectTerrain}
               onEnableTerrain={handleEnableTerrain}
               onDisableTerrain={handleDisableTerrain}
               onPreviewTerrain={handlePreviewTerrain}
@@ -3889,11 +4222,15 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               onDeleteObject={(id) => handleDeleteByIds([id])}
               onSelectLight={handleSelectLight}
               onAddLight={handleAddLight}
+              onPreviewLight={handlePreviewLight}
+              onCommitLightPreview={handleCommitObjectPreview}
               onUpdateLight={handleUpdateLight}
               onDeleteLight={handleDeleteLight}
               onAddCameraFromView={handleAddCameraFromView}
               onSelectCamera={handleSelectCamera}
               onSetActiveCamera={handleSetActiveCamera}
+              onPreviewCamera={handlePreviewCamera}
+              onCommitCameraPreview={handleCommitObjectPreview}
               onUpdateCamera={handleUpdateCamera}
               onMatchCurrentView={handleMatchCurrentView}
               onDeleteCamera={handleDeleteCamera}
@@ -3909,7 +4246,12 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
             <StudioToolbar
               activeTab={activeBottomTab}
-              hasSelection={selectionInfo.selectedIds.length > 0}
+              hasSelection={
+                selectionInfo.selectedIds.length > 0 ||
+                Boolean(selectedLightId) ||
+                Boolean(selectedCameraId) ||
+                Boolean(terrainSelected && terrain?.enabled)
+              }
               onSelectTab={handleSelectBottomTab}
             />
           </>
@@ -3957,11 +4299,17 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           }}
           aiConfig={aiConfig}
           selectedLabel={
-            selectionInfo.selectedGroupId
-              ? `Group ${selectionInfo.selectedGroupId}`
-              : selectionInfo.primary
-                ? getObjectDisplayName(objects, selectionInfo.primary.id)
-                : null
+            selectedLightId
+              ? (lights.find((l) => l.id === selectedLightId)?.name ?? 'Light')
+              : selectedCameraId
+                ? (cameras.find((c) => c.id === selectedCameraId)?.name ?? 'Camera')
+                : terrainSelected && terrain?.enabled
+                  ? 'World Terrain'
+                  : selectionInfo.selectedGroupId
+                    ? `Group ${selectionInfo.selectedGroupId}`
+                    : selectionInfo.primary
+                      ? getObjectDisplayName(objects, selectionInfo.primary.id)
+                      : null
           }
           messages={aiMessages}
           checklist={aiChecklist}

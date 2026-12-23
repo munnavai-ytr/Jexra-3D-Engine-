@@ -1,6 +1,14 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { PrimitiveShapeType, QualityLevel } from '@/types/scene';
+import { PrimitiveShapeType, QualityLevel, ShapeParams } from '@/types/scene';
+
+function clampNum(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function clampInt(v: number, min: number, max: number): number {
+  return Math.round(clampNum(v, min, max));
+}
 
 /**
  * Normalizes a geometry so its bounding box sits tightly centered at (0,0,0)
@@ -46,18 +54,29 @@ function createWedgeGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
-function createTubeGeometry(quality: QualityLevel): THREE.BufferGeometry {
-  const segs = quality === 'low' ? 16 : quality === 'medium' ? 24 : 32;
+function createTubeGeometry(quality: QualityLevel, shapeParams?: ShapeParams): THREE.BufferGeometry {
+  const segs =
+    shapeParams?.segments !== undefined
+      ? clampInt(shapeParams.segments, 8, 48)
+      : quality === 'low'
+        ? 16
+        : quality === 'medium'
+          ? 24
+          : 32;
   const radSegs = quality === 'low' ? 8 : 12;
+  const tubeRadius =
+    shapeParams?.holeSize !== undefined ? clampNum(shapeParams.holeSize, 0.04, 0.25) : 0.11;
+  const peakY =
+    shapeParams?.archCurve !== undefined ? clampNum(shapeParams.archCurve, 0.08, 0.55) : 0.36;
   // Smooth arch / pipe bend centered cleanly in the unit cube
   const curve = new THREE.CatmullRomCurve3([
     new THREE.Vector3(-0.42, -0.35, 0),
-    new THREE.Vector3(-0.36, 0.16, 0),
-    new THREE.Vector3(0, 0.36, 0),
-    new THREE.Vector3(0.36, 0.16, 0),
+    new THREE.Vector3(-0.36, peakY * 0.45, 0),
+    new THREE.Vector3(0, peakY, 0),
+    new THREE.Vector3(0.36, peakY * 0.45, 0),
     new THREE.Vector3(0.42, -0.35, 0),
   ]);
-  const geo = new THREE.TubeGeometry(curve, segs, 0.11, radSegs, false);
+  const geo = new THREE.TubeGeometry(curve, segs, tubeRadius, radSegs, false);
   return normalizeToUnitEnvelope(geo);
 }
 
@@ -108,50 +127,100 @@ function createRockGeometry(quality: QualityLevel): THREE.BufferGeometry {
 export function createProceduralGeometry(
   type: PrimitiveShapeType,
   quality: QualityLevel,
+  shapeParams?: ShapeParams,
 ): THREE.BufferGeometry {
   switch (type) {
-    case 'cube':
-      // Slightly rounded box edges by default so sunlight catches realistic bevel highlights
-      return new RoundedBoxGeometry(1, 1, 1, quality === 'high' ? 3 : 2, 0.045);
-    case 'roundedBox':
-      return new RoundedBoxGeometry(1, 1, 1, quality === 'low' ? 2 : 4, 0.16);
-    case 'sphere':
-      return new THREE.SphereGeometry(
-        0.5,
-        quality === 'low' ? 20 : quality === 'medium' ? 32 : 44,
-        quality === 'low' ? 14 : quality === 'medium' ? 22 : 30,
-      );
-    case 'cylinder':
-      return new THREE.CylinderGeometry(
-        0.5,
-        0.5,
-        1,
-        quality === 'low' ? 18 : quality === 'medium' ? 28 : 36,
-      );
-    case 'cone':
-      return new THREE.ConeGeometry(
-        0.5,
-        1,
-        quality === 'low' ? 18 : quality === 'medium' ? 28 : 36,
-      );
-    case 'capsule':
-      return new THREE.CapsuleGeometry(
-        0.28,
-        0.44,
-        quality === 'low' ? 6 : 10,
-        quality === 'low' ? 14 : 24,
-      );
-    case 'torus':
+    case 'cube': {
+      const r =
+        shapeParams?.cornerRadius !== undefined
+          ? clampNum(shapeParams.cornerRadius, 0, 0.35)
+          : 0.045;
+      if (r <= 0.005) {
+        return new THREE.BoxGeometry(1, 1, 1);
+      }
+      return new RoundedBoxGeometry(1, 1, 1, quality === 'high' ? 3 : 2, r);
+    }
+    case 'roundedBox': {
+      const r =
+        shapeParams?.cornerRadius !== undefined
+          ? clampNum(shapeParams.cornerRadius, 0, 0.35)
+          : 0.16;
+      if (r <= 0.005) {
+        return new THREE.BoxGeometry(1, 1, 1);
+      }
+      return new RoundedBoxGeometry(1, 1, 1, quality === 'low' ? 2 : 4, r);
+    }
+    case 'sphere': {
+      const segs =
+        shapeParams?.segments !== undefined
+          ? clampInt(shapeParams.segments, 8, 48)
+          : quality === 'low'
+            ? 20
+            : quality === 'medium'
+              ? 32
+              : 44;
+      const rings = Math.max(6, Math.round(segs * 0.7));
+      return new THREE.SphereGeometry(0.5, segs, rings);
+    }
+    case 'cylinder': {
+      const segs =
+        shapeParams?.segments !== undefined
+          ? clampInt(shapeParams.segments, 6, 48)
+          : quality === 'low'
+            ? 18
+            : quality === 'medium'
+              ? 28
+              : 36;
+      const topRatio =
+        shapeParams?.topRatio !== undefined ? clampNum(shapeParams.topRatio, 0.05, 1.5) : 1;
+      const openEnded = Boolean(shapeParams?.openEnded);
+      return new THREE.CylinderGeometry(0.5 * topRatio, 0.5, 1, segs, 1, openEnded);
+    }
+    case 'cone': {
+      const segs =
+        shapeParams?.segments !== undefined
+          ? clampInt(shapeParams.segments, 6, 48)
+          : quality === 'low'
+            ? 18
+            : quality === 'medium'
+              ? 28
+              : 36;
+      const openEnded = Boolean(shapeParams?.openEnded);
+      return new THREE.ConeGeometry(0.5, 1, segs, 1, openEnded);
+    }
+    case 'capsule': {
+      const segs =
+        shapeParams?.segments !== undefined
+          ? clampInt(shapeParams.segments, 8, 48)
+          : quality === 'low'
+            ? 14
+            : 24;
+      const radius =
+        shapeParams?.holeSize !== undefined ? clampNum(shapeParams.holeSize, 0.08, 0.44) : 0.28;
+      const length = Math.max(0.06, 1 - radius * 2);
+      return new THREE.CapsuleGeometry(radius, length, quality === 'low' ? 6 : 10, segs);
+    }
+    case 'torus': {
+      const tubeRadius =
+        shapeParams?.holeSize !== undefined ? clampNum(shapeParams.holeSize, 0.04, 0.24) : 0.14;
+      const majorRadius = Math.max(0.18, 0.5 - tubeRadius);
+      const tubularSegs =
+        shapeParams?.segments !== undefined
+          ? clampInt(shapeParams.segments, 12, 48)
+          : quality === 'low'
+            ? 24
+            : 40;
       return new THREE.TorusGeometry(
-        0.36,
-        0.14,
+        majorRadius,
+        tubeRadius,
         quality === 'low' ? 12 : 18,
-        quality === 'low' ? 24 : 40,
+        tubularSegs,
       );
+    }
     case 'wedge':
       return createWedgeGeometry();
     case 'tube':
-      return createTubeGeometry(quality);
+      return createTubeGeometry(quality, shapeParams);
     case 'foliage':
       return createFoliageGeometry(quality);
     case 'rock':

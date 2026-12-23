@@ -99,7 +99,7 @@ export function CameraJoystick({
           isDesktopLayout ? `top-14 ${desktopLeftClass}` : 'top-[62px] left-2.5'
         }`}
       >
-        <div className="flex flex-wrap items-center gap-1 rounded-2xl border border-slate-200/95 bg-white/94 p-1 shadow-md shadow-slate-900/8 backdrop-blur-sm">
+        <div className="no-scrollbar flex max-w-[calc(100vw-20px)] flex-nowrap items-center gap-0.5 overflow-x-auto whitespace-nowrap rounded-2xl border border-slate-200/95 bg-white/94 p-1 shadow-md shadow-slate-900/8 backdrop-blur-sm">
           {MODES.map((m) => {
             const Icon = m.icon;
             const active = cameraNavMode === m.id;
@@ -110,7 +110,7 @@ export function CameraJoystick({
                 onClick={() => onChangeNavMode(m.id)}
                 title={`${m.label} camera mode`}
                 aria-pressed={active}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                className={`inline-flex shrink-0 items-center gap-1 rounded-xl px-2 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                   isDesktopLayout ? 'h-9' : 'h-11'
                 } ${
                   active
@@ -124,7 +124,7 @@ export function CameraJoystick({
             );
           })}
 
-          <div className="mx-0.5 h-5 w-px bg-slate-200" aria-hidden="true" />
+          <div className="mx-0.5 h-5 w-px shrink-0 bg-slate-200" aria-hidden="true" />
 
           <button
             type="button"
@@ -132,7 +132,7 @@ export function CameraJoystick({
             onClick={onFocusSelected}
             title={hasSelection ? 'Focus selected object (F)' : 'Select an object to focus'}
             aria-label="Focus selected object"
-            className={`inline-flex items-center gap-1 rounded-xl px-2.5 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-40 ${
+            className={`inline-flex shrink-0 items-center gap-1 rounded-xl px-2 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-40 ${
               isDesktopLayout ? 'h-9' : 'h-11'
             } text-slate-700 hover:bg-blue-50 hover:text-blue-700`}
           >
@@ -147,7 +147,7 @@ export function CameraJoystick({
               title="Adjust movement speed"
               aria-label="Adjust movement speed"
               aria-expanded={speedOpen}
-              className={`inline-flex items-center gap-1 rounded-xl px-2 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+              className={`inline-flex shrink-0 items-center gap-1 rounded-xl px-1.5 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                 isDesktopLayout ? 'h-9' : 'h-11'
               } ${
                 speedOpen
@@ -155,7 +155,7 @@ export function CameraJoystick({
                   : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
               }`}
             >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
               <span className="font-mono text-[11px] tabular-nums">{Math.round(navSpeed)}m/s</span>
             </button>
           )}

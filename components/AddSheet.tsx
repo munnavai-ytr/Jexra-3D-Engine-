@@ -3,17 +3,21 @@
 import { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  Bookmark,
   FileBox,
   Flower2,
+  Folder,
   Image as ImageIcon,
   Mountain,
   Search,
   Shapes,
+  Trash2,
   Trees,
   Type,
   X,
 } from 'lucide-react';
 import {
+  MyLibraryItem,
   NatureClusterKind,
   PrimitiveShapeType,
   TreeSpeciesId,
@@ -22,15 +26,18 @@ import { PRIMITIVE_SHAPE_TYPES, SHAPE_LABELS } from '@/lib/scene-helpers';
 import { NATURE_KIND_LIST, TREE_SPECIES_LIST } from '@/lib/nature-assets';
 import { ShapeIcon } from '@/components/ShapeIcon';
 
-export type AddCategory = 'shapes' | 'nature' | 'media';
+export type AddCategory = 'shapes' | 'nature' | 'media' | 'library';
 
 interface AddSheetProps {
   open: boolean;
   onClose: () => void;
   variant?: 'mobile' | 'desktop';
+  myLibraryItems?: MyLibraryItem[];
   onAddShape: (type: PrimitiveShapeType) => void;
   onAddTree: (species: TreeSpeciesId) => void;
   onAddNature: (kind: NatureClusterKind) => void;
+  onPlaceLibraryItem?: (item: MyLibraryItem) => void;
+  onDeleteLibraryItem?: (id: string) => void;
   onOpenAddText: () => void;
   onPickSvg: () => void;
   onPickImage: () => void;
@@ -41,7 +48,8 @@ interface AddSheetProps {
 const CATEGORY_TABS: readonly { id: AddCategory; label: string }[] = [
   { id: 'shapes', label: 'Shapes' },
   { id: 'nature', label: 'Nature' },
-  { id: 'media', label: 'Text & Media' },
+  { id: 'media', label: 'Media' },
+  { id: 'library', label: 'My Library' },
 ];
 
 // Exclude legacy 'foliage' blob shape — real ez-tree models live under Nature.
@@ -56,9 +64,12 @@ export function AddSheet({
   open,
   onClose,
   variant = 'mobile',
+  myLibraryItems = [],
   onAddShape,
   onAddTree,
   onAddNature,
+  onPlaceLibraryItem,
+  onDeleteLibraryItem,
   onOpenAddText,
   onPickSvg,
   onPickImage,
@@ -148,6 +159,16 @@ export function AddSheet({
     [q, onClose, onOpenAddText, onPickSvg, onPickImage, onPickGlb],
   );
 
+  const libraryItems = useMemo(
+    () =>
+      myLibraryItems.filter((item) =>
+        q
+          ? `${item.name} ${item.kind} ${item.primaryType} library`.toLowerCase().includes(q)
+          : true,
+      ),
+    [myLibraryItems, q],
+  );
+
   const showTerrainCard = Boolean(
     onOpenTerrain &&
       (!q || 'terrain mountain hills valley island world open world landscape'.includes(q) || 'terrain mountain hills valley island open-world landscape'.split(' ').some((w) => w.includes(q))),
@@ -157,7 +178,8 @@ export function AddSheet({
     ? treeItems.length > 0 || natureItems.length > 0 || showTerrainCard
     : category === 'nature';
   const showMedia = q ? mediaItems.length > 0 : category === 'media';
-  const noMatches = q && !showShapes && !showNature && !showMedia;
+  const showLibrary = q ? libraryItems.length > 0 : category === 'library';
+  const noMatches = q && !showShapes && !showNature && !showMedia && !showLibrary;
 
   return (
     <AnimatePresence>
@@ -213,7 +235,7 @@ export function AddSheet({
             </div>
 
             {!q && (
-              <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1">
+              <div className="grid grid-cols-4 gap-1 rounded-xl bg-slate-100 p-1">
                 {CATEGORY_TABS.map((tab) => {
                   const active = category === tab.id;
                   return (
@@ -221,7 +243,7 @@ export function AddSheet({
                       key={tab.id}
                       type="button"
                       onClick={() => setCategory(tab.id)}
-                      className={`h-11 rounded-lg px-1.5 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                      className={`h-11 rounded-lg px-1 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                         active
                           ? 'bg-white text-blue-600 shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
@@ -347,7 +369,7 @@ export function AddSheet({
             )}
 
             {showMedia && (
-              <div>
+              <div className={q && showLibrary ? 'mb-4' : ''}>
                 {q && (
                   <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
                     Text &amp; Media
@@ -374,6 +396,79 @@ export function AddSheet({
                     );
                   })}
                 </div>
+              </div>
+            )}
+
+            {showLibrary && (
+              <div>
+                {q && (
+                  <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                    My Library
+                  </p>
+                )}
+                {libraryItems.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed border-slate-200 bg-slate-50/70 px-4 py-6 text-center">
+                    <Bookmark className="mx-auto mb-2 h-5 w-5 text-blue-600" />
+                    <p className="text-xs font-semibold text-slate-800">My Library is empty</p>
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      Select any object or group and tap Save to My Library inside Customize to reuse it across projects.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {libraryItems.map((item) => (
+                      <div
+                        key={item.id}
+                        className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 hover:border-blue-300"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onPlaceLibraryItem?.(item);
+                            onClose();
+                          }}
+                          className="flex min-h-[44px] min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer"
+                        >
+                          <span
+                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-slate-50"
+                            style={{
+                              color:
+                                item.previewColor === '#F8FAFC' || item.previewColor === '#FFFFFF'
+                                  ? '#475569'
+                                  : item.previewColor,
+                            }}
+                          >
+                            {item.kind === 'group' ? (
+                              <Folder className="h-4 w-4 text-blue-600" />
+                            ) : (
+                              <ShapeIcon type={item.primaryType} className="h-4 w-4" />
+                            )}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-semibold text-slate-900">
+                              {item.name}
+                            </p>
+                            <p className="truncate text-[10px] text-slate-500">
+                              {item.kind === 'group'
+                                ? `Group · ${item.itemCount} parts`
+                                : SHAPE_LABELS[item.primaryType] ?? item.primaryType}
+                            </p>
+                          </div>
+                        </button>
+                        {onDeleteLibraryItem && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteLibraryItem(item.id)}
+                            aria-label={`Remove ${item.name} from My Library`}
+                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>

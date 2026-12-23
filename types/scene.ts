@@ -194,6 +194,15 @@ export interface SceneCamera {
   dofMaxBlur: number; // 0..0.02
 }
 
+export interface ShapeParams {
+  cornerRadius?: number; // cube / roundedBox: 0..0.35
+  segments?: number; // sphere / cylinder / cone / capsule / torus / tube: 6..48
+  topRatio?: number; // cylinder top radius ratio: 0.05..1.5
+  holeSize?: number; // torus / capsule / tube thickness or tube radius: 0.04..0.44
+  archCurve?: number; // tube curve peak height: 0.08..0.55
+  openEnded?: boolean; // cylinder / cone open ends
+}
+
 /**
  * Clean, AI-ready JSON representation of a 3D object.
  * Old projects containing only primitive fields continue to load cleanly.
@@ -209,6 +218,7 @@ export interface SceneObject {
   materialOverride?: MaterialOverride;
   modifiers?: ModifierItem[];
   editableMesh?: EditableMeshData;
+  shapeParams?: ShapeParams;
   name?: string;
   groupId?: string;
   hidden?: boolean;
@@ -235,6 +245,18 @@ export interface SceneObject {
   natureCount?: number;
   natureSpread?: number;
   natureSeed?: number;
+}
+
+export interface MyLibraryItem {
+  id: string;
+  name: string;
+  kind: 'single' | 'group';
+  primaryType: SceneObjectType;
+  previewColor: string;
+  itemCount: number;
+  objects: SceneObject[];
+  groupModifiers?: ModifierItem[];
+  createdAt: number;
 }
 
 export interface SceneAsset {

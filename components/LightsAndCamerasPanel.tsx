@@ -102,6 +102,8 @@ interface LightsPanelSectionProps {
   isEmbedded?: boolean;
   onSelectLight: (id: string | null) => void;
   onAddLight: (type: SceneLightType) => void;
+  onPreviewLight?: (id: string, patch: Partial<SceneLight>) => void;
+  onCommitLightPreview?: () => void;
   onUpdateLight: (id: string, patch: Partial<SceneLight>) => void;
   onDeleteLight: (id: string) => void;
 }
@@ -112,6 +114,8 @@ export function LightsPanelSection({
   isEmbedded = false,
   onSelectLight,
   onAddLight,
+  onPreviewLight,
+  onCommitLightPreview,
   onUpdateLight,
   onDeleteLight,
 }: LightsPanelSectionProps) {
@@ -263,7 +267,8 @@ export function LightsPanelSection({
                 type="color"
                 aria-label="Custom light color"
                 value={selected.color}
-                onChange={(e) => onUpdateLight(selected.id, { color: e.target.value })}
+                onChange={(e) => (onPreviewLight ?? onUpdateLight)(selected.id, { color: e.target.value })}
+                onBlur={() => onCommitLightPreview?.()}
                 className="h-7 w-7 cursor-pointer rounded-lg border border-slate-300 bg-white p-0.5"
               />
             </div>
@@ -283,7 +288,11 @@ export function LightsPanelSection({
               max={selected.type === 'sun' ? 8 : selected.type === 'area' ? 20 : 60}
               step={selected.type === 'sun' ? 0.1 : 0.5}
               value={selected.intensity}
-              onChange={(e) => onUpdateLight(selected.id, { intensity: Number(e.target.value) })}
+              onChange={(e) => (onPreviewLight ?? onUpdateLight)(selected.id, { intensity: Number(e.target.value) })}
+              onPointerUp={() => onCommitLightPreview?.()}
+              onMouseUp={() => onCommitLightPreview?.()}
+              onTouchEnd={() => onCommitLightPreview?.()}
+              onBlur={() => onCommitLightPreview?.()}
               className="h-2 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
             />
           </label>
@@ -319,7 +328,11 @@ export function LightsPanelSection({
                 max={500}
                 step={2}
                 value={selected.distance}
-                onChange={(e) => onUpdateLight(selected.id, { distance: Number(e.target.value) })}
+                onChange={(e) => (onPreviewLight ?? onUpdateLight)(selected.id, { distance: Number(e.target.value) })}
+                onPointerUp={() => onCommitLightPreview?.()}
+                onMouseUp={() => onCommitLightPreview?.()}
+                onTouchEnd={() => onCommitLightPreview?.()}
+                onBlur={() => onCommitLightPreview?.()}
                 className="h-2 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
               />
             </label>
@@ -409,6 +422,8 @@ interface CamerasPanelSectionProps {
   onAddCameraFromView: () => void;
   onSelectCamera: (id: string | null) => void;
   onSetActiveCamera: (id: string | null) => void;
+  onPreviewCamera?: (id: string, patch: Partial<SceneCamera>) => void;
+  onCommitCameraPreview?: () => void;
   onUpdateCamera: (id: string, patch: Partial<SceneCamera>) => void;
   onMatchCurrentView: (id: string) => void;
   onDeleteCamera: (id: string) => void;
@@ -423,6 +438,8 @@ export function CamerasPanelSection({
   onAddCameraFromView,
   onSelectCamera,
   onSetActiveCamera,
+  onPreviewCamera,
+  onCommitCameraPreview,
   onUpdateCamera,
   onMatchCurrentView,
   onDeleteCamera,
@@ -561,7 +578,11 @@ export function CamerasPanelSection({
               max={105}
               step={1}
               value={selected.fov}
-              onChange={(e) => onUpdateCamera(selected.id, { fov: Number(e.target.value) })}
+              onChange={(e) => (onPreviewCamera ?? onUpdateCamera)(selected.id, { fov: Number(e.target.value) })}
+              onPointerUp={() => onCommitCameraPreview?.()}
+              onMouseUp={() => onCommitCameraPreview?.()}
+              onTouchEnd={() => onCommitCameraPreview?.()}
+              onBlur={() => onCommitCameraPreview?.()}
               className="h-2 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
             />
           </label>
@@ -617,8 +638,12 @@ export function CamerasPanelSection({
                     step={0.5}
                     value={selected.dofFocus}
                     onChange={(e) =>
-                      onUpdateCamera(selected.id, { dofFocus: Number(e.target.value) })
+                      (onPreviewCamera ?? onUpdateCamera)(selected.id, { dofFocus: Number(e.target.value) })
                     }
+                    onPointerUp={() => onCommitCameraPreview?.()}
+                    onMouseUp={() => onCommitCameraPreview?.()}
+                    onTouchEnd={() => onCommitCameraPreview?.()}
+                    onBlur={() => onCommitCameraPreview?.()}
                     className="h-2 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
                   />
                 </label>
@@ -637,8 +662,12 @@ export function CamerasPanelSection({
                     step={0.001}
                     value={selected.dofMaxBlur}
                     onChange={(e) =>
-                      onUpdateCamera(selected.id, { dofMaxBlur: Number(e.target.value) })
+                      (onPreviewCamera ?? onUpdateCamera)(selected.id, { dofMaxBlur: Number(e.target.value) })
                     }
+                    onPointerUp={() => onCommitCameraPreview?.()}
+                    onMouseUp={() => onCommitCameraPreview?.()}
+                    onTouchEnd={() => onCommitCameraPreview?.()}
+                    onBlur={() => onCommitCameraPreview?.()}
                     className="h-2 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
                   />
                 </label>

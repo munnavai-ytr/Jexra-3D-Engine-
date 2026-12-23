@@ -16,7 +16,7 @@ const ITEMS: readonly {
   icon: typeof Plus;
 }[] = [
   { id: 'add', label: 'Add', icon: Plus },
-  { id: 'edit', label: 'Edit', icon: SlidersHorizontal },
+  { id: 'edit', label: 'Customize', icon: SlidersHorizontal },
   { id: 'ai', label: 'AI', icon: Sparkles },
   { id: 'animate', label: 'Animate', icon: Film },
   { id: 'scene', label: 'Scene', icon: Layers },

@@ -59,7 +59,12 @@ import {
   isWheelObject,
 } from '@/lib/animation-engine';
 import { getAsset } from '@/lib/db';
-import { hasBanglaText, isPrimitiveType, roundVec3 } from '@/lib/scene-helpers';
+import {
+  hasBanglaText,
+  isPrimitiveType,
+  roundVec3,
+  serializeShapeParamsKey,
+} from '@/lib/scene-helpers';
 import {
   MaterialLibrary,
   applyConsistentWorldUvs,
@@ -309,7 +314,7 @@ function createPrimitiveMesh(
     ? buildGeometryFromEditableMesh(item.editableMesh)
     : activeBevel && (item.type === 'cube' || item.type === 'roundedBox' || item.type === 'wedge')
       ? createBeveledGeometry(item.type, activeBevel, quality)
-      : createProceduralGeometry(item.type as PrimitiveShapeType, quality);
+      : createProceduralGeometry(item.type as PrimitiveShapeType, quality, item.shapeParams);
 
   if (
     !item.editableMesh &&
@@ -419,7 +424,8 @@ function getBuildSignature(
       (TEXTURED_MATERIALS.has(matPreset) || item.materialOverride?.textureAssetId)
         ? `${Math.round(item.scale[0] * 10)}_${Math.round(item.scale[1] * 10)}_${Math.round(item.scale[2] * 10)}`
         : '';
-    return `prim:${item.type}:${matPreset}:${item.color.trim().toLowerCase()}:${quality}:${scaleKey}:${ovKey}:${customTexLoaded ? '1' : '0'}:${bevelKey}:${meshKey}`;
+    const spKey = serializeShapeParamsKey(item.shapeParams);
+    return `prim:${item.type}:${matPreset}:${item.color.trim().toLowerCase()}:${quality}:${scaleKey}:${ovKey}:${customTexLoaded ? '1' : '0'}:${bevelKey}:${meshKey}:${spKey}`;
   }
   if (item.type === 'text') {
     const bangla = Boolean(item.isBangla || (item.text && hasBanglaText(item.text)));
@@ -1770,7 +1776,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
               const targetEyeY = Math.max(WORLD_MIN_Y + 2, groundY + 1.75);
               if (Math.abs(camera.position.y - targetEyeY) > 0.02) {
                 camera.position.y = THREE.MathUtils.damp(camera.position.y, targetEyeY, 12, dt);
-                if (hasMove) renderDirty = true;
+                renderDirty = true;
               } else {
                 camera.position.y = targetEyeY;
               }
@@ -2275,8 +2281,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             Math.max(Math.abs(item.scale[0]), Math.abs(item.scale[1])) >= 3.5;
           if (isLargeGrass) continue;
 
-          // Group identical primitives by shape, material, color, quality & rounded scale
-          const key = `${item.type}|${matPreset}|${item.color.trim().toLowerCase()}|${activeQuality}|${Math.round(item.scale[0] * 10)}_${Math.round(item.scale[1] * 10)}_${Math.round(item.scale[2] * 10)}`;
+          // Group identical primitives by shape, material, color, quality, shapeParams & rounded scale
+          const spKey = serializeShapeParamsKey(item.shapeParams);
+          const key = `${item.type}|${matPreset}|${item.color.trim().toLowerCase()}|${activeQuality}|${Math.round(item.scale[0] * 10)}_${Math.round(item.scale[1] * 10)}_${Math.round(item.scale[2] * 10)}|${spKey}`;
           let arr = buckets.get(key);
           if (!arr) {
             arr = [];
@@ -2289,7 +2296,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           if (items.length < 2) continue;
           const sample = items[0];
           const matPreset: MaterialPresetId = sample.material ?? 'matte';
-          const geo = createProceduralGeometry(sample.type as PrimitiveShapeType, activeQuality);
+          const geo = createProceduralGeometry(
+            sample.type as PrimitiveShapeType,
+            activeQuality,
+            sample.shapeParams,
+          );
           if (TEXTURED_MATERIALS.has(matPreset)) {
             applyConsistentWorldUvs(
               geo,
@@ -3182,14 +3193,28 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       function syncNavMode() {
         const nextMode = cameraNavModeRef.current;
         if (nextMode !== lastNavMode) {
-          if (lastNavMode === 'orbit' && (nextMode === 'walk' || nextMode === 'fly')) {
-            syncYawPitchFromCamera();
+          resettingCamera = false;
+          focusAnimTarget = null;
+          if (nextMode === 'walk' || nextMode === 'fly') {
+            if (lastNavMode === 'orbit') {
+              syncYawPitchFromCamera();
+            }
+            if (nextMode === 'walk') {
+              navPitch = THREE.MathUtils.clamp(navPitch, -0.75, 0.75);
+              const gy = sampleTerrainHeightAt(terrainRef.current, camera.position.x, camera.position.z);
+              camera.position.y = Math.max(WORLD_MIN_Y + 2, gy + 1.75);
+            }
             orbitControls.enabled = false;
             lastWalkFlyMs = performance.now();
-            if (nextMode === 'walk') {
-              const gy = sampleTerrainHeightAt(terrainRef.current, camera.position.x, camera.position.z);
-              camera.position.y = Math.max(camera.position.y, gy + 1.75);
+            _navEuler.set(navPitch, navYaw, 0, 'YXZ');
+            camera.quaternion.setFromEuler(_navEuler);
+            camera.getWorldDirection(_navForward);
+            orbitControls.target.copy(camera.position).addScaledVector(_navForward, 10);
+            camera.updateMatrixWorld(true);
+            if (terrainRef.current?.enabled) {
+              terrainManager.updateLodAndScatter(terrainRef.current, activeQuality, camera.position);
             }
+            fitShadowCameraNow();
           } else if (nextMode === 'orbit') {
             camera.getWorldDirection(_navForward);
             orbitControls.target.copy(camera.position).addScaledVector(_navForward, 10);
