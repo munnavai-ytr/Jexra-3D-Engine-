@@ -5,30 +5,23 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
   ArrowLeft,
-  CloudSun,
   Download,
   FileBox,
   Film,
   Image as ImageIcon,
-  Layers,
-  Moon,
-  RotateCcw,
-  SlidersHorizontal,
-  Sun,
-  Sunset,
+  Redo2,
+  Undo2,
 } from 'lucide-react';
 import {
   EnvironmentPresetId,
   MaterialPresetId,
   PrimitiveShapeType,
-  QualityLevel,
   SceneObject,
   SceneProject,
   StudioSettings,
   TransformMode,
   Vec3Tuple,
 } from '@/types/scene';
-import { ENVIRONMENT_PRESETS } from '@/lib/environment-presets';
 import {
   AnimationPresetId,
   AnimationTargetKind,
@@ -65,10 +58,9 @@ import {
   saveAsset,
   saveProject,
 } from '@/lib/db';
-import { getNatureKindMeta, getTreeSpeciesMeta, TREE_SPECIES_LIST } from '@/lib/nature-assets';
+import { getNatureKindMeta, getTreeSpeciesMeta } from '@/lib/nature-assets';
 import {
   DEFAULT_SETTINGS,
-  QUALITY_LEVELS,
   loadStudioSettings,
   saveStudioSettings,
 } from '@/lib/settings';
@@ -96,8 +88,10 @@ import {
   SceneCanvasHandle,
   TransformUpdateItem,
 } from '@/components/SceneCanvas';
-import { ActivePopover, StudioToolbar } from '@/components/StudioToolbar';
-import { ObjectsSheet } from '@/components/ObjectsSheet';
+import { BottomNavTab, StudioToolbar } from '@/components/StudioToolbar';
+import { AddSheet } from '@/components/AddSheet';
+import { PropertiesSheet } from '@/components/PropertiesSheet';
+import { SceneSheet } from '@/components/SceneSheet';
 import { AiAskSheet, AiChatMessage } from '@/components/AiAskSheet';
 import { AddTextOptions, AddTextSheet } from '@/components/AddTextSheet';
 import { DepthSheet } from '@/components/DepthSheet';
@@ -144,9 +138,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editPartMode, setEditPartMode] = useState(false);
   const [transformMode, setTransformMode] = useState<TransformMode>('translate');
-  const [activePopover, setActivePopover] = useState<ActivePopover>(null);
-  const [objectsOpen, setObjectsOpen] = useState(false);
-  const [envOpen, setEnvOpen] = useState(false);
+  const [activeSheet, setActiveSheet] = useState<'add' | 'edit' | 'scene' | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportingGlb, setExportingGlb] = useState(false);
   const [videoExportOpen, setVideoExportOpen] = useState(false);
@@ -204,6 +196,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const aiTaskStartRef = useRef<SceneSnapshot | null>(null);
   const aiTaskMutatedRef = useRef(false);
   const aiCreatedIdsRef = useRef<Set<string>>(new Set());
+  const previewStartSnapshotRef = useRef<SceneSnapshot | null>(null);
 
   useEffect(() => {
     objectsRef.current = objects;
@@ -447,7 +440,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       setEditPartMode(false);
       setSelectedId(newObj.id);
       setTransformMode('translate');
-      setActivePopover(null);
+      setActiveSheet('edit');
     },
     [commitObjects],
   );
@@ -469,6 +462,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         treeSpecies: species,
         treeSeed: seed,
         treeSize: meta.defaultSize,
+        treeBark: meta.defaultBark,
+        treeTrunkThickness: 1.0,
+        treeBranchCount: 5,
+        treeLeafSize: 1.0,
+        treeLeafDensity: 1.0,
         treeWind: 0.35,
         autoGrounded: true,
       };
@@ -476,7 +474,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       setEditPartMode(false);
       setSelectedId(newObj.id);
       setTransformMode('translate');
-      setActivePopover(null);
+      setActiveSheet('edit');
     },
     [commitObjects],
   );
@@ -506,14 +504,104 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       setEditPartMode(false);
       setSelectedId(newObj.id);
       setTransformMode('translate');
-      setActivePopover(null);
+      setActiveSheet('edit');
     },
     [commitObjects],
   );
 
-  const handlePatchSelectedObject = useCallback(
+  const handleCommitObjectPatch = useCallback(
     (id: string, patch: Partial<SceneObject>) => {
       const next = objectsRef.current.map((obj) => (obj.id === id ? { ...obj, ...patch } : obj));
+      commitObjects(next);
+    },
+    [commitObjects],
+  );
+
+  const handlePreviewObjectPatch = useCallback(
+    (id: string, patch: Partial<SceneObject>) => {
+      if (!previewStartSnapshotRef.current) {
+        previewStartSnapshotRef.current = {
+          objects: cloneSceneObjects(objectsRef.current),
+          animation: cloneAnimation(animationRef.current),
+          environment: environmentRef.current,
+        };
+      }
+      const next = objectsRef.current.map((obj) => (obj.id === id ? { ...obj, ...patch } : obj));
+      objectsRef.current = next;
+      setObjects(next);
+      setIsDirty(true);
+      setSaveStatus('idle');
+    },
+    [],
+  );
+
+  const handleCommitObjectPreview = useCallback(() => {
+    const startSnap = previewStartSnapshotRef.current;
+    if (!startSnap) return;
+    previewStartSnapshotRef.current = null;
+    setPast((h) => {
+      const updated = [...h, startSnap];
+      return updated.length > MAX_HISTORY ? updated.slice(updated.length - MAX_HISTORY) : updated;
+    });
+    setFuture([]);
+  }, []);
+
+  const handleRenameObject = useCallback(
+    (id: string, name: string) => {
+      const clean = name.trim();
+      if (!clean) return;
+      const target = objectsRef.current.find((o) => o.id === id);
+      if (!target || target.name === clean) return;
+      handleCommitObjectPatch(id, { name: clean });
+    },
+    [handleCommitObjectPatch],
+  );
+
+  const handleToggleHide = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      const targets = objectsRef.current.filter((o) => idSet.has(o.id));
+      if (targets.length === 0) return;
+      const allHidden = targets.every((o) => o.hidden);
+      const next = objectsRef.current.map((obj) =>
+        idSet.has(obj.id) ? { ...obj, hidden: !allHidden } : obj,
+      );
+      commitObjects(next);
+    },
+    [commitObjects],
+  );
+
+  const handleToggleLock = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      const targets = objectsRef.current.filter((o) => idSet.has(o.id));
+      if (targets.length === 0) return;
+      const allLocked = targets.every((o) => o.locked);
+      const next = objectsRef.current.map((obj) =>
+        idSet.has(obj.id) ? { ...obj, locked: !allLocked } : obj,
+      );
+      commitObjects(next);
+    },
+    [commitObjects],
+  );
+
+  const handleUpdateTransform = useCallback(
+    (
+      id: string,
+      nextTransform: { position: Vec3Tuple; rotation: Vec3Tuple; scale: Vec3Tuple },
+    ) => {
+      const next = objectsRef.current.map((obj) =>
+        obj.id === id
+          ? {
+              ...obj,
+              position: nextTransform.position,
+              rotation: nextTransform.rotation,
+              scale: nextTransform.scale,
+            }
+          : obj,
+      );
       commitObjects(next);
     },
     [commitObjects],
@@ -540,7 +628,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       setEditPartMode(false);
       setSelectedId(obj.id);
       setTransformMode('translate');
-      setActivePopover(null);
+      setActiveSheet('edit');
     },
     [commitObjects],
   );
@@ -567,7 +655,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           showNotice('error', 'That file does not look like a valid SVG.');
           return;
         }
-        setActivePopover(null);
+        setActiveSheet(null);
         setDepthTarget({
           kind: 'pending-svg',
           name: file.name.replace(/\.svg$/i, '').slice(0, 32) || 'SVG Logo',
@@ -670,7 +758,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setEditPartMode(false);
         setSelectedId(newObj.id);
         setTransformMode('translate');
-        setActivePopover(null);
+        setActiveSheet('edit');
       } catch {
         showNotice('error', 'Could not import the image file.');
       }
@@ -730,7 +818,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setEditPartMode(false);
         setSelectedId(newObj.id);
         setTransformMode('translate');
-        setActivePopover(null);
+        setActiveSheet('edit');
         if (isLargeGlb) {
           showNotice(
             'warning',
@@ -746,29 +834,33 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     [projectId, commitObjects, showNotice],
   );
 
-  const handleSelectObject = useCallback((id: string | null) => {
-    setSelectedId(id);
-    if (!id) {
-      setActivePopover(null);
-      setEditPartMode(false);
-    }
-  }, []);
-
-  const handleSelectGroupFromList = useCallback(
-    (groupId: string) => {
-      const first = objectsRef.current.find((o) => o.groupId === groupId);
-      if (!first) return;
-      setEditPartMode(false);
-      setSelectedId(first.id);
-      setActivePopover(null);
+  const handleSelectObject = useCallback(
+    (id: string | null) => {
+      setSelectedId(id);
+      if (!id) {
+        setEditPartMode(false);
+        setActiveSheet((curr) => (curr === 'edit' ? null : curr));
+      } else if (!animateMode && !aiRunning) {
+        setExportOpen(false);
+        setAiOpen(false);
+        setActiveSheet('edit');
+      }
     },
-    [],
+    [animateMode, aiRunning],
   );
+
+  const handleSelectGroupFromList = useCallback((groupId: string) => {
+    const first = objectsRef.current.find((o) => o.groupId === groupId);
+    if (!first) return;
+    setEditPartMode(false);
+    setSelectedId(first.id);
+    setActiveSheet('edit');
+  }, []);
 
   const handleSelectSinglePartFromList = useCallback((id: string) => {
     setEditPartMode(true);
     setSelectedId(id);
-    setActivePopover(null);
+    setActiveSheet('edit');
   }, []);
 
   const activeAnimTarget = useMemo((): {
@@ -955,7 +1047,6 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
   const handleChangeEnvironment = useCallback(
     (nextEnv: EnvironmentPresetId) => {
-      setEnvOpen(false);
       if (nextEnv === environmentRef.current) return;
       commitSceneState(objectsRef.current, animationRef.current, nextEnv);
     },
@@ -977,7 +1068,6 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       commitObjects([...list, ...copies]);
       setEditPartMode(false);
       setSelectedId(copies[0].id);
-      setActivePopover(null);
       return;
     }
 
@@ -986,7 +1076,6 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     const copy = duplicateSceneObject(source, undefined, 1.2);
     commitObjects([...list, copy]);
     setSelectedId(copy.id);
-    setActivePopover(null);
   }, [selectionInfo.selectedIds, selectionInfo.selectedGroupId, commitObjects]);
 
   const handleDeleteByIds = useCallback(
@@ -998,7 +1087,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       if (selectedId && delSet.has(selectedId)) {
         setSelectedId(null);
         setEditPartMode(false);
-        setActivePopover(null);
+        setActiveSheet((curr) => (curr === 'edit' ? null : curr));
       }
     },
     [selectedId, commitObjects],
@@ -1113,9 +1202,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
   // Animation timeline actions
   const handleToggleAnimateMode = useCallback(() => {
-    setActivePopover(null);
-    setEnvOpen(false);
+    setActiveSheet(null);
     setExportOpen(false);
+    setAiOpen(false);
     setIsPlaying(false);
     setSelectedKeyframe(null);
     setAnimateMode((prev) => !prev);
@@ -1353,28 +1442,44 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     }
   }, [nameDraft, projectMeta]);
 
-  const handleTogglePopover = useCallback((popover: Exclude<ActivePopover, null>) => {
-    setEnvOpen(false);
-    setExportOpen(false);
-    setActivePopover((curr) => (curr === popover ? null : popover));
-  }, []);
-
   const handleSetTransformMode = useCallback((mode: TransformMode) => {
     setTransformMode(mode);
-    setActivePopover(null);
   }, []);
 
   const handleOpenAi = useCallback(() => {
-    setActivePopover(null);
-    setObjectsOpen(false);
-    setEnvOpen(false);
+    setActiveSheet(null);
     setExportOpen(false);
+    setAnimateMode(false);
     const fresh = loadAiConfig();
     setAiConfig(fresh);
     aiConfigRef.current = fresh;
     setAiOpen(true);
     setAiMinimized(false);
   }, []);
+
+  const handleSelectBottomTab = useCallback(
+    (tab: Exclude<BottomNavTab, null>) => {
+      setExportOpen(false);
+      if (tab === 'ai') {
+        if (aiOpen && !aiMinimized) {
+          if (aiRunning) setAiMinimized(true);
+          else setAiOpen(false);
+        } else {
+          handleOpenAi();
+        }
+        return;
+      }
+      if (tab === 'animate') {
+        handleToggleAnimateMode();
+        return;
+      }
+      setAiOpen((prev) => (prev && !aiRunning ? false : prev));
+      if (aiRunning) setAiMinimized(true);
+      setAnimateMode(false);
+      setActiveSheet((curr) => (curr === tab ? null : tab));
+    },
+    [aiOpen, aiMinimized, aiRunning, handleOpenAi, handleToggleAnimateMode],
+  );
 
   const finalizeAiTaskUndo = useCallback(() => {
     if (aiTaskMutatedRef.current && aiTaskStartRef.current) {
@@ -1722,14 +1827,12 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         e.preventDefault();
         void handleSave();
       } else if (e.key === 'Escape') {
-        setActivePopover(null);
-        setObjectsOpen(false);
+        setActiveSheet(null);
         if (aiOpen && aiRunning) {
           setAiMinimized(true);
         } else {
           setAiOpen(false);
         }
-        setEnvOpen(false);
         setExportOpen(false);
         setTextSheetOpen(false);
         setDepthTarget(null);
@@ -1785,11 +1888,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     );
   }
 
-  const singleSelected =
-    selectionInfo.selectedIds.length === 1 ? selectionInfo.primary : null;
-  const canAdjustDepth =
-    singleSelected &&
-    (singleSelected.type === 'svg' || singleSelected.type === 'text');
+  const activeBottomTab: BottomNavTab = animateMode
+    ? 'animate'
+    : aiOpen && !aiMinimized
+      ? 'ai'
+      : activeSheet;
 
   return (
     <div className="relative h-dvh w-screen overflow-hidden bg-[#f4f6f9] select-none">
@@ -1832,9 +1935,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         onTransformCommit={handleTransformCommit}
       />
 
-      {/* Compact Top Bar */}
-      <header className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between gap-2 p-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] sm:p-4">
-        <div className="pointer-events-auto flex min-w-0 items-center gap-1 rounded-2xl border border-slate-200 bg-white p-1 shadow-sm shadow-slate-900/5">
+      {/* Slim Top Bar: back, project name, undo, redo, export */}
+      <header className="fixed inset-x-0 top-0 z-20 flex h-13 items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-2 pt-[env(safe-area-inset-top)] backdrop-blur-sm sm:px-3">
+        <div className="flex min-w-0 items-center gap-1">
           <Link
             href="/"
             aria-label="Back to Home"
@@ -1842,8 +1945,6 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           >
             <ArrowLeft className="h-5 w-5" />
           </Link>
-
-          <div className="h-6 w-px shrink-0 bg-slate-200" aria-hidden="true" />
 
           {editingName ? (
             <input
@@ -1861,13 +1962,13 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                 }
               }}
               aria-label="Project name"
-              className="h-11 w-32 rounded-xl bg-slate-50 px-3 text-sm font-semibold text-slate-900 outline-2 outline-blue-600 sm:w-48"
+              className="h-9 w-36 rounded-lg bg-slate-50 px-2.5 text-sm font-semibold text-slate-900 outline-2 outline-blue-600 sm:w-56"
             />
           ) : (
             <button
               type="button"
               onClick={() => setEditingName(true)}
-              className="flex h-11 min-w-0 max-w-[130px] items-center rounded-xl px-2.5 text-left text-sm font-semibold text-slate-900 transition-colors hover:bg-slate-100 sm:max-w-[220px] cursor-pointer"
+              className="flex h-10 min-w-0 max-w-[160px] items-center rounded-lg px-2 text-left text-sm font-semibold text-slate-900 transition-colors hover:bg-slate-100 sm:max-w-[260px] cursor-pointer"
               title="Tap to rename project"
             >
               <span className="truncate">{projectMeta?.name}</span>
@@ -1875,157 +1976,43 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           )}
         </div>
 
-        <div className="pointer-events-auto relative flex items-center gap-1 rounded-2xl border border-slate-200 bg-white p-1 shadow-sm shadow-slate-900/5">
+        <div className="relative flex shrink-0 items-center gap-0.5">
           <button
             type="button"
-            onClick={handleToggleAnimateMode}
-            aria-label={animateMode ? 'Exit Animate mode' : 'Open Animate mode'}
-            title="Animate"
-            className={`inline-flex h-11 items-center gap-1.5 rounded-xl px-2.5 text-sm font-semibold whitespace-nowrap transition-colors sm:px-3 cursor-pointer ${
-              animateMode
-                ? 'bg-blue-600 text-white hover:bg-blue-700'
-                : 'text-slate-800 hover:bg-blue-50 hover:text-blue-700'
-            }`}
+            disabled={past.length === 0}
+            onClick={handleUndo}
+            aria-label="Undo"
+            title="Undo"
+            className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-35 cursor-pointer"
           >
-            <Film className={`h-4 w-4 ${animateMode ? 'text-white' : 'text-blue-600'}`} />
-            <span className="hidden sm:inline">Animate</span>
+            <Undo2 className="h-4 w-4" />
           </button>
 
           <button
             type="button"
-            onClick={() => {
-              setActivePopover(null);
-              setExportOpen(false);
-              setEnvOpen((prev) => !prev);
-            }}
-            aria-label="Change environment lighting"
-            title={`Environment: ${environment}`}
-            className={`inline-flex h-11 items-center gap-1.5 rounded-xl px-2.5 text-sm font-semibold whitespace-nowrap transition-colors sm:px-3 cursor-pointer ${
-              envOpen
-                ? 'bg-blue-50 text-blue-700'
-                : 'text-slate-800 hover:bg-slate-100'
-            }`}
+            disabled={future.length === 0}
+            onClick={handleRedo}
+            aria-label="Redo"
+            title="Redo"
+            className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-35 cursor-pointer"
           >
-            {environment === 'sunset' ? (
-              <Sunset className="h-4 w-4 text-blue-600" />
-            ) : environment === 'night' ? (
-              <Moon className="h-4 w-4 text-blue-600" />
-            ) : environment === 'studio' ? (
-              <CloudSun className="h-4 w-4 text-blue-600" />
-            ) : (
-              <Sun className="h-4 w-4 text-blue-600" />
-            )}
-            <span className="hidden md:inline capitalize">{environment}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => canvasRef.current?.resetCamera()}
-            aria-label="Reset camera view"
-            title="Reset view"
-            className="flex h-11 w-10 items-center justify-center rounded-xl text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 sm:w-11 cursor-pointer"
-          >
-            <RotateCcw className="h-4 w-4" />
+            <Redo2 className="h-4 w-4" />
           </button>
 
           <button
             type="button"
             disabled={objects.length === 0 || exportingGlb}
-            onClick={() => {
-              setActivePopover(null);
-              setEnvOpen(false);
-              setExportOpen((prev) => !prev);
-            }}
+            onClick={() => setExportOpen((prev) => !prev)}
             aria-label="Export scene"
             title="Export"
-            className="flex h-11 w-10 items-center justify-center rounded-xl text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 disabled:opacity-35 sm:w-auto sm:gap-1.5 sm:px-3 cursor-pointer"
+            className="ml-0.5 inline-flex h-10 items-center gap-1.5 rounded-xl bg-blue-600 px-3 text-xs font-semibold text-white whitespace-nowrap transition-colors hover:bg-blue-700 disabled:opacity-40 cursor-pointer"
           >
             <Download className="h-4 w-4" />
-            <span className="hidden text-sm font-semibold sm:inline">
-              {exportingGlb ? 'Exporting' : 'Export'}
-            </span>
+            <span>{exportingGlb ? 'Exporting' : 'Export'}</span>
           </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setActivePopover(null);
-              setEnvOpen(false);
-              setExportOpen(false);
-              setObjectsOpen(true);
-            }}
-            className="inline-flex h-11 items-center gap-1.5 rounded-xl px-2.5 text-sm font-semibold text-slate-800 whitespace-nowrap transition-colors hover:bg-slate-100 sm:px-3 cursor-pointer"
-          >
-            <Layers className="h-4 w-4 text-blue-600" />
-            <span className="tabular-nums">({objects.length})</span>
-          </button>
-
-          {envOpen && (
-            <div className="absolute top-14 right-24 w-56 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lg shadow-slate-900/10">
-              {ENVIRONMENT_PRESETS.map((preset) => {
-                const active = environment === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => handleChangeEnvironment(preset.id)}
-                    className={`flex h-11 w-full items-center gap-2.5 rounded-xl px-3 text-sm font-medium transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-blue-50 text-blue-700 font-semibold'
-                        : 'text-slate-800 hover:bg-slate-50'
-                    }`}
-                  >
-                    {preset.id === 'sunset' ? (
-                      <Sunset className="h-4 w-4 text-blue-600" />
-                    ) : preset.id === 'night' ? (
-                      <Moon className="h-4 w-4 text-blue-600" />
-                    ) : preset.id === 'studio' ? (
-                      <CloudSun className="h-4 w-4 text-blue-600" />
-                    ) : (
-                      <Sun className="h-4 w-4 text-blue-600" />
-                    )}
-                    <span>{preset.label}</span>
-                  </button>
-                );
-              })}
-
-              <div className="my-1.5 border-t border-slate-100" />
-              <div className="px-2 pb-1">
-                <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                  Quality
-                </p>
-                <div className="grid grid-cols-3 gap-1">
-                  {QUALITY_LEVELS.map((opt) => {
-                    const active = (settings.quality ?? 'medium') === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => {
-                          const next: StudioSettings = {
-                            ...settings,
-                            quality: opt.id as QualityLevel,
-                          };
-                          setSettings(next);
-                          saveStudioSettings(next);
-                        }}
-                        className={`flex h-11 items-center justify-center rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-blue-600 text-white'
-                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-          )}
 
           {exportOpen && (
-            <div className="absolute top-14 right-0 w-52 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lg shadow-slate-900/10">
+            <div className="absolute top-12 right-0 w-52 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lg shadow-slate-900/12">
               <button
                 type="button"
                 onClick={handleExportPng}
@@ -2059,176 +2046,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         </div>
       </header>
 
-      {/* Group Edit-part toggle & Depth adjuster strip when relevant */}
-      {(selectionInfo.isGroupedPart || canAdjustDepth) && (
-        <div className="pointer-events-none fixed inset-x-0 top-18 z-20 flex justify-center px-3 pt-1 sm:top-20">
-          <div className="pointer-events-auto inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs shadow-sm shadow-slate-900/5">
-            {selectionInfo.isGroupedPart && selectionInfo.primary && (
-              <>
-                <span className="max-w-[140px] truncate font-medium text-slate-700">
-                  {selectionInfo.selectedGroupId
-                    ? `Group: ${selectionInfo.selectedGroupId} (${selectionInfo.selectedIds.length})`
-                    : `Part: ${getObjectDisplayName(objects, selectionInfo.primary.id)}`}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setEditPartMode((prev) => !prev)}
-                  className={`h-8 rounded-lg px-2.5 font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                    editPartMode
-                      ? 'bg-blue-600 text-white hover:bg-blue-700'
-                      : 'bg-blue-50 text-blue-700 hover:bg-blue-100'
-                  }`}
-                >
-                  {editPartMode ? 'Select group' : 'Edit part'}
-                </button>
-              </>
-            )}
-
-            {canAdjustDepth && singleSelected && (
-              <button
-                type="button"
-                onClick={() =>
-                  setDepthTarget(
-                    singleSelected.type === 'svg'
-                      ? {
-                          kind: 'existing-svg',
-                          id: singleSelected.id,
-                          depth: singleSelected.extrudeDepth ?? 0.25,
-                        }
-                      : {
-                          kind: 'existing-text',
-                          id: singleSelected.id,
-                          depth: singleSelected.textDepth ?? 0.2,
-                        },
-                  )
-                }
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 font-semibold text-slate-800 whitespace-nowrap hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
-              >
-                <SlidersHorizontal className="h-3.5 w-3.5" />
-                <span>Depth</span>
-              </button>
-            )}
-
-            {singleSelected && singleSelected.type === 'tree' && (
-              <>
-                <select
-                  aria-label="Tree species"
-                  value={singleSelected.treeSpecies ?? 'oak'}
-                  onChange={(e) =>
-                    handlePatchSelectedObject(singleSelected.id, {
-                      treeSpecies: e.target.value as import('@/types/scene').TreeSpeciesId,
-                    })
-                  }
-                  className="h-8 rounded-lg border border-slate-200 bg-slate-50 px-2 text-xs font-semibold text-slate-800 outline-none focus:border-blue-500 cursor-pointer"
-                >
-                  {TREE_SPECIES_LIST.map((sp) => (
-                    <option key={sp.id} value={sp.id}>
-                      {sp.label}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={() =>
-                    handlePatchSelectedObject(singleSelected.id, {
-                      treeSeed: Math.floor(Math.random() * 9000) + 10,
-                    })
-                  }
-                  className="h-8 rounded-lg bg-slate-100 px-2.5 text-xs font-semibold text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
-                >
-                  Seed
-                </button>
-                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
-                  <span>Size</span>
-                  <input
-                    type="range"
-                    min={1.0}
-                    max={8.0}
-                    step={0.2}
-                    value={singleSelected.treeSize ?? 3.4}
-                    onChange={(e) =>
-                      handlePatchSelectedObject(singleSelected.id, {
-                        treeSize: Number(e.target.value),
-                      })
-                    }
-                    className="w-16 accent-blue-600 cursor-pointer"
-                  />
-                </label>
-                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
-                  <span>Wind</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1.2}
-                    step={0.1}
-                    value={singleSelected.treeWind ?? 0.35}
-                    onChange={(e) =>
-                      handlePatchSelectedObject(singleSelected.id, {
-                        treeWind: Number(e.target.value),
-                      })
-                    }
-                    className="w-14 accent-blue-600 cursor-pointer"
-                  />
-                </label>
-              </>
-            )}
-
-            {singleSelected && singleSelected.type === 'nature' && (
-              <>
-                <button
-                  type="button"
-                  onClick={() =>
-                    handlePatchSelectedObject(singleSelected.id, {
-                      natureSeed: Math.floor(Math.random() * 9000) + 10,
-                    })
-                  }
-                  className="h-8 rounded-lg bg-slate-100 px-2.5 text-xs font-semibold text-slate-800 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
-                >
-                  Shuffle
-                </button>
-                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
-                  <span>Density</span>
-                  <input
-                    type="range"
-                    min={4}
-                    max={90}
-                    step={2}
-                    value={singleSelected.natureCount ?? 24}
-                    onChange={(e) =>
-                      handlePatchSelectedObject(singleSelected.id, {
-                        natureCount: Number(e.target.value),
-                      })
-                    }
-                    className="w-16 accent-blue-600 cursor-pointer"
-                  />
-                </label>
-                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
-                  <span>Spread</span>
-                  <input
-                    type="range"
-                    min={0.8}
-                    max={10}
-                    step={0.4}
-                    value={singleSelected.natureSpread ?? 3.2}
-                    onChange={(e) =>
-                      handlePatchSelectedObject(singleSelected.id, {
-                        natureSpread: Number(e.target.value),
-                      })
-                    }
-                    className="w-14 accent-blue-600 cursor-pointer"
-                  />
-                </label>
-              </>
-            )}
-          </div>
-        </div>
-      )}
-
       {/* Subtle inline hint only when scene is completely empty */}
-      {objects.length === 0 && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-24 z-10 flex justify-center px-4 sm:bottom-28">
+      {objects.length === 0 && !activeSheet && (
+        <div className="pointer-events-none fixed inset-x-0 bottom-20 z-10 flex justify-center px-4">
           <p className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-center text-sm font-medium text-slate-600 shadow-sm shadow-slate-900/5">
-            Tap Add below to place shapes, text, logos, or GLB models.
+            Tap Add below to place shapes, trees, text, or models.
           </p>
         </div>
       )}
@@ -2292,55 +2114,94 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           }}
         />
       ) : (
-        <StudioToolbar
-          activePopover={activePopover}
-          onTogglePopover={handleTogglePopover}
-          onClosePopover={() => setActivePopover(null)}
-          transformMode={selectionInfo.selectedIds.length > 0 ? transformMode : null}
-          onSetTransformMode={handleSetTransformMode}
-          hasSelection={selectionInfo.selectedIds.length > 0}
-          canColorSelection={canColorSelection}
-          canMaterialSelection={canMaterialSelection}
-          selectedColor={selectionInfo.primary?.color ?? null}
-          selectedMaterial={selectionInfo.primary?.material ?? 'matte'}
-          onAddShape={handleAddShape}
-          onAddTree={handleAddTree}
-          onAddNature={handleAddNature}
-          onOpenAddText={() => {
-            setActivePopover(null);
-            setTextSheetOpen(true);
-          }}
-          onPickSvg={() => svgInputRef.current?.click()}
-          onPickImage={() => imageInputRef.current?.click()}
-          onPickGlb={() => glbInputRef.current?.click()}
-          onOpenAi={handleOpenAi}
-          aiOpen={aiOpen}
-          onChangeColor={handleChangeColor}
-          onChangeMaterial={handleChangeMaterial}
-          onDuplicate={handleDuplicate}
-          onDelete={handleDeleteSelected}
-          onUndo={handleUndo}
-          onRedo={handleRedo}
-          onSave={handleSave}
-          canUndo={past.length > 0}
-          canRedo={future.length > 0}
-          saveStatus={saveStatus}
-          isDirty={isDirty}
-        />
-      )}
+        <>
+          <AddSheet
+            open={activeSheet === 'add'}
+            onClose={() => setActiveSheet(null)}
+            onAddShape={handleAddShape}
+            onAddTree={handleAddTree}
+            onAddNature={handleAddNature}
+            onOpenAddText={() => setTextSheetOpen(true)}
+            onPickSvg={() => svgInputRef.current?.click()}
+            onPickImage={() => imageInputRef.current?.click()}
+            onPickGlb={() => glbInputRef.current?.click()}
+          />
 
-      {/* Slide-up Object List & Scene JSON Panel */}
-      <ObjectsSheet
-        open={objectsOpen}
-        onClose={() => setObjectsOpen(false)}
-        objects={objects}
-        selectedIds={selectionInfo.selectedIds}
-        selectedGroupId={selectionInfo.selectedGroupId}
-        onSelectGroup={handleSelectGroupFromList}
-        onSelectSinglePart={handleSelectSinglePartFromList}
-        onDeleteGroup={handleDeleteGroup}
-        onDeleteObject={(id) => handleDeleteByIds([id])}
-      />
+          <PropertiesSheet
+            open={activeSheet === 'edit'}
+            onClose={() => setActiveSheet(null)}
+            objects={objects}
+            primary={selectionInfo.primary}
+            selectedIds={selectionInfo.selectedIds}
+            selectedGroupId={selectionInfo.selectedGroupId}
+            isGroupedPart={selectionInfo.isGroupedPart}
+            editPartMode={editPartMode}
+            onToggleEditPart={() => setEditPartMode((prev) => !prev)}
+            transformMode={transformMode}
+            onSetTransformMode={handleSetTransformMode}
+            canColorSelection={canColorSelection}
+            canMaterialSelection={canMaterialSelection}
+            onChangeColor={handleChangeColor}
+            onChangeMaterial={handleChangeMaterial}
+            onUpdateTransform={handleUpdateTransform}
+            onRenameObject={handleRenameObject}
+            onToggleHide={handleToggleHide}
+            onToggleLock={handleToggleLock}
+            onDuplicate={handleDuplicate}
+            onDelete={handleDeleteSelected}
+            onPreviewObjectPatch={handlePreviewObjectPatch}
+            onCommitObjectPreview={handleCommitObjectPreview}
+            onCommitObjectPatch={handleCommitObjectPatch}
+            onOpenDepth={(obj) =>
+              setDepthTarget(
+                obj.type === 'svg'
+                  ? {
+                      kind: 'existing-svg',
+                      id: obj.id,
+                      depth: obj.extrudeDepth ?? 0.25,
+                    }
+                  : {
+                      kind: 'existing-text',
+                      id: obj.id,
+                      depth: obj.textDepth ?? 0.2,
+                    },
+              )
+            }
+          />
+
+          <SceneSheet
+            open={activeSheet === 'scene'}
+            onClose={() => setActiveSheet(null)}
+            objects={objects}
+            selectedIds={selectionInfo.selectedIds}
+            selectedGroupId={selectionInfo.selectedGroupId}
+            environment={environment}
+            settings={settings}
+            saveStatus={saveStatus}
+            isDirty={isDirty}
+            onSelectGroup={handleSelectGroupFromList}
+            onSelectSinglePart={handleSelectSinglePartFromList}
+            onRenameObject={handleRenameObject}
+            onToggleHide={handleToggleHide}
+            onToggleLock={handleToggleLock}
+            onDeleteGroup={handleDeleteGroup}
+            onDeleteObject={(id) => handleDeleteByIds([id])}
+            onChangeEnvironment={handleChangeEnvironment}
+            onChangeSettings={(next: StudioSettings) => {
+              setSettings(next);
+              saveStudioSettings(next);
+            }}
+            onResetCamera={() => canvasRef.current?.resetCamera()}
+            onSave={handleSave}
+          />
+
+          <StudioToolbar
+            activeTab={activeBottomTab}
+            hasSelection={selectionInfo.selectedIds.length > 0}
+            onSelectTab={handleSelectBottomTab}
+          />
+        </>
+      )}
 
       {/* Slide-up AI Agent Bottom Sheet */}
       <AiAskSheet

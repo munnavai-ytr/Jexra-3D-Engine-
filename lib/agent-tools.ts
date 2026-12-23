@@ -4,6 +4,7 @@ import {
   NatureClusterKind,
   PrimitiveShapeType,
   SceneObject,
+  TreeBarkId,
   TreeSpeciesId,
   Vec3Tuple,
 } from '@/types/scene';
@@ -57,7 +58,6 @@ const ALLOWED_SHAPES: readonly PrimitiveShapeType[] = [
   'capsule',
   'wedge',
   'tube',
-  'foliage',
   'rock',
 ];
 const ALLOWED_PRESETS: readonly AnimationPresetId[] = [
@@ -136,7 +136,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'add_shapes',
     description:
-      'Add 1 to 30 primitive 3D shapes (cube, sphere, cylinder, cone, plane, roundedBox, torus, capsule, wedge, tube, foliage, rock). Every shape must include type, position, rotation, scale, color (#RRGGBB), name, and groupId. Optionally set material (matte, plastic, metal, glass, wood, brick, grass, water, road, roofTile, concrete) for realistic CC0 PBR surfaces — water is animated! Ground is y=0.',
+      'Add 1 to 30 primitive 3D shapes (cube, sphere, cylinder, cone, plane, roundedBox, torus, capsule, wedge, tube, rock). Every shape must include type, position, rotation, scale, color (#RRGGBB), name, and groupId. Optionally set material (matte, plastic, metal, glass, wood, brick, grass, water, road, roofTile, concrete). NEVER add foliage/sphere blobs for trees — always use create_tree or add_nature! Ground is y=0.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -158,7 +158,6 @@ export const AGENT_FUNCTION_DECLARATIONS = [
                   'capsule',
                   'wedge',
                   'tube',
-                  'foliage',
                   'rock',
                 ],
               },
@@ -185,7 +184,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'create_tree',
     description:
-      'Create a realistic procedural tree using @dgreenheck/ez-tree with real bark texture, alpha-tested leaf cards, automatic 3-level LOD, and gentle wind sway. Always prefer create_tree over foliage/sphere blobs when placing trees in new scenes!',
+      'Create a realistic procedural tree with real bark texture, alpha-tested leaf cards, consistent silhouette at all zoom distances, and gentle wind sway. Always use create_tree instead of shapes/blobs for trees.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -199,12 +198,23 @@ export const AGENT_FUNCTION_DECLARATIONS = [
           items: { type: 'NUMBER' },
           minItems: 3,
           maxItems: 3,
-          description: 'Ground position [x, 0, z]. y defaults to 0 so the trunk rests flush on the ground.',
+          description: 'Ground position [x, 0, z]. y defaults to 0.',
         },
-        seed: { type: 'NUMBER', description: 'Optional integer seed (1..99999) for variation.' },
-        size: { type: 'NUMBER', description: 'Height in meters (0.8..10). Default varies by species.' },
-        wind: { type: 'NUMBER', description: 'Gentle wind strength (0..1.2). Default 0.35.' },
-        color: { type: 'STRING', description: 'Optional #RRGGBB leaf tint.' },
+        seed: { type: 'NUMBER', description: 'Optional integer seed (1..99999).' },
+        height: { type: 'NUMBER', description: 'Tree height in meters (0.8..10).' },
+        size: { type: 'NUMBER', description: 'Alias for height in meters (0.8..10).' },
+        trunkThickness: { type: 'NUMBER', description: 'Trunk thickness multiplier (0.4..2.2, default 1.0).' },
+        branchCount: { type: 'NUMBER', description: 'Main branch count (2..10, default 5).' },
+        leafSize: { type: 'NUMBER', description: 'Leaf card size multiplier (0.4..2.2, default 1.0).' },
+        leafDensity: { type: 'NUMBER', description: 'Leaf density multiplier (0.2..2.0, default 1.0).' },
+        leafColor: { type: 'STRING', description: 'Optional #RRGGBB leaf tint color.' },
+        color: { type: 'STRING', description: 'Alias for leafColor.' },
+        bark: {
+          type: 'STRING',
+          enum: ['oak', 'pine', 'birch', 'willow'],
+          description: 'Bark texture type.',
+        },
+        wind: { type: 'NUMBER', description: 'Gentle wind strength (0..1.5, default 0.35).' },
         name: { type: 'STRING' },
         groupId: { type: 'STRING' },
       },
@@ -237,7 +247,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'update_objects',
     description:
-      'Update position, rotation, scale, color, material, name, or groupId of existing objects (including text, svg, image, glb) by exact id.',
+      'Update position, rotation, scale, color, material, name, groupId, hidden, locked, or tree parameters (species, seed, height, trunkThickness, branchCount, leafSize, leafDensity, leafColor, bark, wind) of existing objects by exact id.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -254,6 +264,18 @@ export const AGENT_FUNCTION_DECLARATIONS = [
               material: { type: 'STRING', enum: [...ALLOWED_MATERIALS] },
               name: { type: 'STRING' },
               groupId: { type: 'STRING' },
+              hidden: { type: 'BOOLEAN' },
+              locked: { type: 'BOOLEAN' },
+              species: { type: 'STRING', enum: ['oak', 'pine', 'ash', 'aspen', 'bush'] },
+              seed: { type: 'NUMBER' },
+              height: { type: 'NUMBER' },
+              trunkThickness: { type: 'NUMBER' },
+              branchCount: { type: 'NUMBER' },
+              leafSize: { type: 'NUMBER' },
+              leafDensity: { type: 'NUMBER' },
+              leafColor: { type: 'STRING' },
+              bark: { type: 'STRING', enum: ['oak', 'pine', 'birch', 'willow'] },
+              wind: { type: 'NUMBER' },
             },
             required: ['id'],
           },
@@ -862,6 +884,48 @@ export async function executeAgentTool(
             const gid = sanitizeGroupId(patch.groupId);
             if (gid) target.groupId = gid;
           }
+          if (typeof patch.hidden === 'boolean') {
+            target.hidden = patch.hidden;
+          }
+          if (typeof patch.locked === 'boolean') {
+            target.locked = patch.locked;
+          }
+          if (target.type === 'tree') {
+            const spAllowed: TreeSpeciesId[] = ['oak', 'pine', 'ash', 'aspen', 'bush'];
+            const barkAllowed: TreeBarkId[] = ['oak', 'pine', 'birch', 'willow'];
+            if (typeof patch.species === 'string' && spAllowed.includes(patch.species as TreeSpeciesId)) {
+              target.treeSpecies = patch.species as TreeSpeciesId;
+            }
+            if (typeof patch.seed === 'number' && Number.isFinite(patch.seed)) {
+              target.treeSeed = Math.max(1, Math.min(99999, Math.round(Math.abs(patch.seed))));
+            }
+            const hVal = typeof patch.height === 'number' ? patch.height : patch.size;
+            if (typeof hVal === 'number' && Number.isFinite(hVal)) {
+              target.treeSize = roundNum(Math.max(0.8, Math.min(10, hVal)), 2);
+            }
+            if (typeof patch.trunkThickness === 'number' && Number.isFinite(patch.trunkThickness)) {
+              target.treeTrunkThickness = roundNum(Math.max(0.4, Math.min(2.2, patch.trunkThickness)), 2);
+            }
+            if (typeof patch.branchCount === 'number' && Number.isFinite(patch.branchCount)) {
+              target.treeBranchCount = Math.max(2, Math.min(10, Math.round(patch.branchCount)));
+            }
+            if (typeof patch.leafSize === 'number' && Number.isFinite(patch.leafSize)) {
+              target.treeLeafSize = roundNum(Math.max(0.4, Math.min(2.2, patch.leafSize)), 2);
+            }
+            if (typeof patch.leafDensity === 'number' && Number.isFinite(patch.leafDensity)) {
+              target.treeLeafDensity = roundNum(Math.max(0.2, Math.min(2.0, patch.leafDensity)), 2);
+            }
+            if (typeof patch.leafColor === 'string') {
+              const lc = normalizeColor(patch.leafColor);
+              if (lc) target.color = lc;
+            }
+            if (typeof patch.bark === 'string' && barkAllowed.includes(patch.bark as TreeBarkId)) {
+              target.treeBark = patch.bark as TreeBarkId;
+            }
+            if (typeof patch.wind === 'number' && Number.isFinite(patch.wind)) {
+              target.treeWind = roundNum(Math.max(0, Math.min(1.5, patch.wind)), 2);
+            }
+          }
           updatedIds.push(target.id);
         }
 
@@ -1161,6 +1225,14 @@ export async function executeAgentTool(
         const species: TreeSpeciesId = allowedSpecies.includes(speciesRaw as TreeSpeciesId)
           ? (speciesRaw as TreeSpeciesId)
           : 'oak';
+        const allowedBarks: TreeBarkId[] = ['oak', 'pine', 'birch', 'willow'];
+        const barkRaw = typeof args.bark === 'string' ? args.bark.toLowerCase() : '';
+        const defaultBark: TreeBarkId =
+          species === 'pine' ? 'pine' : species === 'aspen' ? 'birch' : species === 'bush' ? 'willow' : 'oak';
+        const bark: TreeBarkId = allowedBarks.includes(barkRaw as TreeBarkId)
+          ? (barkRaw as TreeBarkId)
+          : defaultBark;
+
         const rawPos = Array.isArray(args.position) ? args.position : [0, 0, 0];
         const x =
           typeof rawPos[0] === 'number' && Number.isFinite(rawPos[0])
@@ -1175,20 +1247,37 @@ export async function executeAgentTool(
             ? roundNum(Math.max(-MAX_COORD_XZ, Math.min(MAX_COORD_XZ, rawPos[2])), 3)
             : 0;
         const defaultSize =
-          species === 'pine' ? 4.0 : species === 'bush' ? 1.35 : species === 'aspen' ? 3.5 : 3.3;
+          species === 'pine' ? 4.0 : species === 'bush' ? 1.35 : species === 'aspen' ? 3.5 : 3.4;
+        const heightInput = typeof args.height === 'number' ? args.height : args.size;
         const size =
-          typeof args.size === 'number' && Number.isFinite(args.size)
-            ? roundNum(Math.max(0.8, Math.min(10, args.size)), 2)
+          typeof heightInput === 'number' && Number.isFinite(heightInput)
+            ? roundNum(Math.max(0.8, Math.min(10, heightInput)), 2)
             : defaultSize;
         const seed =
           typeof args.seed === 'number' && Number.isFinite(args.seed)
             ? Math.max(1, Math.min(99999, Math.round(Math.abs(args.seed))))
             : Math.floor(Math.random() * 9000) + 10;
+        const trunkThickness =
+          typeof args.trunkThickness === 'number' && Number.isFinite(args.trunkThickness)
+            ? roundNum(Math.max(0.4, Math.min(2.2, args.trunkThickness)), 2)
+            : 1.0;
+        const branchCount =
+          typeof args.branchCount === 'number' && Number.isFinite(args.branchCount)
+            ? Math.max(2, Math.min(10, Math.round(args.branchCount)))
+            : 5;
+        const leafSize =
+          typeof args.leafSize === 'number' && Number.isFinite(args.leafSize)
+            ? roundNum(Math.max(0.4, Math.min(2.2, args.leafSize)), 2)
+            : 1.0;
+        const leafDensity =
+          typeof args.leafDensity === 'number' && Number.isFinite(args.leafDensity)
+            ? roundNum(Math.max(0.2, Math.min(2.0, args.leafDensity)), 2)
+            : 1.0;
         const wind =
           typeof args.wind === 'number' && Number.isFinite(args.wind)
-            ? roundNum(Math.max(0, Math.min(1.2, args.wind)), 2)
+            ? roundNum(Math.max(0, Math.min(1.5, args.wind)), 2)
             : 0.35;
-        const color = normalizeColor(args.color) ?? '#FFFFFF';
+        const color = normalizeColor(args.leafColor ?? args.color) ?? '#FFFFFF';
         const treeName =
           sanitizeText(args.name, 36) ||
           `${species.charAt(0).toUpperCase()}${species.slice(1)} Tree`;
@@ -1206,6 +1295,11 @@ export async function executeAgentTool(
           treeSpecies: species,
           treeSeed: seed,
           treeSize: size,
+          treeTrunkThickness: trunkThickness,
+          treeBranchCount: branchCount,
+          treeLeafSize: leafSize,
+          treeLeafDensity: leafDensity,
+          treeBark: bark,
           treeWind: wind,
           autoGrounded: true,
         };
@@ -1223,7 +1317,13 @@ export async function executeAgentTool(
             id: newTree.id,
             species,
             seed,
-            size,
+            height: size,
+            trunkThickness,
+            branchCount,
+            leafSize,
+            leafDensity,
+            leafColor: color,
+            bark,
             wind,
             position: newTree.position,
           },

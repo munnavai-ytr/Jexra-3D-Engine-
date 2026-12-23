@@ -1,5 +1,11 @@
 import * as THREE from 'three';
-import type { NatureClusterKind, QualityLevel, SceneObject, TreeSpeciesId } from '@/types/scene';
+import type {
+  NatureClusterKind,
+  QualityLevel,
+  SceneObject,
+  TreeBarkId,
+  TreeSpeciesId,
+} from '@/types/scene';
 import { tagObjectSubtree } from '@/lib/custom-objects';
 
 export interface TreeSpeciesMeta {
@@ -7,9 +13,28 @@ export interface TreeSpeciesMeta {
   label: string;
   presetName: string;
   defaultSize: number;
+  defaultBark: TreeBarkId;
   canopyTint: string;
   trunkTint: string;
 }
+
+export const TREE_BARK_LIST: readonly { id: TreeBarkId; label: string; ezType: string }[] = [
+  { id: 'oak', label: 'Oak', ezType: 'oak' },
+  { id: 'pine', label: 'Pine', ezType: 'pine' },
+  { id: 'birch', label: 'Birch', ezType: 'birch' },
+  { id: 'willow', label: 'Willow', ezType: 'willow' },
+] as const;
+
+export const TREE_LEAF_COLOR_PRESETS: readonly { label: string; hex: string }[] = [
+  { label: 'Natural', hex: '#FFFFFF' },
+  { label: 'Forest', hex: '#4F7D3A' },
+  { label: 'Lush', hex: '#5FA043' },
+  { label: 'Pine', hex: '#2F5D3A' },
+  { label: 'Sage', hex: '#7FA36E' },
+  { label: 'Autumn Gold', hex: '#D99B26' },
+  { label: 'Autumn Red', hex: '#C44B2F' },
+  { label: 'Blossom', hex: '#F29BB2' },
+] as const;
 
 export const TREE_SPECIES_LIST: readonly TreeSpeciesMeta[] = [
   {
@@ -17,6 +42,7 @@ export const TREE_SPECIES_LIST: readonly TreeSpeciesMeta[] = [
     label: 'Oak',
     presetName: 'Oak Medium',
     defaultSize: 3.4,
+    defaultBark: 'oak',
     canopyTint: '#4f7d3a',
     trunkTint: '#6b533b',
   },
@@ -25,6 +51,7 @@ export const TREE_SPECIES_LIST: readonly TreeSpeciesMeta[] = [
     label: 'Pine',
     presetName: 'Pine Medium',
     defaultSize: 4.0,
+    defaultBark: 'pine',
     canopyTint: '#2f5d3a',
     trunkTint: '#5c4632',
   },
@@ -33,6 +60,7 @@ export const TREE_SPECIES_LIST: readonly TreeSpeciesMeta[] = [
     label: 'Ash',
     presetName: 'Ash Medium',
     defaultSize: 3.2,
+    defaultBark: 'oak',
     canopyTint: '#5c8c42',
     trunkTint: '#756654',
   },
@@ -41,6 +69,7 @@ export const TREE_SPECIES_LIST: readonly TreeSpeciesMeta[] = [
     label: 'Aspen',
     presetName: 'Aspen Medium',
     defaultSize: 3.5,
+    defaultBark: 'birch',
     canopyTint: '#7ea644',
     trunkTint: '#c8c4b8',
   },
@@ -49,6 +78,7 @@ export const TREE_SPECIES_LIST: readonly TreeSpeciesMeta[] = [
     label: 'Shrub',
     presetName: 'Bush 2',
     defaultSize: 1.35,
+    defaultBark: 'willow',
     canopyTint: '#437336',
     trunkTint: '#66503a',
   },
@@ -98,69 +128,76 @@ function createRng(seed: number): () => number {
   };
 }
 
-function getTreeBudget(quality: QualityLevel, lodLevel: 0 | 1) {
-  if (quality === 'high') {
-    return lodLevel === 0
-      ? { leafFactor: 0.72, branchSegments: 6, branchSections: 6, maxChildrenFactor: 0.85 }
-      : { leafFactor: 0.34, branchSegments: 4, branchSections: 4, maxChildrenFactor: 0.6 };
-  }
-  if (quality === 'low') {
-    return lodLevel === 0
-      ? { leafFactor: 0.42, branchSegments: 5, branchSections: 4, maxChildrenFactor: 0.68 }
-      : { leafFactor: 0.22, branchSegments: 3, branchSections: 3, maxChildrenFactor: 0.48 };
-  }
-  return lodLevel === 0
-    ? { leafFactor: 0.56, branchSegments: 5, branchSections: 5, maxChildrenFactor: 0.76 }
-    : { leafFactor: 0.28, branchSegments: 4, branchSections: 3, maxChildrenFactor: 0.55 };
-}
-
-function simplifyTreeOptions(
+/**
+ * Configures @dgreenheck/ez-tree options identically across distances so
+ * zooming never changes silhouette, branch count, leaf density, or color.
+ */
+function configureTreeOptions(
   opts: import('@dgreenheck/ez-tree').Tree extends { options: infer O } ? O : Record<string, unknown>,
-  species: TreeSpeciesId,
-  seed: number,
+  item: SceneObject,
+  meta: TreeSpeciesMeta,
   quality: QualityLevel,
-  lodLevel: 0 | 1,
+  radialReduction = 0,
 ) {
-  const budget = getTreeBudget(quality, lodLevel);
-  opts.seed = Math.max(1, Math.floor(Math.abs(seed)) % 99999);
+  const seed = Math.max(1, Math.floor(Math.abs(item.treeSeed ?? 42)) % 99999);
+  const trunkThickness = Math.max(0.4, Math.min(2.2, item.treeTrunkThickness ?? 1.0));
+  const branchCount = Math.max(2, Math.min(10, Math.round(item.treeBranchCount ?? 5)));
+  const leafSize = Math.max(0.4, Math.min(2.2, item.treeLeafSize ?? 1.0));
+  const leafDensity = Math.max(0.2, Math.min(2.0, item.treeLeafDensity ?? 1.0));
+  const barkId = item.treeBark ?? meta.defaultBark;
+  const barkMeta = TREE_BARK_LIST.find((b) => b.id === barkId) ?? TREE_BARK_LIST[0];
+
+  opts.seed = seed;
   opts.trellis.enabled = false;
+  opts.bark.type = barkMeta.ezType;
+  opts.bark.textured = true;
 
-  // Keep silhouettes recognizable while reducing polygon count for mid-range phones
-  const levels = species === 'pine' ? (lodLevel === 0 ? 2 : 1) : Math.min(opts.branch.levels, lodLevel === 0 ? 2 : 1);
-  opts.branch.levels = Math.max(1, levels);
+  // Keep consistent topology (same levels & children!) at all camera distances
+  opts.branch.levels = Math.min(opts.branch.levels, 2);
 
-  opts.branch.segments[0] = Math.min(opts.branch.segments[0], budget.branchSegments);
-  opts.branch.segments[1] = Math.min(opts.branch.segments[1], Math.max(3, budget.branchSegments - 1));
-  opts.branch.segments[2] = Math.min(opts.branch.segments[2], 3);
-  opts.branch.segments[3] = Math.min(opts.branch.segments[3], 3);
+  const baseSegs = quality === 'high' ? 7 : quality === 'low' ? 5 : 6;
+  const seg = Math.max(4, baseSegs - radialReduction);
+  opts.branch.segments[0] = seg;
+  opts.branch.segments[1] = Math.max(4, seg - 1);
+  opts.branch.segments[2] = 3;
+  opts.branch.segments[3] = 3;
 
-  opts.branch.sections[0] = Math.min(opts.branch.sections[0], budget.branchSections + 1);
-  opts.branch.sections[1] = Math.min(opts.branch.sections[1], budget.branchSections);
-  opts.branch.sections[2] = Math.min(opts.branch.sections[2], 3);
-  opts.branch.sections[3] = Math.min(opts.branch.sections[3], 2);
+  const baseSecs = quality === 'high' ? 7 : quality === 'low' ? 5 : 6;
+  const sec = Math.max(4, baseSecs - radialReduction);
+  opts.branch.sections[0] = sec;
+  opts.branch.sections[1] = Math.max(3, sec - 1);
+  opts.branch.sections[2] = 3;
+  opts.branch.sections[3] = 2;
 
-  opts.branch.children[0] = Math.max(
-    2,
-    Math.round(opts.branch.children[0] * budget.maxChildrenFactor),
-  );
-  opts.branch.children[1] = Math.max(
-    2,
-    Math.round(opts.branch.children[1] * budget.maxChildrenFactor),
-  );
-  opts.branch.children[2] = Math.max(
-    1,
-    Math.round(opts.branch.children[2] * budget.maxChildrenFactor),
-  );
+  // Branch count drives main limb count proportionally across preset
+  opts.branch.children[0] = branchCount;
+  opts.branch.children[1] = Math.max(2, Math.round(branchCount * 0.72));
+  opts.branch.children[2] = Math.max(1, Math.round(branchCount * 0.45));
 
-  // Boost card size slightly when lowering count so canopy stays full & lush
-  const sizeBoost = lodLevel === 0 ? 1.15 : 1.38;
+  // Trunk & branch thickness multiplier
+  opts.branch.radius[0] *= trunkThickness;
+  opts.branch.radius[1] *= Math.max(0.55, 0.35 + trunkThickness * 0.65);
+  opts.branch.radius[2] *= Math.max(0.6, 0.45 + trunkThickness * 0.55);
+
+  // Leaf density & leaf card size tuned identically across all LOD distances
+  const qualityLeafBase = quality === 'high' ? 0.85 : quality === 'low' ? 0.62 : 0.74;
   opts.leaves.count = Math.max(
-    species === 'bush' ? 6 : 8,
-    Math.round(opts.leaves.count * budget.leafFactor),
+    meta.id === 'bush' ? 6 : 8,
+    Math.min(60, Math.round(opts.leaves.count * qualityLeafBase * leafDensity)),
   );
-  opts.leaves.size = opts.leaves.size * sizeBoost;
+  opts.leaves.size = opts.leaves.size * 1.12 * leafSize;
   opts.leaves.alphaTest = 0.45;
-  opts.leaves.billboard = lodLevel === 0 ? 'double' : 'single';
+  opts.leaves.billboard = 'double';
+
+  // Apply explicit leaf tint when user chooses a custom color (ignore default ShapeBox blue/white)
+  const hex = (item.color ?? '').trim().toLowerCase();
+  if (hex && hex !== '#ffffff' && hex !== '#2563eb') {
+    try {
+      opts.leaves.tint = new THREE.Color(hex).getHex();
+    } catch {
+      // Keep preset natural leaf tint
+    }
+  }
 }
 
 function normalizeAndGroundTreeObject(obj: THREE.Object3D, targetHeight: number): THREE.Box3 {
@@ -180,42 +217,7 @@ function normalizeAndGroundTreeObject(obj: THREE.Object3D, targetHeight: number)
   return new THREE.Box3().setFromObject(obj);
 }
 
-let cachedImpostorLeafTex: THREE.CanvasTexture | null = null;
 let cachedBushCardTex: THREE.CanvasTexture | null = null;
-
-function getImpostorCanopyTexture(): THREE.CanvasTexture {
-  if (cachedImpostorLeafTex) return cachedImpostorLeafTex;
-  const size = 256;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  const rng = createRng(912);
-  ctx.clearRect(0, 0, size, size);
-
-  for (let i = 0; i < 64; i++) {
-    const angle = rng() * Math.PI * 2;
-    const rad = Math.sqrt(rng()) * size * 0.34;
-    const cx = size * 0.5 + Math.cos(angle) * rad;
-    const cy = size * 0.5 + Math.sin(angle) * rad;
-    const r = 16 + rng() * 24;
-    const shade = 0.72 + rng() * 0.45;
-    const red = Math.min(255, Math.round(135 * shade));
-    const green = Math.min(255, Math.round(182 * shade));
-    const blue = Math.min(255, Math.round(108 * shade));
-    ctx.fillStyle = `rgba(${red},${green},${blue},0.96)`;
-    ctx.beginPath();
-    ctx.ellipse(cx, cy, r, r * (0.65 + rng() * 0.35), rng() * Math.PI, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.userData.isShared = true;
-  tex.needsUpdate = true;
-  cachedImpostorLeafTex = tex;
-  return tex;
-}
 
 function getBushLeafTexture(): THREE.CanvasTexture {
   if (cachedBushCardTex) return cachedBushCardTex;
@@ -249,46 +251,6 @@ function getBushLeafTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-function buildTreeImpostor(meta: TreeSpeciesMeta, targetHeight: number): THREE.Group {
-  const group = new THREE.Group();
-  const isBush = meta.id === 'bush';
-  const trunkH = isBush ? targetHeight * 0.2 : targetHeight * 0.44;
-  const trunkMat = new THREE.MeshStandardMaterial({
-    color: new THREE.Color(meta.trunkTint),
-    roughness: 0.94,
-    metalness: 0.0,
-  });
-  const trunkGeo = new THREE.CylinderGeometry(
-    targetHeight * 0.03,
-    targetHeight * 0.055,
-    trunkH,
-    5,
-  );
-  const trunk = new THREE.Mesh(trunkGeo, trunkMat);
-  trunk.position.y = trunkH * 0.5;
-  group.add(trunk);
-
-  const canopyMat = new THREE.MeshStandardMaterial({
-    color: new THREE.Color(meta.canopyTint),
-    map: getImpostorCanopyTexture(),
-    alphaTest: 0.4,
-    side: THREE.DoubleSide,
-    roughness: 0.88,
-    metalness: 0.0,
-  });
-  const canopySize = isBush ? targetHeight * 1.15 : targetHeight * (meta.id === 'pine' ? 0.68 : 0.78);
-  const cardGeo = new THREE.PlaneGeometry(canopySize, canopySize);
-  const centerY = isBush ? targetHeight * 0.5 : targetHeight * 0.66;
-
-  for (let i = 0; i < 3; i++) {
-    const card = new THREE.Mesh(cardGeo, canopyMat);
-    card.position.y = centerY;
-    card.rotation.y = (i * Math.PI) / 3;
-    group.add(card);
-  }
-  return group;
-}
-
 interface TreeAnimHandle {
   kind: 'ez-tree';
   trees: Array<{ update: (t: number) => void; leavesMesh: THREE.Mesh }>;
@@ -302,8 +264,9 @@ interface NatureSwayHandle {
 }
 
 /**
- * Builds a procedural @dgreenheck/ez-tree wrapped in a THREE.LOD (3 levels)
- * with simplified phone-friendly geometry, real bark & leaf cards, and gentle wind.
+ * Builds a procedural @dgreenheck/ez-tree with real bark & leaf cards and gentle wind.
+ * Uses a single consistent tree topology and leaf set across all camera distances so
+ * zooming never pops, shrinks, recolors, or swaps to a mismatched blob/impostor.
  */
 export async function buildRealisticTreeGroup(
   item: SceneObject,
@@ -311,7 +274,6 @@ export async function buildRealisticTreeGroup(
 ): Promise<{ group: THREE.Group; height: number }> {
   const { Tree } = await loadEzTree();
   const meta = getTreeSpeciesMeta(item.treeSpecies);
-  const seed = item.treeSeed ?? 42;
   const targetHeight = Math.max(0.7, Math.min(item.treeSize ?? meta.defaultSize, 12));
   const windStrength = Math.max(0, Math.min(item.treeWind ?? 0.35, 1.5));
 
@@ -319,21 +281,11 @@ export async function buildRealisticTreeGroup(
   const lod = new THREE.LOD();
   const trees: Array<{ update: (t: number) => void; leavesMesh: THREE.Mesh }> = [];
 
+  // Level 0 (full detail) and Level 1 (far, exact same skeleton/seed/leaves with 1 fewer radial seg)
   for (const lodLevel of [0, 1] as const) {
     const tree = new Tree();
     tree.loadPreset(meta.presetName);
-    simplifyTreeOptions(tree.options, meta.id, seed, quality, lodLevel);
-
-    // Subtle color tint support if user picks a custom green/autumn tone
-    if (item.color && item.color.toLowerCase() !== '#ffffff' && item.color.toLowerCase() !== '#2563eb') {
-      try {
-        const tinted = new THREE.Color(item.color);
-        tree.options.leaves.tint = tinted.getHex();
-      } catch {
-        // Keep preset tint if invalid hex
-      }
-    }
-
+    configureTreeOptions(tree.options, item, meta, quality, lodLevel === 0 ? 0 : 1);
     tree.generate();
     tree.branchesMesh.castShadow = lodLevel === 0;
     tree.branchesMesh.receiveShadow = true;
@@ -343,12 +295,9 @@ export async function buildRealisticTreeGroup(
     const wrap = new THREE.Group();
     wrap.add(tree);
     normalizeAndGroundTreeObject(wrap, targetHeight);
-    lod.addLevel(wrap, lodLevel === 0 ? 0 : 15);
+    lod.addLevel(wrap, lodLevel === 0 ? 0 : 32);
     trees.push(tree);
   }
-
-  const impostor = buildTreeImpostor(meta, targetHeight);
-  lod.addLevel(impostor, 34);
 
   root.add(lod);
   root.userData.natureAnim = {
@@ -359,8 +308,8 @@ export async function buildRealisticTreeGroup(
   root.userData.lod = lod;
   tagObjectSubtree(root, item.id, true);
 
-  // Keep impostor non-shadow-casting for zero cost at far distances
-  impostor.traverse((node) => {
+  // Keep far LOD shadow flag off for mobile efficiency
+  lod.levels[1]?.object.traverse((node) => {
     if ((node as THREE.Mesh).isMesh) {
       node.castShadow = false;
       node.receiveShadow = true;

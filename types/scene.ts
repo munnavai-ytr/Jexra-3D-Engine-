@@ -20,6 +20,8 @@ export type SceneObjectType = PrimitiveShapeType | CustomObjectType;
 
 export type TreeSpeciesId = 'oak' | 'pine' | 'ash' | 'aspen' | 'bush';
 
+export type TreeBarkId = 'oak' | 'pine' | 'birch' | 'willow';
+
 export type NatureClusterKind = 'grassTuft' | 'bush' | 'flowerPatch' | 'rockCluster';
 
 export type MaterialPresetId =
@@ -57,6 +59,8 @@ export interface SceneObject {
   material?: MaterialPresetId;
   name?: string;
   groupId?: string;
+  hidden?: boolean;
+  locked?: boolean;
   // Optional fields for 3D text, logos, and imported GLB models
   text?: string;
   textSize?: number;
@@ -69,6 +73,11 @@ export interface SceneObject {
   treeSpecies?: TreeSpeciesId;
   treeSeed?: number;
   treeSize?: number;
+  treeTrunkThickness?: number;
+  treeBranchCount?: number;
+  treeLeafSize?: number;
+  treeLeafDensity?: number;
+  treeBark?: TreeBarkId;
   treeWind?: number;
   natureKind?: NatureClusterKind;
   natureCount?: number;

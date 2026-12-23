@@ -1,0 +1,566 @@
+'use client';
+
+import { useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  CloudSun,
+  Copy,
+  Eye,
+  EyeOff,
+  Folder,
+  Lock,
+  Moon,
+  Pencil,
+  RotateCcw,
+  Save,
+  Sun,
+  Sunset,
+  Trash2,
+  Unlock,
+  X,
+} from 'lucide-react';
+import {
+  EnvironmentPresetId,
+  QualityLevel,
+  SceneObject,
+  StudioSettings,
+} from '@/types/scene';
+import { exportSceneJson, getObjectDisplayName } from '@/lib/scene-helpers';
+import { ENVIRONMENT_PRESETS } from '@/lib/environment-presets';
+import { QUALITY_LEVELS } from '@/lib/settings';
+import { ShapeIcon } from '@/components/ShapeIcon';
+
+export type SceneSheetTab = 'objects' | 'environment' | 'json';
+
+interface SceneSheetProps {
+  open: boolean;
+  onClose: () => void;
+  objects: SceneObject[];
+  selectedIds: string[];
+  selectedGroupId: string | null;
+  environment: EnvironmentPresetId;
+  settings: StudioSettings;
+  saveStatus: 'idle' | 'saving' | 'saved' | 'error';
+  isDirty: boolean;
+  onSelectGroup: (groupId: string) => void;
+  onSelectSinglePart: (id: string) => void;
+  onRenameObject: (id: string, name: string) => void;
+  onToggleHide: (ids: string[]) => void;
+  onToggleLock: (ids: string[]) => void;
+  onDeleteGroup: (groupId: string) => void;
+  onDeleteObject: (id: string) => void;
+  onChangeEnvironment: (env: EnvironmentPresetId) => void;
+  onChangeSettings: (next: StudioSettings) => void;
+  onResetCamera: () => void;
+  onSave: () => void;
+}
+
+type ListEntry =
+  | { kind: 'group'; groupId: string; members: SceneObject[] }
+  | { kind: 'single'; object: SceneObject };
+
+export function SceneSheet({
+  open,
+  onClose,
+  objects,
+  selectedIds,
+  selectedGroupId,
+  environment,
+  settings,
+  saveStatus,
+  isDirty,
+  onSelectGroup,
+  onSelectSinglePart,
+  onRenameObject,
+  onToggleHide,
+  onToggleLock,
+  onDeleteGroup,
+  onDeleteObject,
+  onChangeEnvironment,
+  onChangeSettings,
+  onResetCamera,
+  onSave,
+}: SceneSheetProps) {
+  const [tab, setTab] = useState<SceneSheetTab>('objects');
+  const [copied, setCopied] = useState(false);
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+
+  const entries = useMemo<ListEntry[]>(() => {
+    const out: ListEntry[] = [];
+    const seenGroups = new Map<string, SceneObject[]>();
+
+    for (const obj of objects) {
+      if (obj.groupId) {
+        let bucket = seenGroups.get(obj.groupId);
+        if (!bucket) {
+          bucket = [];
+          seenGroups.set(obj.groupId, bucket);
+          out.push({ kind: 'group', groupId: obj.groupId, members: bucket });
+        }
+        bucket.push(obj);
+      } else {
+        out.push({ kind: 'single', object: obj });
+      }
+    }
+    return out;
+  }, [objects]);
+
+  const toggleExpand = (groupId: string) => {
+    setExpandedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
+      return next;
+    });
+  };
+
+  const beginRename = (obj: SceneObject) => {
+    setEditingId(obj.id);
+    setRenameDraft(getObjectDisplayName(objects, obj.id));
+  };
+
+  const commitRename = (id: string) => {
+    setEditingId(null);
+    const clean = renameDraft.trim();
+    if (clean) onRenameObject(id, clean);
+  };
+
+  const handleCopyJson = async () => {
+    try {
+      await navigator.clipboard.writeText(exportSceneJson(objects));
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard blocked
+    }
+  };
+
+  const renderObjectRow = (obj: SceneObject, compact = false) => {
+    const isSelected = selectedSet.has(obj.id) && (!compact || !selectedGroupId);
+    const label = getObjectDisplayName(objects, obj.id);
+    const isRenaming = editingId === obj.id;
+    const isHidden = Boolean(obj.hidden);
+    const isLocked = Boolean(obj.locked);
+
+    return (
+      <div className={`flex items-center gap-1 ${isHidden ? 'opacity-60' : ''}`}>
+        {isRenaming ? (
+          <div className="flex flex-1 items-center gap-1.5 py-1 pl-2">
+            <input
+              type="text"
+              autoFocus
+              maxLength={40}
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onBlur={() => commitRename(obj.id)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') commitRename(obj.id);
+                if (e.key === 'Escape') setEditingId(null);
+              }}
+              aria-label={`Rename ${label}`}
+              className="h-9 flex-1 rounded-lg border border-blue-500 bg-white px-2.5 text-sm font-medium text-slate-900 focus:outline-none"
+            />
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => onSelectSinglePart(obj.id)}
+            className={`flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-2.5 text-left transition-colors cursor-pointer ${
+              compact ? 'min-h-[44px]' : 'min-h-[48px]'
+            } ${isSelected ? 'bg-blue-50 text-blue-900' : 'text-slate-900 hover:bg-slate-50'}`}
+          >
+            <span
+              className={`flex shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white ${
+                compact ? 'h-7 w-7' : 'h-8 w-8'
+              }`}
+              style={{
+                color: obj.color === '#F8FAFC' || obj.color === '#FFFFFF' ? '#475569' : obj.color,
+              }}
+            >
+              <ShapeIcon type={obj.type} className={compact ? 'h-3.5 w-3.5' : 'h-4 w-4'} />
+            </span>
+            <span className="min-w-0 flex-1 truncate text-sm font-medium">{label}</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() => beginRename(obj)}
+          aria-label={`Rename ${label}`}
+          title="Rename"
+          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-800 cursor-pointer"
+        >
+          <Pencil className="h-3.5 w-3.5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onToggleHide([obj.id])}
+          aria-label={isHidden ? `Show ${label}` : `Hide ${label}`}
+          title={isHidden ? 'Show' : 'Hide'}
+          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg hover:bg-slate-100 cursor-pointer ${
+            isHidden ? 'text-blue-600' : 'text-slate-400 hover:text-slate-800'
+          }`}
+        >
+          {isHidden ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onToggleLock([obj.id])}
+          aria-label={isLocked ? `Unlock ${label}` : `Lock ${label}`}
+          title={isLocked ? 'Unlock' : 'Lock'}
+          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg hover:bg-slate-100 cursor-pointer ${
+            isLocked ? 'text-blue-600' : 'text-slate-400 hover:text-slate-800'
+          }`}
+        >
+          {isLocked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onDeleteObject(obj.id)}
+          aria-label={`Delete ${label}`}
+          title="Delete"
+          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 cursor-pointer"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    );
+  };
+
+  return (
+    <AnimatePresence>
+      {open && (
+        <motion.section
+          key="scene-sheet"
+          initial={{ y: 28, opacity: 0 }}
+          animate={{ y: 0, opacity: 1 }}
+          exit={{ y: 24, opacity: 0 }}
+          transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+          aria-label="Scene panel"
+          className="fixed inset-x-0 bottom-[64px] z-30 mx-auto flex max-h-[52dvh] w-full max-w-2xl flex-col rounded-t-2xl border border-b-0 border-slate-200 bg-white shadow-xl shadow-slate-900/12 lg:top-16 lg:right-3 lg:bottom-[72px] lg:left-auto lg:max-h-none lg:w-[348px] lg:rounded-2xl lg:border-b"
+        >
+          {/* Header */}
+          <div className="flex items-center justify-between gap-2 border-b border-slate-100 px-4 py-2.5">
+            <h2 className="text-sm font-semibold text-slate-900">
+              Scene <span className="font-normal text-slate-500 tabular-nums">· {objects.length}</span>
+            </h2>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close Scene panel"
+              className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          {/* Segmented Tabs */}
+          <div className="border-b border-slate-100 px-4 py-2">
+            <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1">
+              {(
+                [
+                  { id: 'objects', label: 'Objects' },
+                  { id: 'environment', label: 'Lighting' },
+                  { id: 'json', label: 'JSON' },
+                ] as const
+              ).map((item) => {
+                const active = tab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setTab(item.id)}
+                    className={`h-8 rounded-lg px-2 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-white text-blue-600 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Body */}
+          <div className="flex-1 overflow-y-auto px-3 py-2.5">
+            {tab === 'objects' &&
+              (objects.length === 0 ? (
+                <div className="py-10 text-center">
+                  <p className="text-sm font-medium text-slate-700">No objects yet</p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Tap Add in the bottom bar to place shapes, trees, text, or models.
+                  </p>
+                </div>
+              ) : (
+                <ul className="divide-y divide-slate-100">
+                  {entries.map((entry) => {
+                    if (entry.kind === 'single') {
+                      return (
+                        <li key={entry.object.id} className="py-1">
+                          {renderObjectRow(entry.object, false)}
+                        </li>
+                      );
+                    }
+
+                    const { groupId, members } = entry;
+                    const memberIds = members.map((m) => m.id);
+                    const isExpanded = expandedGroups.has(groupId);
+                    const isGroupSelected = selectedGroupId === groupId;
+                    const groupHidden = members.every((m) => m.hidden);
+                    const groupLocked = members.every((m) => m.locked);
+
+                    return (
+                      <li key={`group:${groupId}`} className="py-1">
+                        <div className={`flex items-center gap-0.5 ${groupHidden ? 'opacity-60' : ''}`}>
+                          <button
+                            type="button"
+                            onClick={() => toggleExpand(groupId)}
+                            aria-label={isExpanded ? `Collapse ${groupId}` : `Expand ${groupId}`}
+                            className="flex h-9 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+                          >
+                            {isExpanded ? (
+                              <ChevronDown className="h-4 w-4" />
+                            ) : (
+                              <ChevronRight className="h-4 w-4" />
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => onSelectGroup(groupId)}
+                            className={`flex min-h-[46px] min-w-0 flex-1 items-center gap-2 rounded-xl px-2 text-left transition-colors cursor-pointer ${
+                              isGroupSelected
+                                ? 'bg-blue-50 text-blue-900'
+                                : 'text-slate-900 hover:bg-slate-50'
+                            }`}
+                          >
+                            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-blue-200 bg-blue-50 text-blue-600">
+                              <Folder className="h-4 w-4" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <span className="block truncate text-sm font-semibold">{groupId}</span>
+                              <span className="text-[11px] text-slate-500 tabular-nums">
+                                {members.length} {members.length === 1 ? 'part' : 'parts'}
+                              </span>
+                            </div>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => onToggleHide(memberIds)}
+                            aria-label={groupHidden ? `Show group ${groupId}` : `Hide group ${groupId}`}
+                            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg hover:bg-slate-100 cursor-pointer ${
+                              groupHidden ? 'text-blue-600' : 'text-slate-400 hover:text-slate-800'
+                            }`}
+                          >
+                            {groupHidden ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => onToggleLock(memberIds)}
+                            aria-label={groupLocked ? `Unlock group ${groupId}` : `Lock group ${groupId}`}
+                            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg hover:bg-slate-100 cursor-pointer ${
+                              groupLocked ? 'text-blue-600' : 'text-slate-400 hover:text-slate-800'
+                            }`}
+                          >
+                            {groupLocked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => onDeleteGroup(groupId)}
+                            aria-label={`Delete group ${groupId}`}
+                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        {isExpanded && (
+                          <ul className="mt-1 space-y-0.5 pl-7">
+                            {members.map((obj) => (
+                              <li key={obj.id}>{renderObjectRow(obj, true)}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              ))}
+
+            {tab === 'environment' && (
+              <div className="space-y-4 px-1 py-1">
+                <div>
+                  <p className="mb-2 text-xs font-semibold text-slate-600">Environment</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {ENVIRONMENT_PRESETS.map((preset) => {
+                      const active = environment === preset.id;
+                      const Icon =
+                        preset.id === 'sunset'
+                          ? Sunset
+                          : preset.id === 'night'
+                            ? Moon
+                            : preset.id === 'studio'
+                              ? CloudSun
+                              : Sun;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => onChangeEnvironment(preset.id)}
+                          className={`flex h-11 items-center gap-2.5 rounded-xl border px-3 text-xs font-semibold transition-colors cursor-pointer ${
+                            active
+                              ? 'border-blue-600 bg-blue-50 text-blue-700'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <Icon className="h-4 w-4 text-blue-600" />
+                          <span>{preset.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <p className="mb-2 text-xs font-semibold text-slate-600">Quality</p>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {QUALITY_LEVELS.map((opt) => {
+                      const active = (settings.quality ?? 'medium') === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            onChangeSettings({
+                              ...settings,
+                              quality: opt.id as QualityLevel,
+                            })
+                          }
+                          className={`h-10 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
+                            active
+                              ? 'border-blue-600 bg-blue-600 text-white'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-1 border-t border-slate-100 pt-3">
+                  {(
+                    [
+                      { key: 'showGrid', label: 'Show grid' },
+                      { key: 'showShadows', label: 'Shadows' },
+                      { key: 'snapToGrid', label: 'Snap to grid' },
+                    ] as const
+                  ).map((item) => {
+                    const checked = Boolean(settings[item.key]);
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() =>
+                          onChangeSettings({ ...settings, [item.key]: !checked })
+                        }
+                        className="flex h-11 w-full items-center justify-between rounded-xl px-2 text-sm text-slate-800 hover:bg-slate-50 cursor-pointer"
+                      >
+                        <span>{item.label}</span>
+                        <span
+                          className={`flex h-6 w-10 items-center rounded-full p-0.5 transition-colors ${
+                            checked ? 'bg-blue-600 justify-end' : 'bg-slate-200 justify-start'
+                          }`}
+                        >
+                          <span className="h-5 w-5 rounded-full bg-white shadow-xs" />
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 border-t border-slate-100 pt-3">
+                  <button
+                    type="button"
+                    onClick={onResetCamera}
+                    className="inline-flex h-11 items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <RotateCcw className="h-4 w-4" />
+                    <span>Reset view</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saveStatus === 'saving'}
+                    onClick={onSave}
+                    className={`inline-flex h-11 items-center justify-center gap-1.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                      saveStatus === 'saved' && !isDirty
+                        ? 'bg-blue-50 text-blue-700'
+                        : 'bg-blue-600 text-white hover:bg-blue-700'
+                    }`}
+                  >
+                    {saveStatus === 'saved' && !isDirty ? (
+                      <Check className="h-4 w-4" />
+                    ) : (
+                      <Save className="h-4 w-4" />
+                    )}
+                    <span>
+                      {saveStatus === 'saving'
+                        ? 'Saving'
+                        : saveStatus === 'saved' && !isDirty
+                          ? 'Saved'
+                          : 'Save'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {tab === 'json' && (
+              <div className="space-y-2.5 px-1 py-1">
+                <div className="flex items-center justify-between gap-3">
+                  <p className="text-xs text-slate-500">Live scene JSON</p>
+                  <button
+                    type="button"
+                    onClick={handleCopyJson}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    {copied ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-blue-600" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        <span>Copy JSON</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <pre className="max-h-[34dvh] overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] leading-relaxed text-slate-800 lg:max-h-[60dvh]">
+                  {exportSceneJson(objects)}
+                </pre>
+              </div>
+            )}
+          </div>
+        </motion.section>
+      )}
+    </AnimatePresence>
+  );
+}

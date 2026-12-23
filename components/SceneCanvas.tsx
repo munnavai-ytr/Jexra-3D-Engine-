@@ -276,12 +276,37 @@ function getBuildSignature(item: SceneObject, quality: QualityLevel): string {
     return `image:${item.assetId ?? ''}`;
   }
   if (item.type === 'tree') {
-    return `tree:${item.treeSpecies ?? 'oak'}:${item.treeSeed ?? 42}:${item.treeSize ?? 3.4}:${item.treeWind ?? 0.35}:${item.color.trim().toLowerCase()}:${quality}`;
+    return `tree:${item.treeSpecies ?? 'oak'}:${item.treeSeed ?? 42}:${item.treeSize ?? 3.4}:${item.treeTrunkThickness ?? 1}:${item.treeBranchCount ?? 5}:${item.treeLeafSize ?? 1}:${item.treeLeafDensity ?? 1}:${item.treeBark ?? 'auto'}:${item.treeWind ?? 0.35}:${item.color.trim().toLowerCase()}:${quality}`;
   }
   if (item.type === 'nature') {
     return `nature:${item.natureKind ?? 'grassTuft'}:${item.natureCount ?? 24}:${item.natureSpread ?? 3.0}:${item.natureSeed ?? 7}:${item.treeWind ?? 0.35}:${item.color.trim().toLowerCase()}:${quality}`;
   }
   return `glb:${item.assetId ?? ''}:${item.autoGrounded ? 'g' : 'c'}`;
+}
+
+function getHiddenOrSuppressedIds(list: SceneObject[]): Set<string> {
+  const hidden = new Set<string>();
+  const trees = list.filter((o) => o.type === 'tree' && !o.hidden);
+  for (const item of list) {
+    if (item.hidden) {
+      hidden.add(item.id);
+      continue;
+    }
+    // Suppress legacy ball-like foliage primitives stacked over a real ez-tree
+    if (item.type === 'foliage' && trees.length > 0) {
+      const overlapsTree = trees.some((tree) => {
+        const dx = item.position[0] - tree.position[0];
+        const dz = item.position[2] - tree.position[2];
+        const h = tree.treeSize ?? 3.4;
+        const horizDist = Math.hypot(dx, dz);
+        return horizDist < Math.max(1.8, h * 0.55) && item.position[1] >= -0.5 && item.position[1] <= h * 1.45;
+      });
+      if (overlapsTree) {
+        hidden.add(item.id);
+      }
+    }
+  }
+  return hidden;
 }
 
 function applyColorToObject(root: THREE.Object3D, hex: string) {
@@ -869,7 +894,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           env === 'night' ? 0.34 : env === 'sunset' ? 0.32 : env === 'studio' ? 0.24 : 0.28;
 
         let usedCount = 0;
+        const hiddenNow = getHiddenOrSuppressedIds(objectsRef.current);
         for (const item of objectsRef.current) {
+          if (hiddenNow.has(item.id)) continue;
           if (item.type === 'plane' || item.material === 'water' || item.material === 'glass') {
             continue;
           }
@@ -1347,9 +1374,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         if (animateModeRef.current || isGizmoDragging) return;
 
         const selectedSet = new Set(selectedIdsRef.current);
+        const hiddenNow = getHiddenOrSuppressedIds(objectsRef.current);
         const buckets = new Map<string, SceneObject[]>();
 
         for (const item of objectsRef.current) {
+          if (hiddenNow.has(item.id)) continue;
           if (!isPrimitiveType(item.type)) continue;
           if (selectedSet.has(item.id)) continue;
           const matPreset: MaterialPresetId = item.material ?? 'matte';
@@ -1417,7 +1446,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         // Toggle visibility on individual objectMap meshes cleanly
         for (const [id, obj] of objectMap.entries()) {
-          obj.visible = !instancedIdSet.has(id);
+          obj.visible = !hiddenNow.has(id) && !instancedIdSet.has(id);
         }
       }
 
@@ -1635,7 +1664,14 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           }
         }
 
-        const ids = selectedIdsRef.current.filter((id) => objectMap.has(id));
+        const hiddenNow = getHiddenOrSuppressedIds(objectsRef.current);
+        const lockedNow = new Set(
+          objectsRef.current.filter((o) => o.locked).map((o) => o.id),
+        );
+        const ids = selectedIdsRef.current.filter(
+          (id) => objectMap.has(id) && !hiddenNow.has(id),
+        );
+        const allLocked = ids.length > 0 && ids.every((id) => lockedNow.has(id));
         const mode = transformModeRef.current;
 
         if (ids.length === 0) {
@@ -1648,7 +1684,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         updateSelectionBounds();
 
-        if (!mode || isPlayingRef.current) {
+        if (!mode || isPlayingRef.current || allLocked) {
           transformControls.detach();
           transformHelper.visible = false;
           requestRender();
@@ -1926,7 +1962,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           const exportRoot = new THREE.Group();
           exportRoot.name = 'ShapeBoxScene';
 
+          const hiddenNow = getHiddenOrSuppressedIds(objectsRef.current);
           for (const [id, obj] of objectMap.entries()) {
+            if (hiddenNow.has(id)) continue;
             const lod = obj.userData?.lod as THREE.LOD | undefined;
             if (lod && lod.levels.length > 0) {
               const highDetail = lod.levels[0].object.clone(true);
@@ -2423,16 +2461,20 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         ];
         const hits = raycaster.intersectObjects(targets, true);
 
+        const lockedNow = new Set(
+          objectsRef.current.filter((o) => o.locked).map((o) => o.id),
+        );
         if (hits.length > 0) {
-          const hit = hits[0];
-          const instIds = hit.object.userData.instanceIds as string[] | undefined;
-          const hitId =
-            instIds && hit.instanceId !== undefined
-              ? instIds[hit.instanceId]
-              : (hit.object.userData.id as string | undefined);
-          if (hitId) {
-            onSelectRef.current(hitId);
-            return;
+          for (const hit of hits) {
+            const instIds = hit.object.userData.instanceIds as string[] | undefined;
+            const hitId =
+              instIds && hit.instanceId !== undefined
+                ? instIds[hit.instanceId]
+                : (hit.object.userData.id as string | undefined);
+            if (hitId && !lockedNow.has(hitId)) {
+              onSelectRef.current(hitId);
+              return;
+            }
           }
         }
         onSelectRef.current(null);

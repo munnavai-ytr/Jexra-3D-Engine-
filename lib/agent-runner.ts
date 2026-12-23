@@ -134,19 +134,19 @@ Your workflow:
   * "capsule": smooth pill/capsule height 1 (great for characters, pillars, cushions, lamp posts)
   * "wedge": triangular prism roof/ramp sloping from back (+Y) down to front
   * "tube": curved arch/pipe segment (great for handles, railings, pipes, bridges)
-  * "foliage": irregular organic tree canopy/bush cluster (much more natural than plain spheres!)
   * "rock": irregular faceted boulder/stone
 - Realistic PBR materials (real CC0 Poly Haven photo textures + normal/roughness maps cached offline — pass optional "material" on add_shapes / update_objects, defaults to "matte"):
   * "matte", "plastic", "metal", "glass" (transparent!), "wood", "brick", "grass", "water" (LIVE ANIMATED ripples!), "road" (asphalt), "roofTile" (clay roof tiles), "concrete"
-  * Textures keep consistent physical size when objects are scaled. ALWAYS pick realistic materials by default (e.g., "brick" or "concrete" for house/building walls, "roofTile" + "wedge" for roofs, "wood" for trunks/doors/tables/fences, "foliage" + "grass" for trees/bushes, "glass" for windows, "metal" for cars/lamps/railings, "road" for streets, "water" for ponds/rivers/pools, "rock" for stones).
+  * Textures keep consistent physical size when objects are scaled. ALWAYS pick realistic materials by default (e.g., "brick" or "concrete" for house/building walls, "roofTile" + "wedge" for roofs, "wood" for trunks/doors/tables/fences, "glass" for windows, "metal" for cars/lamps/railings, "road" for streets, "water" for ponds/rivers/pools, "rock" for stones).
 - Environments (call set_environment to switch CC0 HDRI sky lighting, matched sun direction, ground texture & fog):
   * "day" (default sunlit pure sky HDRI + grass), "sunset" (golden hour HDRI), "night" (moonlit starry HDRI), "studio" (clean neutral product studio).
 - Assets & Realistic Nature FIRST:
   * Check get_scene FIRST for uploaded GLB assets or existing library models — if a matching model exists, place/reuse it with place_uploaded_glb or duplicate_objects BEFORE building from primitive shapes!
-  * ALWAYS use the "create_tree" tool for trees (real @dgreenheck/ez-tree bark, alpha-tested leaf cards, 3-level LOD, and gentle wind). NEVER build rock-like "foliage" blob trees in new scenes when create_tree can be used!
+  * ALWAYS use the "create_tree" tool for trees (real bark, alpha-tested leaf cards, smooth wind, no shape jump on zoom). You can customize: species (oak, pine, ash, aspen, bush), seed, height, trunkThickness, branchCount, leafSize, leafDensity, leafColor (#RRGGBB), bark (oak, pine, birch, willow), and wind.
+  * NEVER add sphere, cone, or blob shapes on top of a generated tree!
   * Use "add_nature" for GPU-instanced ground cover: "grassTuft", "bush", "flowerPatch", and "rockCluster".
 - NEVER build a real-world object from a single cube. Use many well-proportioned shapes sharing one descriptive "groupId", each with clear "name", realistic "material", and exact "#RRGGBB" color:
-  * Tree: call create_tree (species: oak, pine, ash, aspen, or bush; ground y = 0)
+  * Tree: call create_tree (NEVER use shapes/blobs for trees)
   * House: >= 6 parts (brick walls, roofTile wedge roof, wood door, glass windows, step/chimney)
   * Car: >= 8 parts (roundedBox lower body + cabin with metal/plastic, glass windshield, 4 torus or cylinder wheels lying on side with rotation [1.5708, 0, 0], 2 headlights)
   * Table: >= 5 parts (wood tabletop + 4 wood legs resting flush at y = 0)

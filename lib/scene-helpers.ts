@@ -168,6 +168,8 @@ export function cloneSceneObject(obj: SceneObject): SceneObject {
     ...(obj.material !== undefined ? { material: obj.material } : {}),
     ...(obj.name !== undefined ? { name: obj.name } : {}),
     ...(obj.groupId !== undefined ? { groupId: obj.groupId } : {}),
+    ...(obj.hidden !== undefined ? { hidden: obj.hidden } : {}),
+    ...(obj.locked !== undefined ? { locked: obj.locked } : {}),
     ...(obj.text !== undefined ? { text: obj.text } : {}),
     ...(obj.textSize !== undefined ? { textSize: obj.textSize } : {}),
     ...(obj.textDepth !== undefined ? { textDepth: obj.textDepth } : {}),
@@ -178,6 +180,13 @@ export function cloneSceneObject(obj: SceneObject): SceneObject {
     ...(obj.treeSpecies !== undefined ? { treeSpecies: obj.treeSpecies } : {}),
     ...(obj.treeSeed !== undefined ? { treeSeed: obj.treeSeed } : {}),
     ...(obj.treeSize !== undefined ? { treeSize: obj.treeSize } : {}),
+    ...(obj.treeTrunkThickness !== undefined
+      ? { treeTrunkThickness: obj.treeTrunkThickness }
+      : {}),
+    ...(obj.treeBranchCount !== undefined ? { treeBranchCount: obj.treeBranchCount } : {}),
+    ...(obj.treeLeafSize !== undefined ? { treeLeafSize: obj.treeLeafSize } : {}),
+    ...(obj.treeLeafDensity !== undefined ? { treeLeafDensity: obj.treeLeafDensity } : {}),
+    ...(obj.treeBark !== undefined ? { treeBark: obj.treeBark } : {}),
     ...(obj.treeWind !== undefined ? { treeWind: obj.treeWind } : {}),
     ...(obj.natureKind !== undefined ? { natureKind: obj.natureKind } : {}),
     ...(obj.natureCount !== undefined ? { natureCount: obj.natureCount } : {}),
@@ -259,12 +268,19 @@ export function serializeForAi(objects: SceneObject[]) {
     ...(obj.material ? { material: obj.material } : {}),
     ...(obj.name ? { name: obj.name } : {}),
     ...(obj.groupId ? { groupId: obj.groupId } : {}),
+    ...(obj.hidden ? { hidden: true } : {}),
+    ...(obj.locked ? { locked: true } : {}),
     ...(obj.type === 'text' && obj.text ? { text: obj.text } : {}),
     ...(obj.type === 'tree'
       ? {
           treeSpecies: obj.treeSpecies ?? 'oak',
           treeSeed: obj.treeSeed ?? 42,
-          treeSize: obj.treeSize ?? 3.2,
+          treeSize: obj.treeSize ?? 3.4,
+          treeTrunkThickness: obj.treeTrunkThickness ?? 1.0,
+          treeBranchCount: obj.treeBranchCount ?? 5,
+          treeLeafSize: obj.treeLeafSize ?? 1.0,
+          treeLeafDensity: obj.treeLeafDensity ?? 1.0,
+          ...(obj.treeBark ? { treeBark: obj.treeBark } : {}),
           treeWind: obj.treeWind ?? 0.35,
         }
       : {}),
