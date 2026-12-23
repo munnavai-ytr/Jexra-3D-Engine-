@@ -1,6 +1,10 @@
 import {
   EnvironmentPresetId,
+  GroupModifiersMap,
+  MaterialOverride,
   MaterialPresetId,
+  ModifierAxis,
+  ModifierItem,
   NatureClusterKind,
   PrimitiveShapeType,
   SceneObject,
@@ -9,6 +13,25 @@ import {
   Vec3Tuple,
 } from '@/types/scene';
 import { ALLOWED_MATERIALS, isValidMaterial } from '@/lib/pbr-materials';
+import {
+  cloneMaterialOverride,
+  getMaterialSupport,
+  loadSavedMaterials,
+  normalizeMaterialOverride,
+  saveUserMaterial,
+} from '@/lib/materials-library';
+import {
+  bakeModifierOnObjects,
+  cloneGroupModifiers,
+  cloneModifierList,
+  createDefaultModifier,
+  getModifierSupport,
+  moveModifierInList,
+  sanitizeArrayPatch,
+  sanitizeBevelPatch,
+  sanitizeMirrorPatch,
+  updateModifierInList,
+} from '@/lib/modifiers';
 import { ALLOWED_ENVIRONMENTS, isValidEnvironment } from '@/lib/environment-presets';
 import {
   AnimationPresetId,
@@ -25,6 +48,7 @@ import {
   clampDuration,
   clampTime,
   cloneAnimation,
+  computeGroupRestCentroid,
   getRestTransformForTarget,
   isValidEasing,
   pruneAnimationForObjects,
@@ -83,6 +107,9 @@ export interface AgentToolContext {
   selectedId: string | null;
   createdObjectIdsInTask: Set<string>;
   getObjects: () => SceneObject[];
+  getGroupModifiers?: () => GroupModifiersMap;
+  setGroupModifiers?: (next: GroupModifiersMap) => void;
+  onSavedMaterialsChanged?: () => void;
   getAnimation: () => SceneAnimation;
   getEnvironment?: () => EnvironmentPresetId;
   setEnvironment?: (env: EnvironmentPresetId) => void;
@@ -478,6 +505,156 @@ export const AGENT_FUNCTION_DECLARATIONS = [
     },
   },
   {
+    name: 'set_material',
+    description:
+      'Edit full PBR material properties on a single object or group: color (#RRGGBB), preset (matte, plastic, metal, glass, wood, brick, grass, water, road, roofTile, concrete), roughness (0..1), metalness (0..1), opacity (0.05..1), emissive (#RRGGBB glow color), emissiveIntensity (0..3), textureScale (0.2..6), textureRotation (0..360 deg), savedMaterialName (reuse a saved material from My Materials), or resetOverrides: true.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetKind: { type: 'STRING', enum: ['object', 'group'] },
+        targetId: { type: 'STRING' },
+        color: { type: 'STRING' },
+        preset: { type: 'STRING', enum: [...ALLOWED_MATERIALS] },
+        roughness: { type: 'NUMBER' },
+        metalness: { type: 'NUMBER' },
+        opacity: { type: 'NUMBER' },
+        emissive: { type: 'STRING' },
+        emissiveIntensity: { type: 'NUMBER' },
+        textureScale: { type: 'NUMBER' },
+        textureRotation: { type: 'NUMBER' },
+        savedMaterialName: { type: 'STRING' },
+        resetOverrides: { type: 'BOOLEAN' },
+      },
+      required: ['targetKind', 'targetId'],
+    },
+  },
+  {
+    name: 'list_saved_materials',
+    description: 'List all user-saved materials in My Materials so they can be reused.',
+    parameters: { type: 'OBJECT', properties: {} },
+  },
+  {
+    name: 'save_material',
+    description: 'Save a material preset/override to My Materials for reuse across projects.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        name: { type: 'STRING' },
+        fromObjectId: { type: 'STRING', description: 'Optional object id to copy material settings from.' },
+        color: { type: 'STRING' },
+        preset: { type: 'STRING', enum: [...ALLOWED_MATERIALS] },
+        roughness: { type: 'NUMBER' },
+        metalness: { type: 'NUMBER' },
+        opacity: { type: 'NUMBER' },
+        emissive: { type: 'STRING' },
+        emissiveIntensity: { type: 'NUMBER' },
+        textureScale: { type: 'NUMBER' },
+        textureRotation: { type: 'NUMBER' },
+      },
+      required: ['name'],
+    },
+  },
+  {
+    name: 'add_modifier',
+    description:
+      'Add a non-destructive modifier (mirror, array, or bevel) to a single object or an entire group. Mirror supports axis (x/y/z), offset, pivot (local/world). Array supports mode (linear/circular), count (2..12), offset [x,y,z] (linear), radius, angle (15..360), axis (circular). Bevel works on cube, roundedBox, and wedge with radius (0.01..0.42) and segments (1..5).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetKind: { type: 'STRING', enum: ['object', 'group'] },
+        targetId: { type: 'STRING' },
+        type: { type: 'STRING', enum: ['mirror', 'array', 'bevel'] },
+        axis: { type: 'STRING', enum: ['x', 'y', 'z'] },
+        offset: { type: 'NUMBER', description: 'Mirror plane offset in meters.' },
+        pivot: { type: 'STRING', enum: ['local', 'world'] },
+        mode: { type: 'STRING', enum: ['linear', 'circular'] },
+        count: { type: 'NUMBER' },
+        linearOffset: { type: 'ARRAY', items: { type: 'NUMBER' }, minItems: 3, maxItems: 3 },
+        radius: { type: 'NUMBER' },
+        angle: { type: 'NUMBER' },
+        segments: { type: 'NUMBER' },
+      },
+      required: ['targetKind', 'targetId', 'type'],
+    },
+  },
+  {
+    name: 'update_modifier',
+    description: 'Update settings of an existing modifier by modifierId on a single object or group.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetKind: { type: 'STRING', enum: ['object', 'group'] },
+        targetId: { type: 'STRING' },
+        modifierId: { type: 'STRING' },
+        enabled: { type: 'BOOLEAN' },
+        axis: { type: 'STRING', enum: ['x', 'y', 'z'] },
+        offset: { type: 'NUMBER' },
+        pivot: { type: 'STRING', enum: ['local', 'world'] },
+        mode: { type: 'STRING', enum: ['linear', 'circular'] },
+        count: { type: 'NUMBER' },
+        linearOffset: { type: 'ARRAY', items: { type: 'NUMBER' }, minItems: 3, maxItems: 3 },
+        radius: { type: 'NUMBER' },
+        angle: { type: 'NUMBER' },
+        segments: { type: 'NUMBER' },
+      },
+      required: ['targetKind', 'targetId', 'modifierId'],
+    },
+  },
+  {
+    name: 'toggle_modifier',
+    description: 'Enable or disable an existing modifier on a single object or group.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetKind: { type: 'STRING', enum: ['object', 'group'] },
+        targetId: { type: 'STRING' },
+        modifierId: { type: 'STRING' },
+        enabled: { type: 'BOOLEAN' },
+      },
+      required: ['targetKind', 'targetId', 'modifierId'],
+    },
+  },
+  {
+    name: 'reorder_modifier',
+    description: 'Move a modifier up or down in the non-destructive stack.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetKind: { type: 'STRING', enum: ['object', 'group'] },
+        targetId: { type: 'STRING' },
+        modifierId: { type: 'STRING' },
+        direction: { type: 'STRING', enum: ['up', 'down'] },
+      },
+      required: ['targetKind', 'targetId', 'modifierId', 'direction'],
+    },
+  },
+  {
+    name: 'remove_modifier',
+    description: 'Remove a modifier from a single object or group stack.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetKind: { type: 'STRING', enum: ['object', 'group'] },
+        targetId: { type: 'STRING' },
+        modifierId: { type: 'STRING' },
+      },
+      required: ['targetKind', 'targetId', 'modifierId'],
+    },
+  },
+  {
+    name: 'apply_modifier',
+    description: 'Permanently bake a modifier into real scene object copies (one undo step).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetKind: { type: 'STRING', enum: ['object', 'group'] },
+        targetId: { type: 'STRING' },
+        modifierId: { type: 'STRING' },
+      },
+      required: ['targetKind', 'targetId', 'modifierId'],
+    },
+  },
+  {
     name: 'report_missing_tool',
     description:
       'Log a missing app capability to the Wishlist page whenever the user asks for something no tool supports (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a web URL directly, skeletal rigging, or un-uploaded logos/GLB files). Note: animated water surface IS supported via the "water" material preset. Never pretend an unsupported feature was done.',
@@ -611,6 +788,24 @@ export function describeToolCall(name: string, args: Record<string, unknown>): s
       return `Export ${String(args.format ?? '').toUpperCase()}`;
     case 'save_project':
       return 'Save project';
+    case 'set_material':
+      return `Edit material on ${String(args.targetId ?? 'object')}`;
+    case 'list_saved_materials':
+      return 'List saved materials';
+    case 'save_material':
+      return `Save material "${String(args.name ?? 'material').slice(0, 20)}"`;
+    case 'add_modifier':
+      return `Add ${String(args.type ?? 'modifier')} modifier`;
+    case 'update_modifier':
+      return 'Update modifier settings';
+    case 'toggle_modifier':
+      return 'Toggle modifier';
+    case 'reorder_modifier':
+      return `Move modifier ${String(args.direction ?? 'up')}`;
+    case 'remove_modifier':
+      return 'Remove modifier';
+    case 'apply_modifier':
+      return 'Apply modifier permanently';
     case 'report_missing_tool':
       return `Save to Wishlist: ${String(args.capability ?? 'feature').slice(0, 28)}`;
     default:
@@ -646,6 +841,7 @@ export async function executeAgentTool(
             environment: ctx.getEnvironment?.() ?? 'day',
             objectCount: objects.length,
             objects: serializeForAi(objects),
+            groupModifiers: ctx.getGroupModifiers?.() ?? {},
             groups: Array.from(new Set(objects.map((o) => o.groupId).filter(Boolean))),
             uploadedAssets: assets.map((a) => ({
               assetId: a.id,
@@ -1810,6 +2006,418 @@ export async function executeAgentTool(
           toolName: name,
           label,
           response: saved ? { saved: true } : { error: 'Could not save to browser storage.' },
+        };
+      }
+
+      case 'set_material': {
+        const targetKind = args.targetKind === 'group' ? 'group' : 'object';
+        const targetId = sanitizeText(args.targetId, 60);
+        if (!targetId) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: 'targetId is required.' },
+          };
+        }
+        const current = ctx.getObjects();
+        const targets =
+          targetKind === 'group'
+            ? current.filter((o) => o.groupId === targetId)
+            : current.filter((o) => o.id === targetId);
+        if (targets.length === 0) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: `Target ${targetKind} "${targetId}" not found.` },
+          };
+        }
+        const support = getMaterialSupport(targets);
+        if (!support.canColor && !support.canOverride) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: support.reason ?? 'Material cannot be edited on this target.' },
+          };
+        }
+
+        const savedName = sanitizeText(args.savedMaterialName, 40);
+        const matchedSaved = savedName
+          ? loadSavedMaterials().find(
+              (m) => m.name.toLowerCase() === savedName.toLowerCase(),
+            )
+          : undefined;
+        if (savedName && !matchedSaved) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: `Saved material "${savedName}" not found. Call list_saved_materials first.` },
+          };
+        }
+
+        const colorPatch = args.color !== undefined ? normalizeColor(args.color) : null;
+        const presetPatch = isValidMaterial(args.preset) ? (args.preset as MaterialPresetId) : undefined;
+        const ovPatch: Partial<MaterialOverride> = {};
+        if (typeof args.roughness === 'number') ovPatch.roughness = args.roughness;
+        if (typeof args.metalness === 'number') ovPatch.metalness = args.metalness;
+        if (typeof args.opacity === 'number') ovPatch.opacity = args.opacity;
+        if (typeof args.emissive === 'string') {
+          const em = normalizeColor(args.emissive);
+          if (em) ovPatch.emissive = em;
+        }
+        if (typeof args.emissiveIntensity === 'number') {
+          ovPatch.emissiveIntensity = args.emissiveIntensity;
+        }
+        if (typeof args.textureScale === 'number') ovPatch.textureScale = args.textureScale;
+        if (typeof args.textureRotation === 'number') ovPatch.textureRotation = args.textureRotation;
+
+        const targetIds = new Set(targets.map((t) => t.id));
+        const resetOverrides = args.resetOverrides === true;
+
+        const nextObjects = cloneSceneObjects(current).map((obj) => {
+          if (!targetIds.has(obj.id)) return obj;
+          if (matchedSaved) {
+            if (isPrimitiveType(obj.type)) {
+              return {
+                ...obj,
+                color: matchedSaved.color,
+                material: matchedSaved.preset,
+                materialOverride: cloneMaterialOverride(matchedSaved.override),
+              };
+            }
+            if (obj.type === 'svg' || obj.type === 'text') {
+              return {
+                ...obj,
+                color: matchedSaved.color,
+                materialOverride: cloneMaterialOverride(matchedSaved.override),
+              };
+            }
+            return obj;
+          }
+
+          const updated: SceneObject = { ...obj };
+          if (colorPatch && obj.type !== 'glb' && obj.type !== 'image') {
+            updated.color = colorPatch;
+          }
+          if (presetPatch && isPrimitiveType(obj.type)) {
+            updated.material = presetPatch;
+          }
+          if (resetOverrides) {
+            delete updated.materialOverride;
+          } else if (Object.keys(ovPatch).length > 0 && (isPrimitiveType(obj.type) || obj.type === 'svg' || obj.type === 'text')) {
+            updated.materialOverride = normalizeMaterialOverride({
+              ...(obj.materialOverride ?? {}),
+              ...ovPatch,
+            });
+          }
+          return updated;
+        });
+
+        ctx.applyObjectsAndAnimation(nextObjects);
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: {
+            updatedCount: targets.length,
+            targetKind,
+            targetId,
+          },
+        };
+      }
+
+      case 'list_saved_materials': {
+        const list = loadSavedMaterials().map((m) => ({
+          id: m.id,
+          name: m.name,
+          color: m.color,
+          preset: m.preset,
+          override: m.override,
+        }));
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          response: { count: list.length, materials: list },
+        };
+      }
+
+      case 'save_material': {
+        const matName = sanitizeText(args.name, 32);
+        if (!matName) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: 'name is required.' },
+          };
+        }
+        const fromId = sanitizeText(args.fromObjectId, 60);
+        const src = fromId ? ctx.getObjects().find((o) => o.id === fromId) : undefined;
+        const color = normalizeColor(args.color) ?? src?.color ?? '#2563EB';
+        const preset: MaterialPresetId = isValidMaterial(args.preset)
+          ? (args.preset as MaterialPresetId)
+          : src?.material ?? 'matte';
+        const ov: MaterialOverride = { ...(src?.materialOverride ?? {}) };
+        if (typeof args.roughness === 'number') ov.roughness = args.roughness;
+        if (typeof args.metalness === 'number') ov.metalness = args.metalness;
+        if (typeof args.opacity === 'number') ov.opacity = args.opacity;
+        if (typeof args.emissive === 'string') {
+          const em = normalizeColor(args.emissive);
+          if (em) ov.emissive = em;
+        }
+        if (typeof args.emissiveIntensity === 'number') ov.emissiveIntensity = args.emissiveIntensity;
+        if (typeof args.textureScale === 'number') ov.textureScale = args.textureScale;
+        if (typeof args.textureRotation === 'number') ov.textureRotation = args.textureRotation;
+
+        saveUserMaterial({
+          name: matName,
+          color,
+          preset,
+          override: normalizeMaterialOverride(ov),
+        });
+        ctx.onSavedMaterialsChanged?.();
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          response: { saved: true, name: matName, preset, color },
+        };
+      }
+
+      case 'add_modifier': {
+        const targetKind = args.targetKind === 'group' ? 'group' : 'object';
+        const targetId = sanitizeText(args.targetId, 60);
+        const modType = args.type;
+        if (!targetId || (modType !== 'mirror' && modType !== 'array' && modType !== 'bevel')) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: 'targetId and valid type (mirror, array, bevel) are required.' },
+          };
+        }
+        const current = ctx.getObjects();
+        const targets =
+          targetKind === 'group'
+            ? current.filter((o) => o.groupId === targetId)
+            : current.filter((o) => o.id === targetId);
+        if (targets.length === 0) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: `Target ${targetKind} "${targetId}" not found.` },
+          };
+        }
+        const support = getModifierSupport(modType, targets);
+        if (!support.supported) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: support.reason ?? `${modType} is not supported on this target.` },
+          };
+        }
+
+        const axis: ModifierAxis =
+          args.axis === 'x' || args.axis === 'y' || args.axis === 'z' ? args.axis : 'x';
+        let mod: ModifierItem = createDefaultModifier(modType, axis);
+        if (mod.type === 'mirror') {
+          mod = sanitizeMirrorPatch(mod, {
+            axis,
+            ...(typeof args.offset === 'number' ? { offset: args.offset } : {}),
+            ...(args.pivot === 'local' || args.pivot === 'world' ? { pivot: args.pivot } : {}),
+          });
+        } else if (mod.type === 'array') {
+          mod = sanitizeArrayPatch(mod, {
+            ...(args.mode === 'linear' || args.mode === 'circular' ? { mode: args.mode } : {}),
+            ...(typeof args.count === 'number' ? { count: args.count } : {}),
+            ...(Array.isArray(args.linearOffset) && args.linearOffset.length === 3
+              ? { offset: args.linearOffset as Vec3Tuple }
+              : {}),
+            ...(typeof args.radius === 'number' ? { radius: args.radius } : {}),
+            ...(typeof args.angle === 'number' ? { angle: args.angle } : {}),
+            ...(args.axis === 'x' || args.axis === 'y' || args.axis === 'z' ? { axis: args.axis } : {}),
+          });
+        } else if (mod.type === 'bevel') {
+          mod = sanitizeBevelPatch(mod, {
+            ...(typeof args.radius === 'number' ? { radius: args.radius } : {}),
+            ...(typeof args.segments === 'number' ? { segments: args.segments } : {}),
+          });
+        }
+
+        if (targetKind === 'group' && ctx.setGroupModifiers && ctx.getGroupModifiers) {
+          const nextMap = cloneGroupModifiers(ctx.getGroupModifiers());
+          nextMap[targetId] = [...(nextMap[targetId] ?? []), mod];
+          ctx.setGroupModifiers(nextMap);
+        } else {
+          const nextObjects = cloneSceneObjects(current).map((obj) =>
+            obj.id === targets[0].id
+              ? { ...obj, modifiers: cloneModifierList([...(obj.modifiers ?? []), mod]) }
+              : obj,
+          );
+          ctx.applyObjectsAndAnimation(nextObjects);
+        }
+
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: { addedModifier: mod, targetKind, targetId },
+        };
+      }
+
+      case 'update_modifier':
+      case 'toggle_modifier':
+      case 'reorder_modifier':
+      case 'remove_modifier':
+      case 'apply_modifier': {
+        const targetKind = args.targetKind === 'group' ? 'group' : 'object';
+        const targetId = sanitizeText(args.targetId, 60);
+        const modId = sanitizeText(args.modifierId, 60);
+        if (!targetId || !modId) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: 'targetId and modifierId are required.' },
+          };
+        }
+        const current = ctx.getObjects();
+        const isGroup = targetKind === 'group' && Boolean(ctx.getGroupModifiers && ctx.setGroupModifiers);
+        const targets = isGroup
+          ? current.filter((o) => o.groupId === targetId)
+          : current.filter((o) => o.id === targetId);
+        if (targets.length === 0) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: `Target ${targetKind} "${targetId}" not found.` },
+          };
+        }
+        const currentList: ModifierItem[] = isGroup
+          ? ctx.getGroupModifiers?.()[targetId] ?? []
+          : targets[0].modifiers ?? [];
+        const existingMod = currentList.find((m) => m.id === modId);
+        if (!existingMod) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: `Modifier "${modId}" not found on ${targetKind} "${targetId}".` },
+          };
+        }
+
+        if (name === 'apply_modifier') {
+          if (!existingMod.enabled) {
+            return {
+              ok: false,
+              toolName: name,
+              label,
+              response: { error: 'Enable the modifier before applying it permanently.' },
+            };
+          }
+          const anchor = computeGroupRestCentroid(targets);
+          const { nextObjects, createdIds } = bakeModifierOnObjects(
+            cloneSceneObjects(current),
+            targets,
+            existingMod,
+            anchor,
+            isGroup,
+            isGroup ? targetId : undefined,
+          );
+          for (const cid of createdIds) ctx.createdObjectIdsInTask.add(cid);
+          if (isGroup && ctx.getGroupModifiers && ctx.setGroupModifiers) {
+            const nextMap = cloneGroupModifiers(ctx.getGroupModifiers());
+            const rem = (nextMap[targetId] ?? []).filter((m) => m.id !== modId);
+            if (rem.length > 0) nextMap[targetId] = rem;
+            else delete nextMap[targetId];
+            ctx.setGroupModifiers(nextMap);
+            ctx.applyObjectsAndAnimation(nextObjects);
+          } else {
+            const cleaned = nextObjects.map((o) =>
+              o.id === targets[0].id
+                ? { ...o, modifiers: cloneModifierList((o.modifiers ?? []).filter((m) => m.id !== modId)) }
+                : o,
+            );
+            ctx.applyObjectsAndAnimation(cleaned);
+          }
+          return {
+            ok: true,
+            toolName: name,
+            label,
+            mutated: true,
+            response: { applied: existingMod.type, createdCount: createdIds.length, createdIds },
+          };
+        }
+
+        let nextList: ModifierItem[] = currentList;
+        if (name === 'remove_modifier') {
+          nextList = currentList.filter((m) => m.id !== modId);
+        } else if (name === 'reorder_modifier') {
+          const dir = args.direction === 'down' ? 1 : -1;
+          nextList = moveModifierInList(currentList, modId, dir);
+        } else if (name === 'toggle_modifier') {
+          const nextEnabled =
+            typeof args.enabled === 'boolean' ? args.enabled : !existingMod.enabled;
+          nextList = updateModifierInList(currentList, modId, (m) => ({ ...m, enabled: nextEnabled }));
+        } else {
+          nextList = updateModifierInList(currentList, modId, (m) => {
+            if (m.type === 'mirror') {
+              return sanitizeMirrorPatch(m, {
+                ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
+                ...(args.axis === 'x' || args.axis === 'y' || args.axis === 'z' ? { axis: args.axis } : {}),
+                ...(typeof args.offset === 'number' ? { offset: args.offset } : {}),
+                ...(args.pivot === 'local' || args.pivot === 'world' ? { pivot: args.pivot } : {}),
+              });
+            }
+            if (m.type === 'array') {
+              return sanitizeArrayPatch(m, {
+                ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
+                ...(args.mode === 'linear' || args.mode === 'circular' ? { mode: args.mode } : {}),
+                ...(typeof args.count === 'number' ? { count: args.count } : {}),
+                ...(Array.isArray(args.linearOffset) && args.linearOffset.length === 3
+                  ? { offset: args.linearOffset as Vec3Tuple }
+                  : {}),
+                ...(typeof args.radius === 'number' ? { radius: args.radius } : {}),
+                ...(typeof args.angle === 'number' ? { angle: args.angle } : {}),
+                ...(args.axis === 'x' || args.axis === 'y' || args.axis === 'z' ? { axis: args.axis } : {}),
+              });
+            }
+            return sanitizeBevelPatch(m, {
+              ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
+              ...(typeof args.radius === 'number' ? { radius: args.radius } : {}),
+              ...(typeof args.segments === 'number' ? { segments: args.segments } : {}),
+            });
+          });
+        }
+
+        if (isGroup && ctx.getGroupModifiers && ctx.setGroupModifiers) {
+          const nextMap = cloneGroupModifiers(ctx.getGroupModifiers());
+          if (nextList.length > 0) nextMap[targetId] = nextList;
+          else delete nextMap[targetId];
+          ctx.setGroupModifiers(nextMap);
+        } else {
+          const nextObjects = cloneSceneObjects(current).map((obj) =>
+            obj.id === targets[0].id
+              ? { ...obj, modifiers: cloneModifierList(nextList) }
+              : obj,
+          );
+          ctx.applyObjectsAndAnimation(nextObjects);
+        }
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: { ok: true, modifierCount: nextList.length, targetKind, targetId },
         };
       }
 

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import {
+  MaterialOverride,
   MaterialPresetId,
   PrimitiveShapeType,
   QualityLevel,
@@ -7,6 +8,7 @@ import {
 } from '@/types/scene';
 
 import { CC0TextureKey, CC0TextureMaps, materialPresetToCC0Key } from '@/lib/cc0-assets';
+import { serializeMaterialOverrideKey } from '@/lib/materials-library';
 
 export interface MaterialOption {
   id: MaterialPresetId;
@@ -89,9 +91,15 @@ export interface MaterialLibrary {
     colorHex: string,
     side: THREE.Side,
     quality: QualityLevel,
-    opts?: { grassPatchBlend?: boolean; configurePatchBlend?: (mat: THREE.MeshStandardMaterial) => void },
+    opts?: {
+      grassPatchBlend?: boolean;
+      configurePatchBlend?: (mat: THREE.MeshStandardMaterial) => void;
+      override?: MaterialOverride;
+    },
   ) => THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial;
   applyExternalTextureSet: (key: CC0TextureKey, maps: CC0TextureMaps) => void;
+  setCustomTextureImage: (assetId: string, image: HTMLImageElement) => void;
+  hasCustomTexture: (assetId: string) => boolean;
   getWaterTextures: () => THREE.CanvasTexture[];
   updateWater: (timeSeconds: number) => void;
   getGroundTexture: (kind: 'grass' | 'concrete' | 'earth') => TexturePair;
@@ -574,6 +582,8 @@ export function createMaterialLibrary(
   const texSize = quality === 'low' ? 256 : 512;
   const cache = new Map<string, TexturePair>();
   const extMaps = externalTextureCache ?? new Map<CC0TextureKey, CC0TextureMaps>();
+  const customTextures = new Map<string, THREE.Texture>();
+  const ownedOverrideTextures: THREE.Texture[] = [];
   const sharedMaterials = new Map<string, THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial>();
   const waterTexRefs: THREE.CanvasTexture[] = [];
 
@@ -839,15 +849,107 @@ export function createMaterialLibrary(
     return mat;
   };
 
+  const cloneTextureWithTransform = (
+    src: THREE.Texture,
+    scale: number,
+    rotRad: number,
+    isColor: boolean,
+  ): THREE.Texture => {
+    const tex = src.clone();
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.center.set(0.5, 0.5);
+    tex.rotation = rotRad;
+    tex.repeat.set(scale, scale);
+    tex.anisotropy = Math.min(8, Math.max(1, anisotropy));
+    tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    tex.needsUpdate = true;
+    ownedOverrideTextures.push(tex);
+    return tex;
+  };
+
+  const applyOverrideToMaterial = (
+    mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial,
+    preset: MaterialPresetId,
+    ov: MaterialOverride | undefined,
+  ) => {
+    if (!ov) return;
+
+    if (typeof ov.roughness === 'number') {
+      mat.roughness = ov.roughness;
+      // When user explicitly overrides roughness, disable roughnessMap so the slider range 0..1 responds accurately
+      if (mat.roughnessMap) {
+        mat.roughnessMap = null;
+      }
+    }
+    if (typeof ov.metalness === 'number') {
+      mat.metalness = ov.metalness;
+    }
+    if (typeof ov.opacity === 'number') {
+      const clamped = Math.max(0.05, Math.min(1, ov.opacity));
+      mat.opacity = clamped;
+      const isTransparent = clamped < 0.99 || preset === 'glass' || preset === 'water';
+      mat.transparent = isTransparent;
+      mat.depthWrite = !isTransparent;
+    }
+    if (ov.emissive !== undefined || typeof ov.emissiveIntensity === 'number') {
+      const intensity = typeof ov.emissiveIntensity === 'number' ? ov.emissiveIntensity : 0;
+      if (intensity > 0.001) {
+        mat.emissive.set(ov.emissive ?? mat.color.getStyle());
+        mat.emissiveIntensity = intensity;
+      } else {
+        mat.emissive.setHex(0x000000);
+        mat.emissiveIntensity = 0;
+      }
+    }
+
+    const uvScale = typeof ov.textureScale === 'number' && ov.textureScale > 0 ? ov.textureScale : 1;
+    const uvRotRad = typeof ov.textureRotation === 'number' ? (ov.textureRotation * Math.PI) / 180 : 0;
+    const hasUvTransform = Math.abs(uvScale - 1) > 0.001 || Math.abs(uvRotRad) > 0.001;
+
+    if (ov.textureAssetId) {
+      const customTex = customTextures.get(ov.textureAssetId);
+      if (customTex) {
+        mat.map = hasUvTransform
+          ? cloneTextureWithTransform(customTex, uvScale, uvRotRad, true)
+          : customTex;
+        mat.bumpMap = null;
+        mat.normalMap = null;
+      }
+    } else if (hasUvTransform) {
+      if (mat.map) {
+        mat.map = cloneTextureWithTransform(mat.map, uvScale, uvRotRad, true);
+      }
+      if (mat.normalMap) {
+        mat.normalMap = cloneTextureWithTransform(mat.normalMap, uvScale, uvRotRad, false);
+      }
+      if (mat.bumpMap) {
+        mat.bumpMap = cloneTextureWithTransform(mat.bumpMap, uvScale, uvRotRad, false);
+      }
+      if (mat.roughnessMap) {
+        mat.roughnessMap = cloneTextureWithTransform(mat.roughnessMap, uvScale, uvRotRad, false);
+      }
+    }
+
+    mat.needsUpdate = true;
+  };
+
   return {
     createMaterial(preset, colorHex, side, activeQuality, opts) {
       const normalizedHex = colorHex.trim().toLowerCase();
       const patchKey = opts?.grassPatchBlend ? 'p' : 's';
-      const key = `${preset}|${normalizedHex}|${side}|${activeQuality}|${patchKey}`;
+      const ov = opts?.override;
+      const ovKey = serializeMaterialOverrideKey(ov);
+      const customReady = ov?.textureAssetId ? (customTextures.has(ov.textureAssetId) ? '1' : '0') : '';
+      const key = `${preset}|${normalizedHex}|${side}|${activeQuality}|${patchKey}|${ovKey}|${customReady}`;
       const existing = sharedMaterials.get(key);
       if (existing) return existing;
 
       const mat = buildMaterial(preset, colorHex, side, activeQuality);
+      if (ov) {
+        applyOverrideToMaterial(mat, preset, ov);
+        mat.userData.override = ov;
+      }
       if (opts?.grassPatchBlend && opts.configurePatchBlend) {
         opts.configurePatchBlend(mat);
       }
@@ -861,9 +963,30 @@ export function createMaterialLibrary(
         const preset = mat.userData.preset as MaterialPresetId | undefined;
         if (!preset) continue;
         if (materialPresetToCC0Key(preset) === key) {
+          const ov = mat.userData.override as MaterialOverride | undefined;
+          // Don't overwrite a user's custom uploaded texture image
+          if (ov?.textureAssetId && customTextures.has(ov.textureAssetId)) continue;
           applyMapsToMaterial(mat, preset, maps);
+          if (ov) applyOverrideToMaterial(mat, preset, ov);
         }
       }
+    },
+
+    setCustomTextureImage(assetId, image) {
+      const existing = customTextures.get(assetId);
+      if (existing) existing.dispose();
+      const tex = new THREE.Texture(image);
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.center.set(0.5, 0.5);
+      tex.anisotropy = Math.min(8, Math.max(1, anisotropy));
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.needsUpdate = true;
+      customTextures.set(assetId, tex);
+    },
+
+    hasCustomTexture(assetId) {
+      return customTextures.has(assetId);
     },
 
     getWaterTextures() {
@@ -914,6 +1037,14 @@ export function createMaterialLibrary(
         pair.roughnessMap?.dispose();
       }
       cache.clear();
+      for (const tex of ownedOverrideTextures) {
+        tex.dispose();
+      }
+      ownedOverrideTextures.length = 0;
+      for (const tex of customTextures.values()) {
+        tex.dispose();
+      }
+      customTextures.clear();
     },
   };
 }

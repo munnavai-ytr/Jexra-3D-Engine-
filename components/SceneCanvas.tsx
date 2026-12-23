@@ -12,7 +12,10 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import {
   EnvironmentPresetId,
+  GroupModifiersMap,
+  MaterialOverride,
   MaterialPresetId,
+  ModifierItem,
   PrimitiveShapeType,
   QualityLevel,
   SceneObject,
@@ -37,6 +40,16 @@ import {
   createMaterialLibrary,
   getMaterialTileSize,
 } from '@/lib/pbr-materials';
+import {
+  loadCustomTextureImage,
+  serializeMaterialOverrideKey,
+} from '@/lib/materials-library';
+import {
+  createBeveledGeometry,
+  evaluateModifierInstances,
+  getActiveBevelModifier,
+  serializeModifiersSignature,
+} from '@/lib/modifiers';
 import { createProceduralGeometry } from '@/lib/procedural-shapes';
 import {
   createGradientSkyTexture,
@@ -99,6 +112,7 @@ export interface SceneCanvasHandle {
 
 interface SceneCanvasProps {
   objects: SceneObject[];
+  groupModifiers?: GroupModifiersMap;
   selectedIds: string[];
   transformMode: TransformMode | null;
   settings: StudioSettings;
@@ -210,14 +224,29 @@ const AO_COMPOSITE_SHADER = {
   `,
 };
 
+function getCombinedModifiersForItem(
+  item: SceneObject,
+  groupModifiers?: GroupModifiersMap,
+): ModifierItem[] | undefined {
+  const gMods = item.groupId && groupModifiers ? groupModifiers[item.groupId] : undefined;
+  if (!item.modifiers?.length && !gMods?.length) return undefined;
+  return [...(item.modifiers ?? []), ...(gMods ?? [])];
+}
+
 function createPrimitiveMesh(
   item: SceneObject,
   matLib: MaterialLibrary,
   quality: QualityLevel,
+  groupModifiers?: GroupModifiersMap,
 ): THREE.Mesh {
   const matPreset: MaterialPresetId = item.material ?? 'matte';
-  const geo = createProceduralGeometry(item.type as PrimitiveShapeType, quality);
-  if (TEXTURED_MATERIALS.has(matPreset)) {
+  const ov = item.materialOverride;
+  const activeBevel = getActiveBevelModifier(getCombinedModifiersForItem(item, groupModifiers));
+  const geo =
+    activeBevel && (item.type === 'cube' || item.type === 'roundedBox' || item.type === 'wedge')
+      ? createBeveledGeometry(item.type, activeBevel, quality)
+      : createProceduralGeometry(item.type as PrimitiveShapeType, quality);
+  if (TEXTURED_MATERIALS.has(matPreset) || Boolean(ov?.textureAssetId)) {
     applyConsistentWorldUvs(
       geo,
       item.type as PrimitiveShapeType,
@@ -225,8 +254,9 @@ function createPrimitiveMesh(
       getMaterialTileSize(matPreset),
     );
   }
+  const hasOpacityOverride = typeof ov?.opacity === 'number' && ov.opacity < 0.99;
   const side =
-    item.type === 'plane' || matPreset === 'water' || matPreset === 'glass'
+    item.type === 'plane' || matPreset === 'water' || matPreset === 'glass' || hasOpacityOverride
       ? THREE.DoubleSide
       : THREE.FrontSide;
   const isLargeGrassPatch =
@@ -236,15 +266,19 @@ function createPrimitiveMesh(
   const mat = matLib.createMaterial(matPreset, item.color, side, quality, {
     grassPatchBlend: isLargeGrassPatch,
     configurePatchBlend: applyGrassPatchBlend,
+    override: ov,
   });
 
   const mesh = new THREE.Mesh(geo, mat);
   mesh.userData.colorable = true;
   mesh.userData.matPreset = matPreset;
-  mesh.userData.isTransparent = matPreset === 'glass' || matPreset === 'water' || isLargeGrassPatch;
+  const isTransparent =
+    matPreset === 'glass' || matPreset === 'water' || isLargeGrassPatch || hasOpacityOverride;
+  mesh.userData.isTransparent = isTransparent;
 
-  // Explicit renderOrder guarantees glass & water always sort cleanly over frames/solids
+  // Explicit renderOrder guarantees glass, water & translucent overrides sort cleanly over solids
   if (matPreset === 'glass') mesh.renderOrder = 20;
+  else if (hasOpacityOverride) mesh.renderOrder = 18;
   else if (matPreset === 'water') mesh.renderOrder = 10;
   else if (isLargeGrassPatch) mesh.renderOrder = 1;
   else if (item.type === 'plane' && matPreset === 'road') mesh.renderOrder = 2;
@@ -252,18 +286,30 @@ function createPrimitiveMesh(
   else mesh.renderOrder = 0;
 
   const castsShadow =
-    item.type !== 'plane' && matPreset !== 'glass' && matPreset !== 'water';
+    item.type !== 'plane' &&
+    matPreset !== 'glass' &&
+    matPreset !== 'water' &&
+    (ov?.opacity ?? 1) >= 0.55;
   tagObjectSubtree(mesh, item.id, castsShadow);
   return mesh;
 }
 
-function getBuildSignature(item: SceneObject, quality: QualityLevel): string {
+function getBuildSignature(
+  item: SceneObject,
+  quality: QualityLevel,
+  groupModifiers?: GroupModifiersMap,
+  customTexLoaded?: boolean,
+): string {
   if (isPrimitiveType(item.type)) {
     const matPreset: MaterialPresetId = item.material ?? 'matte';
-    const scaleKey = TEXTURED_MATERIALS.has(matPreset)
-      ? `${Math.round(item.scale[0] * 10)}_${Math.round(item.scale[1] * 10)}_${Math.round(item.scale[2] * 10)}`
-      : '';
-    return `prim:${item.type}:${matPreset}:${item.color.trim().toLowerCase()}:${quality}:${scaleKey}`;
+    const ovKey = serializeMaterialOverrideKey(item.materialOverride);
+    const bevel = getActiveBevelModifier(getCombinedModifiersForItem(item, groupModifiers));
+    const bevelKey = bevel ? `b:${bevel.radius}:${bevel.segments}` : '';
+    const scaleKey =
+      TEXTURED_MATERIALS.has(matPreset) || item.materialOverride?.textureAssetId
+        ? `${Math.round(item.scale[0] * 10)}_${Math.round(item.scale[1] * 10)}_${Math.round(item.scale[2] * 10)}`
+        : '';
+    return `prim:${item.type}:${matPreset}:${item.color.trim().toLowerCase()}:${quality}:${scaleKey}:${ovKey}:${customTexLoaded ? '1' : '0'}:${bevelKey}`;
   }
   if (item.type === 'text') {
     const bangla = Boolean(item.isBangla || (item.text && hasBanglaText(item.text)));
@@ -310,15 +356,39 @@ function getHiddenOrSuppressedIds(list: SceneObject[]): Set<string> {
   return hidden;
 }
 
-function applyColorToObject(root: THREE.Object3D, hex: string) {
+function applyColorAndOverrideToObject(
+  root: THREE.Object3D,
+  hex: string,
+  ov?: MaterialOverride,
+) {
   const desired = new THREE.Color(hex).getHex();
   root.traverse((node) => {
     const mesh = node as THREE.Mesh;
     if (!mesh.isMesh || !mesh.userData.colorable) return;
     const mat = mesh.material as THREE.MeshStandardMaterial;
     // Never mutate shared pooled materials in-place (primitive colors swap via material pool key)
-    if (mat && !mat.userData?.isShared && mat.color && mat.color.getHex() !== desired) {
+    if (!mat || mat.userData?.isShared) return;
+    if (mat.color && mat.color.getHex() !== desired) {
       mat.color.setHex(desired);
+    }
+    if (ov) {
+      if (typeof ov.roughness === 'number') mat.roughness = ov.roughness;
+      if (typeof ov.metalness === 'number') mat.metalness = ov.metalness;
+      if (typeof ov.opacity === 'number') {
+        const clamped = Math.max(0.05, Math.min(1, ov.opacity));
+        mat.opacity = clamped;
+        mat.transparent = clamped < 0.99;
+        mat.depthWrite = clamped >= 0.99;
+      }
+      const emIntensity = typeof ov.emissiveIntensity === 'number' ? ov.emissiveIntensity : 0;
+      if (emIntensity > 0.001) {
+        mat.emissive.set(ov.emissive ?? hex);
+        mat.emissiveIntensity = emIntensity;
+      } else {
+        mat.emissive.setHex(0x000000);
+        mat.emissiveIntensity = 0;
+      }
+      mat.needsUpdate = true;
     }
   });
 }
@@ -350,6 +420,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
   function SceneCanvas(
     {
       objects,
+      groupModifiers = {},
       selectedIds,
       transformMode,
       settings,
@@ -370,6 +441,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     const onSelectRef = useRef(onSelectObject);
     const onCommitRef = useRef(onTransformCommit);
     const objectsRef = useRef(objects);
+    const groupModifiersRef = useRef<GroupModifiersMap>(groupModifiers);
     const selectedIdsRef = useRef(selectedIds);
     const transformModeRef = useRef(transformMode);
     const settingsRef = useRef(settings);
@@ -383,6 +455,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     onSelectRef.current = onSelectObject;
     onCommitRef.current = onTransformCommit;
     objectsRef.current = objects;
+    groupModifiersRef.current = groupModifiers;
     selectedIdsRef.current = selectedIds;
     transformModeRef.current = transformMode;
     settingsRef.current = settings;
@@ -497,6 +570,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       let userQualityOverride: QualityLevel = initialQuality;
       const externalTextureCache = new Map<CC0TextureKey, CC0TextureMaps>();
       const requestedCC0Textures = new Set<CC0TextureKey>();
+      const customTextureCache = new Map<string, HTMLImageElement>();
+      const requestedCustomTextures = new Set<string>();
       const cc0Assets = createCC0AssetCache(maxAnisotropy);
       let matLib: MaterialLibrary = createMaterialLibrary(
         maxAnisotropy,
@@ -748,6 +823,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       selectionBox.renderOrder = 999;
       scene.add(selectionBox);
 
+      // Dedicated group for non-destructive Mirror & Array modifier replicas
+      const modifierReplicasGroup = new THREE.Group();
+      modifierReplicasGroup.name = '__modifier_replicas';
+      scene.add(modifierReplicasGroup);
+      let lastReplicaSig = '';
+
       // Map of SceneObject id -> Object3D root + build signature
       const objectMap = new Map<string, THREE.Object3D>();
       const signatureMap = new Map<string, string>();
@@ -957,6 +1038,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         activeQuality = nextQ;
         const prevLib = matLib;
         matLib = createMaterialLibrary(maxAnisotropy, activeQuality, externalTextureCache);
+        for (const [assetId, img] of customTextureCache.entries()) {
+          matLib.setCustomTextureImage(assetId, img);
+        }
         renderer.setPixelRatio(getTargetPixelRatio(activeQuality));
         const w = container?.clientWidth || window.innerWidth;
         const h = container?.clientHeight || window.innerHeight;
@@ -1218,7 +1302,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           if (latestItem.type === 'svg' || latestItem.type === 'text') {
             const isBn = Boolean(latestItem.isBangla || (latestItem.text && hasBanglaText(latestItem.text)));
             if (!isBn) {
-              applyColorToObject(built.group, latestItem.color);
+              applyColorAndOverrideToObject(built.group, latestItem.color, latestItem.materialOverride);
             }
           }
 
@@ -1359,8 +1443,161 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
 
         applyCoplanarOffsets(dragSet);
+        rebuildModifierReplicas(true);
         updateContactShadows();
         fitShadowCameraNow();
+      }
+
+      function clearModifierReplicas() {
+        while (modifierReplicasGroup.children.length > 0) {
+          const child = modifierReplicasGroup.children[0];
+          modifierReplicasGroup.remove(child);
+        }
+        lastReplicaSig = '';
+      }
+
+      function makeReplicaObject(src: THREE.Object3D, ownerId: string, isMirrored: boolean): THREE.Object3D {
+        const clone = src.clone(true);
+        clone.visible = true;
+        clone.traverse((node) => {
+          const mesh = node as THREE.Mesh;
+          if (!mesh.isMesh) return;
+          mesh.userData.id = ownerId;
+          if (isMirrored && mesh.material) {
+            const mat = mesh.material as THREE.MeshStandardMaterial;
+            // Ensure flipped triangle winding from mirrored scale renders cleanly on both sides
+            if (mat.side === THREE.FrontSide) {
+              const dupMat = mat.clone();
+              dupMat.side = THREE.DoubleSide;
+              dupMat.userData.isReplicaTemp = true;
+              mesh.material = dupMat;
+            }
+          }
+        });
+        return clone;
+      }
+
+      function disposeReplicaTempMaterials() {
+        modifierReplicasGroup.traverse((node) => {
+          const mesh = node as THREE.Mesh;
+          if (!mesh.isMesh) return;
+          const mat = mesh.material as THREE.Material | undefined;
+          if (mat?.userData?.isReplicaTemp) {
+            mat.dispose();
+          }
+        });
+      }
+
+      function rebuildModifierReplicas(force = false) {
+        const list = objectsRef.current;
+        const gModsMap = groupModifiersRef.current;
+        const hiddenNow = getHiddenOrSuppressedIds(list);
+        const replicaSigParts: string[] = [];
+
+        for (const item of list) {
+          if (hiddenNow.has(item.id)) continue;
+          const sig = serializeModifiersSignature(item.modifiers);
+          if (sig) {
+            replicaSigParts.push(
+              `${item.id}|${item.position.join(',')}|${item.rotation.join(',')}|${item.scale.join(',')}|${sig}`,
+            );
+          }
+        }
+        for (const [gid, mods] of Object.entries(gModsMap)) {
+          const sig = serializeModifiersSignature(mods);
+          if (sig) {
+            const members = list.filter((o) => o.groupId === gid && !hiddenNow.has(o.id));
+            replicaSigParts.push(
+              `g:${gid}|${sig}|${members.map((m) => `${m.id}:${m.position.join(',')}`).join(';')}`,
+            );
+          }
+        }
+        const nextSig = replicaSigParts.join('||');
+        if (!force && nextSig === lastReplicaSig) return;
+
+        disposeReplicaTempMaterials();
+        clearModifierReplicas();
+        lastReplicaSig = nextSig;
+
+        if (!nextSig) return;
+
+        const _rPos = new THREE.Vector3();
+        const _rQuat = new THREE.Quaternion();
+        const _rScale = new THREE.Vector3();
+        const _rMat = new THREE.Matrix4();
+
+        const mountReplicasForItem = (
+          item: SceneObject,
+          liveObj: THREE.Object3D,
+          modifiers: ModifierItem[],
+          anchorWorld: Vec3Tuple,
+        ) => {
+          const hasSpatial = modifiers.some(
+            (m) => m.enabled && (m.type === 'mirror' || m.type === 'array'),
+          );
+          if (!hasSpatial) return;
+
+          const instances = evaluateModifierInstances(modifiers, anchorWorld);
+          if (instances.length <= 1) return;
+
+          liveObj.updateMatrixWorld(true);
+          for (let i = 1; i < instances.length; i++) {
+            const inst = instances[i];
+            const clone = makeReplicaObject(liveObj, item.id, inst.isMirrored);
+            _rMat.multiplyMatrices(inst.matrix, liveObj.matrixWorld);
+            _rMat.decompose(_rPos, _rQuat, _rScale);
+            clone.position.copy(_rPos);
+            clone.quaternion.copy(_rQuat);
+            clone.scale.copy(_rScale);
+            clone.updateMatrixWorld(true);
+            modifierReplicasGroup.add(clone);
+          }
+        };
+
+        // Single-object modifiers
+        for (const item of list) {
+          if (hiddenNow.has(item.id) || !item.modifiers?.length) continue;
+          const liveObj = objectMap.get(item.id);
+          if (!liveObj) continue;
+          const liveWorldPos: Vec3Tuple = [
+            liveObj.position.x,
+            liveObj.position.y,
+            liveObj.position.z,
+          ];
+          mountReplicasForItem(item, liveObj, item.modifiers, liveWorldPos);
+        }
+
+        // Whole-group modifiers anchored at the group's current centroid
+        for (const [gid, gMods] of Object.entries(gModsMap)) {
+          if (!gMods || gMods.length === 0) continue;
+          const hasSpatial = gMods.some(
+            (m) => m.enabled && (m.type === 'mirror' || m.type === 'array'),
+          );
+          if (!hasSpatial) continue;
+          const members = list.filter((o) => o.groupId === gid && !hiddenNow.has(o.id));
+          if (members.length === 0) continue;
+
+          let cx = 0;
+          let cy = 0;
+          let cz = 0;
+          let count = 0;
+          for (const m of members) {
+            const liveObj = objectMap.get(m.id);
+            if (!liveObj) continue;
+            cx += liveObj.position.x;
+            cy += liveObj.position.y;
+            cz += liveObj.position.z;
+            count += 1;
+          }
+          if (count === 0) continue;
+          const anchor: Vec3Tuple = [cx / count, cy / count, cz / count];
+
+          for (const m of members) {
+            const liveObj = objectMap.get(m.id);
+            if (!liveObj) continue;
+            mountReplicasForItem(m, liveObj, gMods, anchor);
+          }
+        }
       }
 
       function clearInstancedBatches() {
@@ -1387,6 +1624,14 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           if (selectedSet.has(item.id)) continue;
           const matPreset: MaterialPresetId = item.material ?? 'matte';
           if (matPreset === 'glass' || matPreset === 'water') continue;
+          if (item.materialOverride) continue;
+          if (item.modifiers?.some((m) => m.enabled)) continue;
+          if (
+            item.groupId &&
+            groupModifiersRef.current[item.groupId]?.some((m) => m.enabled)
+          ) {
+            continue;
+          }
           const isLargeGrass =
             item.type === 'plane' &&
             matPreset === 'grass' &&
@@ -1531,12 +1776,34 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         });
       }
 
+      function ensureCustomTexture(assetId: string) {
+        if (matLib.hasCustomTexture(assetId) || requestedCustomTextures.has(assetId)) return;
+        const cachedImg = customTextureCache.get(assetId);
+        if (cachedImg) {
+          matLib.setCustomTextureImage(assetId, cachedImg);
+          syncObjects();
+          return;
+        }
+        requestedCustomTextures.add(assetId);
+        void loadCustomTextureImage(assetId).then((img) => {
+          if (disposed || !img) {
+            requestedCustomTextures.delete(assetId);
+            return;
+          }
+          customTextureCache.set(assetId, img);
+          matLib.setCustomTextureImage(assetId, img);
+          syncObjects();
+          requestRender();
+        });
+      }
+
       function syncObjects() {
         if (!isGizmoDragging) {
           releaseGroupPivotToScene();
         }
 
         const list = objectsRef.current;
+        const gMods = groupModifiersRef.current;
         const aliveIds = new Set<string>();
         const activeSet = new Set(selectedIdsRef.current);
         let sawWater = false;
@@ -1554,8 +1821,15 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           // Lazily load real CC0 PBR textures ONLY for materials used in this scene
           const cc0Key = materialPresetToCC0Key(item.material ?? 'matte');
           if (cc0Key) ensureCC0Texture(cc0Key);
+          const customTexId = item.materialOverride?.textureAssetId;
+          if (customTexId) ensureCustomTexture(customTexId);
 
-          const signature = getBuildSignature(item, activeQuality);
+          const signature = getBuildSignature(
+            item,
+            activeQuality,
+            gMods,
+            customTexId ? matLib.hasCustomTexture(customTexId) : false,
+          );
           const existing = objectMap.get(item.id);
           const currentSig = signatureMap.get(item.id);
 
@@ -1566,7 +1840,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
                 if (existing.parent) existing.parent.remove(existing);
                 disposeObjectSubtree(existing);
               }
-              const mesh = createPrimitiveMesh(item, matLib, activeQuality);
+              const mesh = createPrimitiveMesh(item, matLib, activeQuality, gMods);
               scene.add(mesh);
               objectMap.set(item.id, mesh);
               signatureMap.set(item.id, signature);
@@ -1592,7 +1866,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           }
 
           if (item.type === 'svg' || (item.type === 'text' && !item.isBangla && !(item.text && hasBanglaText(item.text)))) {
-            applyColorToObject(liveObj, item.color);
+            applyColorAndOverrideToObject(liveObj, item.color, item.materialOverride);
           }
         }
 
@@ -1620,6 +1894,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           applyAnimationPose(playheadTimeRef.current, isPlayingRef.current);
         } else {
           applyCoplanarOffsets(isGizmoDragging ? activeSet : undefined);
+          rebuildModifierReplicas();
           rebuildInstancedBatches();
           // Keep instanced matrices aligned with coplanar Z-fighting offsets
           for (const batch of instancedBatches) {
@@ -1967,6 +2242,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           exportRoot.name = 'ShapeBoxScene';
 
           const hiddenNow = getHiddenOrSuppressedIds(objectsRef.current);
+          // Make sure modifier replicas are up to date before exporting GLB
+          rebuildModifierReplicas(true);
           for (const [id, obj] of objectMap.entries()) {
             if (hiddenNow.has(id)) continue;
             const lod = obj.userData?.lod as THREE.LOD | undefined;
@@ -1984,6 +2261,13 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
               clone.name = id;
               exportRoot.add(clone);
             }
+          }
+          // Include non-destructive Mirror & Array modifier replicas in GLB export
+          for (let i = 0; i < modifierReplicasGroup.children.length; i++) {
+            const repClone = modifierReplicasGroup.children[i].clone(true);
+            repClone.visible = true;
+            repClone.name = `modifier_replica_${i + 1}`;
+            exportRoot.add(repClone);
           }
 
           const exporter = new GLTFExporter();
@@ -2395,6 +2679,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
 
         applyCoplanarOffsets();
+        rebuildModifierReplicas(true);
         updateContactShadows();
         fitShadowCameraNow();
 
@@ -2463,6 +2748,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         raycaster.setFromCamera(pointerNDC, camera);
         const targets: THREE.Object3D[] = [
           ...Array.from(objectMap.values()).filter((o) => o.visible),
+          ...modifierReplicasGroup.children,
           ...instancedBatches.map((b) => b.mesh),
         ];
         const hits = raycaster.intersectObjects(targets, true);
@@ -2543,6 +2829,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         orbitControls.dispose();
 
         clearInstancedBatches();
+        disposeReplicaTempMaterials();
+        clearModifierReplicas();
         for (const obj of objectMap.values()) {
           disposeObjectSubtree(obj);
         }
@@ -2598,7 +2886,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
     useEffect(() => {
       apiRef.current?.syncObjects();
-    }, [objects]);
+    }, [objects, groupModifiers]);
 
     useEffect(() => {
       apiRef.current?.syncSelection();

@@ -266,6 +266,8 @@ export function serializeForAi(objects: SceneObject[]) {
     scale: obj.scale,
     color: obj.color,
     ...(obj.material ? { material: obj.material } : {}),
+    ...(obj.materialOverride ? { materialOverride: obj.materialOverride } : {}),
+    ...(obj.modifiers && obj.modifiers.length > 0 ? { modifiers: obj.modifiers } : {}),
     ...(obj.name ? { name: obj.name } : {}),
     ...(obj.groupId ? { groupId: obj.groupId } : {}),
     ...(obj.hidden ? { hidden: true } : {}),

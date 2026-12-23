@@ -20,15 +20,17 @@ import {
   X,
 } from 'lucide-react';
 import {
+  MaterialOverride,
   MaterialPresetId,
+  ModifierItem,
+  SavedMaterial,
   SceneObject,
   TransformMode,
   TreeBarkId,
   TreeSpeciesId,
   Vec3Tuple,
 } from '@/types/scene';
-import { DEFAULT_COLOR_PALETTE, getObjectDisplayName } from '@/lib/scene-helpers';
-import { MATERIAL_PRESETS } from '@/lib/pbr-materials';
+import { getObjectDisplayName } from '@/lib/scene-helpers';
 import {
   getTreeSpeciesMeta,
   TREE_BARK_LIST,
@@ -36,8 +38,10 @@ import {
   TREE_SPECIES_LIST,
 } from '@/lib/nature-assets';
 import { ShapeIcon } from '@/components/ShapeIcon';
+import { MaterialEditorSection } from '@/components/MaterialEditorSection';
+import { ModifiersSection } from '@/components/ModifiersSection';
 
-export type PropertiesTab = 'transform' | 'material' | 'object';
+export type PropertiesTab = 'transform' | 'material' | 'modifiers' | 'object';
 
 interface PropertiesSheetProps {
   open: boolean;
@@ -54,8 +58,25 @@ interface PropertiesSheetProps {
   onSetTransformMode: (mode: TransformMode) => void;
   canColorSelection: boolean;
   canMaterialSelection: boolean;
+  savedMaterials: SavedMaterial[];
+  activeModifiers: ModifierItem[];
   onChangeColor: (hex: string) => void;
   onChangeMaterial: (material: MaterialPresetId) => void;
+  onPreviewMaterialOverride: (patch: Partial<MaterialOverride>) => void;
+  onCommitMaterialOverridePreview: () => void;
+  onCommitMaterialOverride: (next: MaterialOverride | undefined) => void;
+  onUploadCustomTexture: (file: File) => Promise<void>;
+  onSaveMaterial: (name: string) => void;
+  onApplySavedMaterial: (saved: SavedMaterial) => void;
+  onDeleteSavedMaterial: (id: string) => void;
+  onAddModifier: (type: ModifierItem['type']) => void;
+  onToggleModifier: (modId: string) => void;
+  onMoveModifier: (modId: string, direction: -1 | 1) => void;
+  onRemoveModifier: (modId: string) => void;
+  onApplyModifier: (modId: string) => void;
+  onPreviewModifier: (modId: string, next: ModifierItem) => void;
+  onCommitModifierPreview: () => void;
+  onCommitModifier: (modId: string, next: ModifierItem) => void;
   onUpdateTransform: (id: string, next: { position: Vec3Tuple; rotation: Vec3Tuple; scale: Vec3Tuple }) => void;
   onRenameObject: (id: string, name: string) => void;
   onToggleHide: (ids: string[]) => void;
@@ -257,10 +278,25 @@ export function PropertiesSheet({
   onToggleEditPart,
   transformMode,
   onSetTransformMode,
-  canColorSelection,
-  canMaterialSelection,
+  savedMaterials,
+  activeModifiers,
   onChangeColor,
   onChangeMaterial,
+  onPreviewMaterialOverride,
+  onCommitMaterialOverridePreview,
+  onCommitMaterialOverride,
+  onUploadCustomTexture,
+  onSaveMaterial,
+  onApplySavedMaterial,
+  onDeleteSavedMaterial,
+  onAddModifier,
+  onToggleModifier,
+  onMoveModifier,
+  onRemoveModifier,
+  onApplyModifier,
+  onPreviewModifier,
+  onCommitModifierPreview,
+  onCommitModifier,
   onUpdateTransform,
   onRenameObject,
   onToggleHide,
@@ -445,21 +481,23 @@ export function PropertiesSheet({
             <>
               {/* Segmented Tabs + optional group part toggle */}
               <div className="flex items-center gap-2 border-b border-slate-100 px-3 py-2">
-                <div className="grid flex-1 grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1">
-                  {(['transform', 'material', 'object'] as const).map((id) => {
+                <div className="grid flex-1 grid-cols-4 gap-1 rounded-xl bg-slate-100 p-1">
+                  {(['transform', 'material', 'modifiers', 'object'] as const).map((id) => {
                     const active = tab === id;
                     const label =
                       id === 'transform'
                         ? 'Transform'
                         : id === 'material'
                           ? 'Material'
-                          : 'Object';
+                          : id === 'modifiers'
+                            ? 'Mods'
+                            : 'Object';
                     return (
                       <button
                         key={id}
                         type="button"
                         onClick={() => setTab(id)}
-                        className={`rounded-lg px-2 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                        className={`rounded-lg px-1 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                           isEmbedded ? 'h-8' : 'h-11'
                         } ${
                           active
@@ -468,6 +506,11 @@ export function PropertiesSheet({
                         }`}
                       >
                         {label}
+                        {id === 'modifiers' && activeModifiers.length > 0 ? (
+                          <span className="ml-0.5 text-[10px] font-normal text-blue-600 tabular-nums">
+                            {activeModifiers.length}
+                          </span>
+                        ) : null}
                       </button>
                     );
                   })}
@@ -607,103 +650,41 @@ export function PropertiesSheet({
                   </div>
                 )}
 
-                {tab === 'material' && (
-                  <div className="space-y-4">
-                    {!canColorSelection ? (
-                      <p className="py-4 text-center text-xs text-slate-500">
-                        Imported GLB and image plates keep their original textures and materials.
-                      </p>
-                    ) : (
-                      <>
-                        <div>
-                          <p className="mb-2 text-xs font-semibold text-slate-600">
-                            {isTree ? 'Leaf color' : 'Color'}
-                          </p>
-                          <div className="grid grid-cols-6 gap-2">
-                            {(isTree ? TREE_LEAF_COLOR_PRESETS : DEFAULT_COLOR_PALETTE).map(
-                              (swatch) => {
-                                const isActive =
-                                  primary.color.toLowerCase() === swatch.hex.toLowerCase();
-                                return (
-                                  <button
-                                    key={swatch.hex}
-                                    type="button"
-                                    aria-label={swatch.label}
-                                    title={swatch.label}
-                                    onClick={() => onChangeColor(swatch.hex)}
-                                    className={`flex h-10 w-full items-center justify-center rounded-xl border transition-transform active:scale-95 cursor-pointer ${
-                                      isActive
-                                        ? 'border-blue-600 ring-2 ring-blue-600 ring-offset-1'
-                                        : 'border-slate-300 hover:scale-105'
-                                    }`}
-                                    style={{ backgroundColor: swatch.hex }}
-                                  >
-                                    {isActive && (
-                                      <Check
-                                        className={`h-4 w-4 ${
-                                          swatch.hex.toUpperCase() === '#FFFFFF' ||
-                                          swatch.hex.toUpperCase() === '#F8FAFC' ||
-                                          swatch.hex.toUpperCase() === '#CBD5E1'
-                                            ? 'text-slate-900'
-                                            : 'text-white'
-                                        }`}
-                                      />
-                                    )}
-                                  </button>
-                                );
-                              },
-                            )}
-                            <label
-                              aria-label="Pick custom color"
-                              className="relative flex h-10 w-full cursor-pointer items-center justify-center overflow-hidden rounded-xl border border-dashed border-slate-400 bg-slate-50 text-[11px] font-semibold text-slate-700 hover:border-blue-500 hover:text-blue-600"
-                            >
-                              <span>More</span>
-                              <input
-                                type="color"
-                                value={primary.color ?? '#2563EB'}
-                                onChange={(e) => onChangeColor(e.target.value)}
-                                className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
-                              />
-                            </label>
-                          </div>
-                        </div>
+                {tab === 'material' && primary && (
+                  <MaterialEditorSection
+                    primary={primary}
+                    selectedObjects={objects.filter((o) => selectedIds.includes(o.id))}
+                    isTree={isTree}
+                    isEmbedded={isEmbedded}
+                    savedMaterials={savedMaterials}
+                    onChangeColor={onChangeColor}
+                    onChangeMaterial={onChangeMaterial}
+                    onPreviewOverride={onPreviewMaterialOverride}
+                    onCommitOverridePreview={onCommitMaterialOverridePreview}
+                    onCommitOverride={onCommitMaterialOverride}
+                    onUploadCustomTexture={onUploadCustomTexture}
+                    onSaveMaterial={onSaveMaterial}
+                    onApplySavedMaterial={onApplySavedMaterial}
+                    onDeleteSavedMaterial={onDeleteSavedMaterial}
+                  />
+                )}
 
-                        {canMaterialSelection && (
-                          <div className="border-t border-slate-100 pt-3">
-                            <p className="mb-2 text-xs font-semibold text-slate-600">
-                              Surface material
-                            </p>
-                            <div className="grid grid-cols-4 gap-1.5">
-                              {MATERIAL_PRESETS.map((preset) => {
-                                const active = (primary.material ?? 'matte') === preset.id;
-                                return (
-                                  <button
-                                    key={preset.id}
-                                    type="button"
-                                    onClick={() => onChangeMaterial(preset.id)}
-                                    className={`flex min-h-[44px] flex-col items-center justify-center gap-1 rounded-xl border px-1 py-1.5 text-[10px] font-semibold transition-colors active:scale-95 cursor-pointer ${
-                                      active
-                                        ? 'border-blue-600 bg-blue-50 text-blue-700'
-                                        : 'border-slate-200 bg-white text-slate-700 hover:border-blue-300 hover:bg-slate-50'
-                                    }`}
-                                  >
-                                    <span
-                                      className="h-3 w-3 rounded-full border border-black/15"
-                                      style={{ backgroundColor: preset.swatchColor }}
-                                      aria-hidden="true"
-                                    />
-                                    <span className="max-w-full truncate whitespace-nowrap">
-                                      {preset.label}
-                                    </span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
+                {tab === 'modifiers' && primary && (
+                  <ModifiersSection
+                    modifiers={activeModifiers}
+                    targetObjects={objects.filter((o) => selectedIds.includes(o.id))}
+                    isGroupTarget={Boolean(selectedGroupId && selectedIds.length > 1)}
+                    groupLabel={selectedGroupId}
+                    isEmbedded={isEmbedded}
+                    onAddModifier={onAddModifier}
+                    onToggleModifier={onToggleModifier}
+                    onMoveModifier={onMoveModifier}
+                    onRemoveModifier={onRemoveModifier}
+                    onApplyModifier={onApplyModifier}
+                    onPreviewModifier={onPreviewModifier}
+                    onCommitModifierPreview={onCommitModifierPreview}
+                    onCommitModifier={onCommitModifier}
+                  />
                 )}
 
                 {tab === 'object' && (

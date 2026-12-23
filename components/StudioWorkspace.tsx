@@ -16,8 +16,12 @@ import {
 } from 'lucide-react';
 import {
   EnvironmentPresetId,
+  GroupModifiersMap,
+  MaterialOverride,
   MaterialPresetId,
+  ModifierItem,
   PrimitiveShapeType,
+  SavedMaterial,
   SceneObject,
   SceneProject,
   StudioSettings,
@@ -76,6 +80,22 @@ import {
   isPrimitiveType,
   roundVec3,
 } from '@/lib/scene-helpers';
+import {
+  cloneMaterialOverride,
+  deleteSavedMaterial,
+  importCustomMaterialTexture,
+  loadSavedMaterials,
+  normalizeMaterialOverride,
+  saveUserMaterial,
+} from '@/lib/materials-library';
+import {
+  bakeModifierOnObjects,
+  cloneGroupModifiers,
+  cloneModifierList,
+  createDefaultModifier,
+  moveModifierInList,
+  updateModifierInList,
+} from '@/lib/modifiers';
 import { DEFAULT_AI_CONFIG, StoredAiConfig, loadAiConfig } from '@/lib/ai-storage';
 import {
   AgentRunCheckpoint,
@@ -110,6 +130,7 @@ const MAX_HISTORY = 50;
 
 interface SceneSnapshot {
   objects: SceneObject[];
+  groupModifiers: GroupModifiersMap;
   animation: SceneAnimation;
   environment: EnvironmentPresetId;
 }
@@ -134,6 +155,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const [nameDraft, setNameDraft] = useState('');
 
   const [objects, setObjects] = useState<SceneObject[]>([]);
+  const [groupModifiers, setGroupModifiers] = useState<GroupModifiersMap>({});
+  const [savedMaterials, setSavedMaterials] = useState<SavedMaterial[]>([]);
   const [animation, setAnimation] = useState<SceneAnimation>(() => createEmptyAnimation());
   const [environment, setEnvironment] = useState<EnvironmentPresetId>('day');
   const [past, setPast] = useState<SceneSnapshot[]>([]);
@@ -193,6 +216,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const savedTimerRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const objectsRef = useRef<SceneObject[]>(objects);
+  const groupModifiersRef = useRef<GroupModifiersMap>(groupModifiers);
   const animationRef = useRef<SceneAnimation>(animation);
   const environmentRef = useRef<EnvironmentPresetId>(environment);
   const playheadRef = useRef<number>(playheadTime);
@@ -211,6 +235,10 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   useEffect(() => {
     objectsRef.current = objects;
   }, [objects]);
+
+  useEffect(() => {
+    groupModifiersRef.current = groupModifiers;
+  }, [groupModifiers]);
 
   useEffect(() => {
     animationRef.current = animation;
@@ -313,6 +341,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         if (cancelled) return;
         setSettings(loadStudioSettings());
         setAiConfig(loadAiConfig());
+        setSavedMaterials(loadSavedMaterials());
         if (!found) {
           setNotFound(true);
           setLoading(false);
@@ -325,12 +354,15 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         });
         setNameDraft(found.name);
         const loadedObjects = cloneSceneObjects(found.objects);
+        const loadedGroupMods = cloneGroupModifiers(found.groupModifiers);
         const loadedAnim = cloneAnimation(found.animation);
         const loadedEnv: EnvironmentPresetId = found.environment ?? 'day';
         setObjects(loadedObjects);
+        setGroupModifiers(loadedGroupMods);
         setAnimation(loadedAnim);
         setEnvironment(loadedEnv);
         objectsRef.current = loadedObjects;
+        groupModifiersRef.current = loadedGroupMods;
         animationRef.current = loadedAnim;
         environmentRef.current = loadedEnv;
         setPast([]);
@@ -388,9 +420,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       nextObjects: SceneObject[],
       nextAnimation?: SceneAnimation,
       nextEnvironment?: EnvironmentPresetId,
+      nextGroupMods?: GroupModifiersMap,
     ) => {
       const prevSnapshot: SceneSnapshot = {
         objects: cloneSceneObjects(objectsRef.current),
+        groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
       };
@@ -405,10 +439,15 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         nextObjects,
       );
       const resolvedEnv = nextEnvironment ?? environmentRef.current;
+      const resolvedGroupMods = cloneGroupModifiers(
+        nextGroupMods ?? groupModifiersRef.current,
+      );
       objectsRef.current = nextObjects;
+      groupModifiersRef.current = resolvedGroupMods;
       animationRef.current = resolvedAnim;
       environmentRef.current = resolvedEnv;
       setObjects(nextObjects);
+      setGroupModifiers(resolvedGroupMods);
       setAnimation(resolvedAnim);
       setEnvironment(resolvedEnv);
       setFuture([]);
@@ -547,6 +586,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       if (!previewStartSnapshotRef.current) {
         previewStartSnapshotRef.current = {
           objects: cloneSceneObjects(objectsRef.current),
+          groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
           animation: cloneAnimation(animationRef.current),
           environment: environmentRef.current,
         };
@@ -1097,8 +1137,18 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       const next = list.map((obj) => {
         if (!targetSet.has(obj.id)) return obj;
         if (!isPrimitiveType(obj.type)) return obj;
-        if ((obj.material ?? 'matte') === material) return obj;
+        const hadCustomTex = Boolean(obj.materialOverride?.textureAssetId);
+        if ((obj.material ?? 'matte') === material && !hadCustomTex) return obj;
         changed = true;
+        if (hadCustomTex && obj.materialOverride) {
+          const nextOv = { ...obj.materialOverride };
+          delete nextOv.textureAssetId;
+          return {
+            ...obj,
+            material,
+            materialOverride: Object.keys(nextOv).length > 0 ? nextOv : undefined,
+          };
+        }
         return { ...obj, material };
       });
 
@@ -1107,6 +1157,294 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       }
     },
     [selectionInfo.selectedIds, commitObjects],
+  );
+
+  const handlePreviewMaterialOverride = useCallback(
+    (patch: Partial<MaterialOverride>) => {
+      const ids = selectionInfo.selectedIds;
+      if (ids.length === 0) return;
+      if (!previewStartSnapshotRef.current) {
+        previewStartSnapshotRef.current = {
+          objects: cloneSceneObjects(objectsRef.current),
+          groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+          animation: cloneAnimation(animationRef.current),
+          environment: environmentRef.current,
+        };
+      }
+      const targetSet = new Set(ids);
+      const next = objectsRef.current.map((obj) => {
+        if (!targetSet.has(obj.id)) return obj;
+        if (!isPrimitiveType(obj.type) && obj.type !== 'svg' && obj.type !== 'text') return obj;
+        const merged = normalizeMaterialOverride({
+          ...(obj.materialOverride ?? {}),
+          ...patch,
+        });
+        return { ...obj, materialOverride: merged };
+      });
+      objectsRef.current = next;
+      setObjects(next);
+      setIsDirty(true);
+      setSaveStatus('idle');
+    },
+    [selectionInfo.selectedIds],
+  );
+
+  const handleCommitMaterialOverride = useCallback(
+    (nextOv: MaterialOverride | undefined) => {
+      const ids = selectionInfo.selectedIds;
+      if (ids.length === 0) return;
+      const targetSet = new Set(ids);
+      const normalized = normalizeMaterialOverride(nextOv);
+      const next = objectsRef.current.map((obj) => {
+        if (!targetSet.has(obj.id)) return obj;
+        if (!isPrimitiveType(obj.type) && obj.type !== 'svg' && obj.type !== 'text') return obj;
+        return {
+          ...obj,
+          materialOverride: cloneMaterialOverride(normalized),
+        };
+      });
+      commitObjects(next);
+    },
+    [selectionInfo.selectedIds, commitObjects],
+  );
+
+  const handleUploadCustomTexture = useCallback(
+    async (file: File) => {
+      if (selectionInfo.selectedIds.length === 0) return;
+      if (file.size > MAX_IMAGE_BYTES) {
+        showNotice('error', 'Texture image is too large (max 10 MB).');
+        return;
+      }
+      try {
+        const { assetId } = await importCustomMaterialTexture(file);
+        const targetSet = new Set(selectionInfo.selectedIds);
+        const next = objectsRef.current.map((obj) => {
+          if (!targetSet.has(obj.id) || !isPrimitiveType(obj.type)) return obj;
+          return {
+            ...obj,
+            materialOverride: {
+              ...(obj.materialOverride ?? {}),
+              textureAssetId: assetId,
+            },
+          };
+        });
+        commitObjects(next);
+        showNotice('info', 'Custom texture applied.');
+      } catch {
+        showNotice('error', 'Could not import that texture image.');
+      }
+    },
+    [selectionInfo.selectedIds, commitObjects, showNotice],
+  );
+
+  const handleSaveUserMaterial = useCallback(
+    (name: string) => {
+      const primary = selectionInfo.primary;
+      if (!primary) return;
+      const next = saveUserMaterial({
+        name,
+        color: primary.color,
+        preset: primary.material ?? 'matte',
+        override: primary.materialOverride,
+      });
+      setSavedMaterials(next);
+      showNotice('info', `Saved "${name}" to My Materials.`);
+    },
+    [selectionInfo.primary, showNotice],
+  );
+
+  const handleApplySavedMaterial = useCallback(
+    (saved: SavedMaterial) => {
+      const ids = selectionInfo.selectedIds;
+      if (ids.length === 0) return;
+      const targetSet = new Set(ids);
+      const next = objectsRef.current.map((obj) => {
+        if (!targetSet.has(obj.id)) return obj;
+        if (isPrimitiveType(obj.type)) {
+          return {
+            ...obj,
+            color: saved.color,
+            material: saved.preset,
+            materialOverride: cloneMaterialOverride(saved.override),
+          };
+        }
+        if (obj.type === 'svg' || obj.type === 'text') {
+          return {
+            ...obj,
+            color: saved.color,
+            materialOverride: cloneMaterialOverride(saved.override),
+          };
+        }
+        return obj;
+      });
+      commitObjects(next);
+    },
+    [selectionInfo.selectedIds, commitObjects],
+  );
+
+  const handleDeleteSavedMaterial = useCallback((id: string) => {
+    setSavedMaterials(deleteSavedMaterial(id));
+  }, []);
+
+  // Derive active modifiers list (group modifiers when whole group is selected, otherwise single object modifiers)
+  const activeModifiers = useMemo<ModifierItem[]>(() => {
+    if (selectionInfo.selectedGroupId && selectionInfo.selectedIds.length > 1) {
+      return groupModifiers[selectionInfo.selectedGroupId] ?? [];
+    }
+    return selectionInfo.primary?.modifiers ?? [];
+  }, [groupModifiers, selectionInfo.primary, selectionInfo.selectedGroupId, selectionInfo.selectedIds.length]);
+
+  const applyModifierListChange = useCallback(
+    (updater: (prev: ModifierItem[]) => ModifierItem[], livePreview = false) => {
+      const isGroupTarget = Boolean(
+        selectionInfo.selectedGroupId && selectionInfo.selectedIds.length > 1,
+      );
+      if (!selectionInfo.primary) return;
+
+      if (livePreview && !previewStartSnapshotRef.current) {
+        previewStartSnapshotRef.current = {
+          objects: cloneSceneObjects(objectsRef.current),
+          groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+          animation: cloneAnimation(animationRef.current),
+          environment: environmentRef.current,
+        };
+      }
+
+      if (isGroupTarget && selectionInfo.selectedGroupId) {
+        const gid = selectionInfo.selectedGroupId;
+        const currMap = groupModifiersRef.current;
+        const updatedList = updater(currMap[gid] ?? []);
+        const nextMap = cloneGroupModifiers(currMap);
+        if (updatedList.length > 0) nextMap[gid] = updatedList;
+        else delete nextMap[gid];
+        if (livePreview) {
+          groupModifiersRef.current = nextMap;
+          setGroupModifiers(nextMap);
+          setIsDirty(true);
+          setSaveStatus('idle');
+        } else {
+          commitSceneState(objectsRef.current, animationRef.current, environmentRef.current, nextMap);
+        }
+        return;
+      }
+
+      const targetId = selectionInfo.primary.id;
+      const nextObjects = objectsRef.current.map((obj) => {
+        if (obj.id !== targetId) return obj;
+        const updatedList = updater(obj.modifiers ?? []);
+        return {
+          ...obj,
+          modifiers: cloneModifierList(updatedList),
+        };
+      });
+      if (livePreview) {
+        objectsRef.current = nextObjects;
+        setObjects(nextObjects);
+        setIsDirty(true);
+        setSaveStatus('idle');
+      } else {
+        commitObjects(nextObjects);
+      }
+    },
+    [selectionInfo.primary, selectionInfo.selectedGroupId, selectionInfo.selectedIds.length, commitSceneState, commitObjects],
+  );
+
+  const handleAddModifier = useCallback(
+    (type: ModifierItem['type']) => {
+      const mod = createDefaultModifier(type);
+      applyModifierListChange((list) => [...list, mod], false);
+    },
+    [applyModifierListChange],
+  );
+
+  const handleToggleModifier = useCallback(
+    (modId: string) => {
+      applyModifierListChange(
+        (list) => updateModifierInList(list, modId, (m) => ({ ...m, enabled: !m.enabled })),
+        false,
+      );
+    },
+    [applyModifierListChange],
+  );
+
+  const handleMoveModifier = useCallback(
+    (modId: string, direction: -1 | 1) => {
+      applyModifierListChange((list) => moveModifierInList(list, modId, direction), false);
+    },
+    [applyModifierListChange],
+  );
+
+  const handleRemoveModifier = useCallback(
+    (modId: string) => {
+      applyModifierListChange((list) => list.filter((m) => m.id !== modId), false);
+    },
+    [applyModifierListChange],
+  );
+
+  const handlePreviewModifier = useCallback(
+    (modId: string, nextMod: ModifierItem) => {
+      applyModifierListChange((list) => updateModifierInList(list, modId, () => nextMod), true);
+    },
+    [applyModifierListChange],
+  );
+
+  const handleCommitModifier = useCallback(
+    (modId: string, nextMod: ModifierItem) => {
+      applyModifierListChange((list) => updateModifierInList(list, modId, () => nextMod), false);
+    },
+    [applyModifierListChange],
+  );
+
+  const handleApplyModifierPermanently = useCallback(
+    (modId: string) => {
+      if (!selectionInfo.primary) return;
+      const isGroupTarget = Boolean(
+        selectionInfo.selectedGroupId && selectionInfo.selectedIds.length > 1,
+      );
+      const list = objectsRef.current;
+      const targetObjs = list.filter((o) => selectionInfo.selectedIds.includes(o.id));
+      if (targetObjs.length === 0) return;
+
+      const sourceMods = isGroupTarget && selectionInfo.selectedGroupId
+        ? groupModifiersRef.current[selectionInfo.selectedGroupId] ?? []
+        : selectionInfo.primary.modifiers ?? [];
+      const mod = sourceMods.find((m) => m.id === modId);
+      if (!mod || !mod.enabled) return;
+
+      const anchor = computeGroupRestCentroid(targetObjs);
+      const { nextObjects, createdIds } = bakeModifierOnObjects(
+        list,
+        targetObjs,
+        mod,
+        anchor,
+        isGroupTarget,
+        selectionInfo.selectedGroupId ?? undefined,
+      );
+
+      if (isGroupTarget && selectionInfo.selectedGroupId) {
+        const gid = selectionInfo.selectedGroupId;
+        const nextMap = cloneGroupModifiers(groupModifiersRef.current);
+        const remaining = (nextMap[gid] ?? []).filter((m) => m.id !== modId);
+        if (remaining.length > 0) nextMap[gid] = remaining;
+        else delete nextMap[gid];
+        commitSceneState(nextObjects, animationRef.current, environmentRef.current, nextMap);
+      } else {
+        const pid = selectionInfo.primary.id;
+        const cleaned = nextObjects.map((o) => {
+          if (o.id !== pid) return o;
+          const remaining = (o.modifiers ?? []).filter((m) => m.id !== modId);
+          return { ...o, modifiers: cloneModifierList(remaining) };
+        });
+        commitObjects(cleaned);
+      }
+      showNotice(
+        'info',
+        createdIds.length > 0
+          ? `Applied ${mod.type} (${createdIds.length} permanent ${createdIds.length === 1 ? 'copy' : 'copies'}).`
+          : `Applied ${mod.type} permanently.`,
+      );
+    },
+    [selectionInfo.primary, selectionInfo.selectedGroupId, selectionInfo.selectedIds, commitSceneState, commitObjects, showNotice],
   );
 
   const handleChangeEnvironment = useCallback(
@@ -1178,18 +1516,22 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     setFuture((prevFuture) => [
       {
         objects: cloneSceneObjects(objectsRef.current),
+        groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
       },
       ...prevFuture,
     ]);
     const restoredObjs = cloneSceneObjects(previous.objects);
+    const restoredGroupMods = cloneGroupModifiers(previous.groupModifiers);
     const restoredAnim = cloneAnimation(previous.animation);
     const restoredEnv = previous.environment ?? 'day';
     objectsRef.current = restoredObjs;
+    groupModifiersRef.current = restoredGroupMods;
     animationRef.current = restoredAnim;
     environmentRef.current = restoredEnv;
     setObjects(restoredObjs);
+    setGroupModifiers(restoredGroupMods);
     setAnimation(restoredAnim);
     setEnvironment(restoredEnv);
     setSelectedId((curr) =>
@@ -1208,17 +1550,21 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       ...prevPast,
       {
         objects: cloneSceneObjects(objectsRef.current),
+        groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
       },
     ]);
     const restoredObjs = cloneSceneObjects(nextState.objects);
+    const restoredGroupMods = cloneGroupModifiers(nextState.groupModifiers);
     const restoredAnim = cloneAnimation(nextState.animation);
     const restoredEnv = nextState.environment ?? 'day';
     objectsRef.current = restoredObjs;
+    groupModifiersRef.current = restoredGroupMods;
     animationRef.current = restoredAnim;
     environmentRef.current = restoredEnv;
     setObjects(restoredObjs);
+    setGroupModifiers(restoredGroupMods);
     setAnimation(restoredAnim);
     setEnvironment(restoredEnv);
     setSelectedId((curr) =>
@@ -1241,6 +1587,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         createdAt: projectMeta.createdAt,
         updatedAt: Date.now(),
         objects: cloneSceneObjects(objectsRef.current),
+        groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
         thumbnail,
@@ -1609,6 +1956,18 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         selectedId: selectedIdRef.current,
         createdObjectIdsInTask: aiCreatedIdsRef.current,
         getObjects: () => objectsRef.current,
+        getGroupModifiers: () => groupModifiersRef.current,
+        setGroupModifiers: (nextMap) => {
+          const cloned = cloneGroupModifiers(nextMap);
+          groupModifiersRef.current = cloned;
+          setGroupModifiers(cloned);
+          setIsDirty(true);
+          setSaveStatus('idle');
+          aiTaskMutatedRef.current = true;
+        },
+        onSavedMaterialsChanged: () => {
+          setSavedMaterials(loadSavedMaterials());
+        },
         getAnimation: () => animationRef.current,
         getEnvironment: () => environmentRef.current,
         setEnvironment: (nextEnv) => {
@@ -1796,6 +2155,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
       aiTaskStartRef.current = {
         objects: cloneSceneObjects(objectsRef.current),
+        groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
       };
@@ -2009,6 +2369,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         <SceneCanvas
           ref={canvasRef}
           objects={objects}
+          groupModifiers={groupModifiers}
           selectedIds={selectionInfo.selectedIds}
           transformMode={selectionInfo.selectedIds.length > 0 ? transformMode : null}
           settings={settings}
@@ -2351,8 +2712,25 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                   onSetTransformMode={handleSetTransformMode}
                   canColorSelection={canColorSelection}
                   canMaterialSelection={canMaterialSelection}
+                  savedMaterials={savedMaterials}
+                  activeModifiers={activeModifiers}
                   onChangeColor={handleChangeColor}
                   onChangeMaterial={handleChangeMaterial}
+                  onPreviewMaterialOverride={handlePreviewMaterialOverride}
+                  onCommitMaterialOverridePreview={handleCommitObjectPreview}
+                  onCommitMaterialOverride={handleCommitMaterialOverride}
+                  onUploadCustomTexture={handleUploadCustomTexture}
+                  onSaveMaterial={handleSaveUserMaterial}
+                  onApplySavedMaterial={handleApplySavedMaterial}
+                  onDeleteSavedMaterial={handleDeleteSavedMaterial}
+                  onAddModifier={handleAddModifier}
+                  onToggleModifier={handleToggleModifier}
+                  onMoveModifier={handleMoveModifier}
+                  onRemoveModifier={handleRemoveModifier}
+                  onApplyModifier={handleApplyModifierPermanently}
+                  onPreviewModifier={handlePreviewModifier}
+                  onCommitModifierPreview={handleCommitObjectPreview}
+                  onCommitModifier={handleCommitModifier}
                   onUpdateTransform={handleUpdateTransform}
                   onRenameObject={handleRenameObject}
                   onToggleHide={handleToggleHide}
@@ -2494,8 +2872,25 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               onSetTransformMode={handleSetTransformMode}
               canColorSelection={canColorSelection}
               canMaterialSelection={canMaterialSelection}
+              savedMaterials={savedMaterials}
+              activeModifiers={activeModifiers}
               onChangeColor={handleChangeColor}
               onChangeMaterial={handleChangeMaterial}
+              onPreviewMaterialOverride={handlePreviewMaterialOverride}
+              onCommitMaterialOverridePreview={handleCommitObjectPreview}
+              onCommitMaterialOverride={handleCommitMaterialOverride}
+              onUploadCustomTexture={handleUploadCustomTexture}
+              onSaveMaterial={handleSaveUserMaterial}
+              onApplySavedMaterial={handleApplySavedMaterial}
+              onDeleteSavedMaterial={handleDeleteSavedMaterial}
+              onAddModifier={handleAddModifier}
+              onToggleModifier={handleToggleModifier}
+              onMoveModifier={handleMoveModifier}
+              onRemoveModifier={handleRemoveModifier}
+              onApplyModifier={handleApplyModifierPermanently}
+              onPreviewModifier={handlePreviewModifier}
+              onCommitModifierPreview={handleCommitObjectPreview}
+              onCommitModifier={handleCommitModifier}
               onUpdateTransform={handleUpdateTransform}
               onRenameObject={handleRenameObject}
               onToggleHide={handleToggleHide}
