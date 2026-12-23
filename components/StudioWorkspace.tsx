@@ -15,6 +15,9 @@ import {
   Undo2,
 } from 'lucide-react';
 import {
+  EditModeState,
+  EditSubMode,
+  EditableMeshData,
   EnvironmentPresetId,
   GroupModifiersMap,
   MaterialOverride,
@@ -22,6 +25,9 @@ import {
   ModifierItem,
   PrimitiveShapeType,
   SavedMaterial,
+  SceneCamera,
+  SceneLight,
+  SceneLightType,
   SceneObject,
   SceneProject,
   StudioSettings,
@@ -96,6 +102,26 @@ import {
   moveModifierInList,
   updateModifierInList,
 } from '@/lib/modifiers';
+import {
+  canEditObjectMesh,
+  cloneEditableMesh,
+  convertObjectToEditableMesh,
+  deleteMeshSelection,
+  extrudeFaces,
+  insetFaces,
+  summarizeEditableMesh,
+} from '@/lib/editable-mesh';
+import {
+  MAX_SHADOW_LIGHTS,
+  cloneCameras,
+  cloneLights,
+  countActiveShadowLights,
+  createDefaultCamera,
+  createDefaultLight,
+  enforceShadowLightLimit,
+  sanitizeCameraPatch,
+  sanitizeLightPatch,
+} from '@/lib/lights-cameras';
 import { DEFAULT_AI_CONFIG, StoredAiConfig, loadAiConfig } from '@/lib/ai-storage';
 import {
   AgentRunCheckpoint,
@@ -121,6 +147,7 @@ import { AddTextOptions, AddTextSheet } from '@/components/AddTextSheet';
 import { DepthSheet } from '@/components/DepthSheet';
 import { AnimatePanel, SelectedKeyframeRef } from '@/components/AnimatePanel';
 import { ExportVideoSheet } from '@/components/ExportVideoSheet';
+import { EditModeBar } from '@/components/EditModeBar';
 
 interface StudioWorkspaceProps {
   projectId: string;
@@ -131,6 +158,9 @@ const MAX_HISTORY = 50;
 interface SceneSnapshot {
   objects: SceneObject[];
   groupModifiers: GroupModifiersMap;
+  lights: SceneLight[];
+  cameras: SceneCamera[];
+  activeCameraId: string | null;
   animation: SceneAnimation;
   environment: EnvironmentPresetId;
 }
@@ -156,6 +186,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
   const [objects, setObjects] = useState<SceneObject[]>([]);
   const [groupModifiers, setGroupModifiers] = useState<GroupModifiersMap>({});
+  const [lights, setLights] = useState<SceneLight[]>([]);
+  const [cameras, setCameras] = useState<SceneCamera[]>([]);
+  const [activeCameraId, setActiveCameraId] = useState<string | null>(null);
   const [savedMaterials, setSavedMaterials] = useState<SavedMaterial[]>([]);
   const [animation, setAnimation] = useState<SceneAnimation>(() => createEmptyAnimation());
   const [environment, setEnvironment] = useState<EnvironmentPresetId>('day');
@@ -168,6 +201,14 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const uiScale = isScaledPhone ? studioLayout.uiScale : 1;
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedLightId, setSelectedLightId] = useState<string | null>(null);
+  const [selectedCameraId, setSelectedCameraId] = useState<string | null>(null);
+  const [editMode, setEditMode] = useState<EditModeState>({
+    active: false,
+    objectId: null,
+    subMode: 'face',
+    selectedIndices: [],
+  });
   const [editPartMode, setEditPartMode] = useState(false);
   const [transformMode, setTransformMode] = useState<TransformMode>('translate');
   const [activeSheet, setActiveSheet] = useState<'add' | 'edit' | 'scene' | null>(null);
@@ -217,6 +258,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const noticeTimerRef = useRef<number | null>(null);
   const objectsRef = useRef<SceneObject[]>(objects);
   const groupModifiersRef = useRef<GroupModifiersMap>(groupModifiers);
+  const lightsRef = useRef<SceneLight[]>(lights);
+  const camerasRef = useRef<SceneCamera[]>(cameras);
+  const activeCameraIdRef = useRef<string | null>(activeCameraId);
   const animationRef = useRef<SceneAnimation>(animation);
   const environmentRef = useRef<EnvironmentPresetId>(environment);
   const playheadRef = useRef<number>(playheadTime);
@@ -239,6 +283,18 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   useEffect(() => {
     groupModifiersRef.current = groupModifiers;
   }, [groupModifiers]);
+
+  useEffect(() => {
+    lightsRef.current = lights;
+  }, [lights]);
+
+  useEffect(() => {
+    camerasRef.current = cameras;
+  }, [cameras]);
+
+  useEffect(() => {
+    activeCameraIdRef.current = activeCameraId;
+  }, [activeCameraId]);
 
   useEffect(() => {
     animationRef.current = animation;
@@ -355,14 +411,26 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setNameDraft(found.name);
         const loadedObjects = cloneSceneObjects(found.objects);
         const loadedGroupMods = cloneGroupModifiers(found.groupModifiers);
+        const loadedLights = cloneLights(found.lights);
+        const loadedCameras = cloneCameras(found.cameras);
+        const loadedActiveCamId =
+          found.activeCameraId && loadedCameras.some((c) => c.id === found.activeCameraId)
+            ? found.activeCameraId
+            : null;
         const loadedAnim = cloneAnimation(found.animation);
         const loadedEnv: EnvironmentPresetId = found.environment ?? 'day';
         setObjects(loadedObjects);
         setGroupModifiers(loadedGroupMods);
+        setLights(loadedLights);
+        setCameras(loadedCameras);
+        setActiveCameraId(loadedActiveCamId);
         setAnimation(loadedAnim);
         setEnvironment(loadedEnv);
         objectsRef.current = loadedObjects;
         groupModifiersRef.current = loadedGroupMods;
+        lightsRef.current = loadedLights;
+        camerasRef.current = loadedCameras;
+        activeCameraIdRef.current = loadedActiveCamId;
         animationRef.current = loadedAnim;
         environmentRef.current = loadedEnv;
         setPast([]);
@@ -421,10 +489,16 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       nextAnimation?: SceneAnimation,
       nextEnvironment?: EnvironmentPresetId,
       nextGroupMods?: GroupModifiersMap,
+      nextLights?: SceneLight[],
+      nextCameras?: SceneCamera[],
+      nextActiveCameraId?: string | null,
     ) => {
       const prevSnapshot: SceneSnapshot = {
         objects: cloneSceneObjects(objectsRef.current),
         groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        lights: cloneLights(lightsRef.current),
+        cameras: cloneCameras(camerasRef.current),
+        activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
       };
@@ -442,12 +516,24 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       const resolvedGroupMods = cloneGroupModifiers(
         nextGroupMods ?? groupModifiersRef.current,
       );
+      const resolvedLights = cloneLights(nextLights ?? lightsRef.current);
+      const resolvedCameras = cloneCameras(nextCameras ?? camerasRef.current);
+      const resolvedActiveCam =
+        nextActiveCameraId !== undefined
+          ? nextActiveCameraId
+          : activeCameraIdRef.current;
       objectsRef.current = nextObjects;
       groupModifiersRef.current = resolvedGroupMods;
+      lightsRef.current = resolvedLights;
+      camerasRef.current = resolvedCameras;
+      activeCameraIdRef.current = resolvedActiveCam;
       animationRef.current = resolvedAnim;
       environmentRef.current = resolvedEnv;
       setObjects(nextObjects);
       setGroupModifiers(resolvedGroupMods);
+      setLights(resolvedLights);
+      setCameras(resolvedCameras);
+      setActiveCameraId(resolvedActiveCam);
       setAnimation(resolvedAnim);
       setEnvironment(resolvedEnv);
       setFuture([]);
@@ -587,6 +673,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         previewStartSnapshotRef.current = {
           objects: cloneSceneObjects(objectsRef.current),
           groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+          lights: cloneLights(lightsRef.current),
+          cameras: cloneCameras(camerasRef.current),
+          activeCameraId: activeCameraIdRef.current,
           animation: cloneAnimation(animationRef.current),
           environment: environmentRef.current,
         };
@@ -1167,6 +1256,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         previewStartSnapshotRef.current = {
           objects: cloneSceneObjects(objectsRef.current),
           groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+          lights: cloneLights(lightsRef.current),
+          cameras: cloneCameras(camerasRef.current),
+          activeCameraId: activeCameraIdRef.current,
           animation: cloneAnimation(animationRef.current),
           environment: environmentRef.current,
         };
@@ -1305,6 +1397,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         previewStartSnapshotRef.current = {
           objects: cloneSceneObjects(objectsRef.current),
           groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+          lights: cloneLights(lightsRef.current),
+          cameras: cloneCameras(camerasRef.current),
+          activeCameraId: activeCameraIdRef.current,
           animation: cloneAnimation(animationRef.current),
           environment: environmentRef.current,
         };
@@ -1517,6 +1612,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       {
         objects: cloneSceneObjects(objectsRef.current),
         groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        lights: cloneLights(lightsRef.current),
+        cameras: cloneCameras(camerasRef.current),
+        activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
       },
@@ -1524,19 +1622,45 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     ]);
     const restoredObjs = cloneSceneObjects(previous.objects);
     const restoredGroupMods = cloneGroupModifiers(previous.groupModifiers);
+    const restoredLights = cloneLights(previous.lights);
+    const restoredCameras = cloneCameras(previous.cameras);
+    const restoredActiveCam =
+      previous.activeCameraId && restoredCameras.some((c) => c.id === previous.activeCameraId)
+        ? previous.activeCameraId
+        : null;
     const restoredAnim = cloneAnimation(previous.animation);
     const restoredEnv = previous.environment ?? 'day';
     objectsRef.current = restoredObjs;
     groupModifiersRef.current = restoredGroupMods;
+    lightsRef.current = restoredLights;
+    camerasRef.current = restoredCameras;
+    activeCameraIdRef.current = restoredActiveCam;
     animationRef.current = restoredAnim;
     environmentRef.current = restoredEnv;
     setObjects(restoredObjs);
     setGroupModifiers(restoredGroupMods);
+    setLights(restoredLights);
+    setCameras(restoredCameras);
+    setActiveCameraId(restoredActiveCam);
     setAnimation(restoredAnim);
     setEnvironment(restoredEnv);
     setSelectedId((curr) =>
       curr && restoredObjs.some((o) => o.id === curr) ? curr : null,
     );
+    setSelectedLightId((curr) =>
+      curr && restoredLights.some((l) => l.id === curr) ? curr : null,
+    );
+    setSelectedCameraId((curr) =>
+      curr && restoredCameras.some((c) => c.id === curr) ? curr : null,
+    );
+    setEditMode((curr) => {
+      if (!curr.active || !curr.objectId) return curr;
+      const target = restoredObjs.find((o) => o.id === curr.objectId);
+      if (!target || !target.editableMesh) {
+        return { active: false, objectId: null, subMode: curr.subMode, selectedIndices: [] };
+      }
+      return { ...curr, selectedIndices: [] };
+    });
     setSelectedKeyframe(null);
     setIsDirty(true);
     setSaveStatus('idle');
@@ -1551,29 +1675,458 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       {
         objects: cloneSceneObjects(objectsRef.current),
         groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        lights: cloneLights(lightsRef.current),
+        cameras: cloneCameras(camerasRef.current),
+        activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
       },
     ]);
     const restoredObjs = cloneSceneObjects(nextState.objects);
     const restoredGroupMods = cloneGroupModifiers(nextState.groupModifiers);
+    const restoredLights = cloneLights(nextState.lights);
+    const restoredCameras = cloneCameras(nextState.cameras);
+    const restoredActiveCam =
+      nextState.activeCameraId && restoredCameras.some((c) => c.id === nextState.activeCameraId)
+        ? nextState.activeCameraId
+        : null;
     const restoredAnim = cloneAnimation(nextState.animation);
     const restoredEnv = nextState.environment ?? 'day';
     objectsRef.current = restoredObjs;
     groupModifiersRef.current = restoredGroupMods;
+    lightsRef.current = restoredLights;
+    camerasRef.current = restoredCameras;
+    activeCameraIdRef.current = restoredActiveCam;
     animationRef.current = restoredAnim;
     environmentRef.current = restoredEnv;
     setObjects(restoredObjs);
     setGroupModifiers(restoredGroupMods);
+    setLights(restoredLights);
+    setCameras(restoredCameras);
+    setActiveCameraId(restoredActiveCam);
     setAnimation(restoredAnim);
     setEnvironment(restoredEnv);
     setSelectedId((curr) =>
       curr && restoredObjs.some((o) => o.id === curr) ? curr : null,
     );
+    setSelectedLightId((curr) =>
+      curr && restoredLights.some((l) => l.id === curr) ? curr : null,
+    );
+    setSelectedCameraId((curr) =>
+      curr && restoredCameras.some((c) => c.id === curr) ? curr : null,
+    );
+    setEditMode((curr) => {
+      if (!curr.active || !curr.objectId) return curr;
+      const target = restoredObjs.find((o) => o.id === curr.objectId);
+      if (!target || !target.editableMesh) {
+        return { active: false, objectId: null, subMode: curr.subMode, selectedIndices: [] };
+      }
+      return { ...curr, selectedIndices: [] };
+    });
     setSelectedKeyframe(null);
     setIsDirty(true);
     setSaveStatus('idle');
   }, [future]);
+
+  // --- Edit Mode handlers ---
+  const handleEnterEditMode = useCallback(
+    (obj: SceneObject) => {
+      const support = canEditObjectMesh(obj);
+      if (!support.editable) {
+        showNotice('warning', support.reason ?? 'This object cannot be edited in Edit Mode.');
+        return;
+      }
+      setAnimateMode(false);
+      setIsPlaying(false);
+      setExportOpen(false);
+      setAiOpen((prev) => (prev && !aiRunning ? false : prev));
+      if (aiRunning) setAiMinimized(true);
+      setActiveSheet(null);
+      setSelectedId(obj.id);
+      setSelectedLightId(null);
+      setSelectedCameraId(null);
+      setEditPartMode(true);
+
+      if (!obj.editableMesh) {
+        const mesh = convertObjectToEditableMesh(obj, settings.quality);
+        if (!mesh) {
+          showNotice('warning', 'Could not convert this object to an editable mesh.');
+          return;
+        }
+        const nextObjects = objectsRef.current.map((item) =>
+          item.id === obj.id ? { ...item, editableMesh: mesh } : item,
+        );
+        commitObjects(nextObjects);
+        showNotice('info', `Converted "${obj.name ?? obj.type}" to editable mesh.`);
+      }
+
+      setEditMode({
+        active: true,
+        objectId: obj.id,
+        subMode: 'face',
+        selectedIndices: [],
+      });
+    },
+    [aiRunning, commitObjects, settings.quality, showNotice],
+  );
+
+  const handleExitEditMode = useCallback(() => {
+    setEditMode((curr) => ({
+      ...curr,
+      active: false,
+      objectId: null,
+      selectedIndices: [],
+    }));
+  }, []);
+
+  const handleToggleEditMode = useCallback(() => {
+    if (editMode.active) {
+      handleExitEditMode();
+      return;
+    }
+    const target = selectionInfo.primary;
+    if (!target) {
+      showNotice('info', 'Select a basic shape first to enter Edit Mode.');
+      return;
+    }
+    handleEnterEditMode(target);
+  }, [editMode.active, handleEnterEditMode, handleExitEditMode, selectionInfo.primary, showNotice]);
+
+  const handleEditSubModeChange = useCallback((subMode: EditSubMode) => {
+    setEditMode((curr) => ({ ...curr, subMode, selectedIndices: [] }));
+  }, []);
+
+  const handleSelectSubElement = useCallback((index: number, additive: boolean) => {
+    setEditMode((curr) => {
+      if (!curr.active) return curr;
+      if (index < 0) return { ...curr, selectedIndices: [] };
+      if (additive) {
+        const exists = curr.selectedIndices.includes(index);
+        return {
+          ...curr,
+          selectedIndices: exists
+            ? curr.selectedIndices.filter((i) => i !== index)
+            : [...curr.selectedIndices, index],
+        };
+      }
+      return { ...curr, selectedIndices: [index] };
+    });
+  }, []);
+
+  const handleEditMeshChange = useCallback(
+    (objectId: string, nextMesh: EditableMeshData, commit: boolean) => {
+      if (!commit) {
+        if (!previewStartSnapshotRef.current) {
+          previewStartSnapshotRef.current = {
+            objects: cloneSceneObjects(objectsRef.current),
+            groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+            lights: cloneLights(lightsRef.current),
+            cameras: cloneCameras(camerasRef.current),
+            activeCameraId: activeCameraIdRef.current,
+            animation: cloneAnimation(animationRef.current),
+            environment: environmentRef.current,
+          };
+        }
+        const liveNext = objectsRef.current.map((o) =>
+          o.id === objectId ? { ...o, editableMesh: cloneEditableMesh(nextMesh) } : o,
+        );
+        objectsRef.current = liveNext;
+        setObjects(liveNext);
+        setIsDirty(true);
+        setSaveStatus('idle');
+        return;
+      }
+
+      const finalNext = objectsRef.current.map((o) =>
+        o.id === objectId ? { ...o, editableMesh: cloneEditableMesh(nextMesh) } : o,
+      );
+      if (previewStartSnapshotRef.current) {
+        const snap = previewStartSnapshotRef.current;
+        previewStartSnapshotRef.current = null;
+        setPast((h) => {
+          const updated = [...h, snap];
+          return updated.length > MAX_HISTORY
+            ? updated.slice(updated.length - MAX_HISTORY)
+            : updated;
+        });
+        objectsRef.current = finalNext;
+        setObjects(finalNext);
+        setFuture([]);
+        setIsDirty(true);
+        setSaveStatus('idle');
+      } else {
+        commitObjects(finalNext);
+      }
+    },
+    [commitObjects],
+  );
+
+  const handleEditExtrude = useCallback(() => {
+    if (!editMode.active || !editMode.objectId || editMode.subMode !== 'face') return;
+    if (editMode.selectedIndices.length === 0) {
+      showNotice('info', 'Select a face first to extrude.');
+      return;
+    }
+    const target = objectsRef.current.find((o) => o.id === editMode.objectId);
+    if (!target?.editableMesh) return;
+    const { mesh: nextMesh, nextSelectedFaces } = extrudeFaces(
+      target.editableMesh,
+      editMode.selectedIndices,
+      0.35,
+    );
+    handleEditMeshChange(target.id, nextMesh, true);
+    setEditMode((curr) => ({ ...curr, selectedIndices: nextSelectedFaces }));
+  }, [editMode, handleEditMeshChange, showNotice]);
+
+  const handleEditInset = useCallback(() => {
+    if (!editMode.active || !editMode.objectId || editMode.subMode !== 'face') return;
+    if (editMode.selectedIndices.length === 0) {
+      showNotice('info', 'Select a face first to inset.');
+      return;
+    }
+    const target = objectsRef.current.find((o) => o.id === editMode.objectId);
+    if (!target?.editableMesh) return;
+    const { mesh: nextMesh, nextSelectedFaces } = insetFaces(
+      target.editableMesh,
+      editMode.selectedIndices,
+      0.22,
+    );
+    handleEditMeshChange(target.id, nextMesh, true);
+    setEditMode((curr) => ({ ...curr, selectedIndices: nextSelectedFaces }));
+  }, [editMode, handleEditMeshChange, showNotice]);
+
+  const handleEditDeleteSelection = useCallback(() => {
+    if (!editMode.active || !editMode.objectId) return;
+    if (editMode.selectedIndices.length === 0) return;
+    const target = objectsRef.current.find((o) => o.id === editMode.objectId);
+    if (!target?.editableMesh) return;
+    const { mesh: nextMesh, error } = deleteMeshSelection(
+      target.editableMesh,
+      editMode.subMode,
+      editMode.selectedIndices,
+    );
+    if (error) {
+      showNotice('warning', error);
+      return;
+    }
+    handleEditMeshChange(target.id, nextMesh, true);
+    setEditMode((curr) => ({ ...curr, selectedIndices: [] }));
+  }, [editMode, handleEditMeshChange, showNotice]);
+
+  // --- Lights handlers ---
+  const handleSelectLight = useCallback((id: string | null) => {
+    setSelectedLightId(id);
+    if (id) {
+      setSelectedId(null);
+      setSelectedCameraId(null);
+    }
+  }, []);
+
+  const handleAddLight = useCallback(
+    (type: SceneLightType) => {
+      const curr = lightsRef.current;
+      const newLight = createDefaultLight(type, curr);
+      const { lights: next, capped } = enforceShadowLightLimit([...curr, newLight], newLight.id);
+      commitSceneState(
+        objectsRef.current,
+        animationRef.current,
+        environmentRef.current,
+        groupModifiersRef.current,
+        next,
+      );
+      setSelectedLightId(newLight.id);
+      setSelectedId(null);
+      setSelectedCameraId(null);
+      if (capped || (newLight.castShadow && countActiveShadowLights(curr) >= MAX_SHADOW_LIGHTS)) {
+        showNotice(
+          'info',
+          `Added ${newLight.name}. Shadow cap is ${MAX_SHADOW_LIGHTS} lights for mobile speed.`,
+        );
+      }
+    },
+    [commitSceneState, showNotice],
+  );
+
+  const handleUpdateLight = useCallback(
+    (id: string, patch: Partial<SceneLight>) => {
+      const curr = lightsRef.current;
+      const existing = curr.find((l) => l.id === id);
+      if (!existing) return;
+      const updated = sanitizeLightPatch(existing, patch);
+      let next = curr.map((l) => (l.id === id ? updated : l));
+      if (patch.castShadow === true && updated.type !== 'area') {
+        const res = enforceShadowLightLimit(next, id);
+        next = res.lights;
+        if (res.capped) {
+          showNotice(
+            'info',
+            `Shadow limit reached (${MAX_SHADOW_LIGHTS} lights). Another shadow light was turned off.`,
+          );
+        }
+      }
+      commitSceneState(
+        objectsRef.current,
+        animationRef.current,
+        environmentRef.current,
+        groupModifiersRef.current,
+        next,
+      );
+    },
+    [commitSceneState, showNotice],
+  );
+
+  const handleDeleteLight = useCallback(
+    (id: string) => {
+      const next = lightsRef.current.filter((l) => l.id !== id);
+      commitSceneState(
+        objectsRef.current,
+        animationRef.current,
+        environmentRef.current,
+        groupModifiersRef.current,
+        next,
+      );
+      if (selectedLightId === id) setSelectedLightId(null);
+    },
+    [commitSceneState, selectedLightId],
+  );
+
+  // --- Cameras handlers ---
+  const handleSelectCamera = useCallback((id: string | null) => {
+    setSelectedCameraId(id);
+    if (id) {
+      setSelectedId(null);
+      setSelectedLightId(null);
+    }
+  }, []);
+
+  const handleAddCameraFromView = useCallback(() => {
+    const pose = canvasRef.current?.getCameraPose() ?? {
+      position: [6.2, 5.2, 7.2] as Vec3Tuple,
+      target: [0, 0.5, 0] as Vec3Tuple,
+      fov: 45,
+    };
+    const curr = camerasRef.current;
+    const newCam = createDefaultCamera(curr, pose.position, pose.target, pose.fov);
+    commitSceneState(
+      objectsRef.current,
+      animationRef.current,
+      environmentRef.current,
+      groupModifiersRef.current,
+      lightsRef.current,
+      [...curr, newCam],
+    );
+    setSelectedCameraId(newCam.id);
+    setSelectedId(null);
+    setSelectedLightId(null);
+    showNotice('info', `Saved "${newCam.name}" from current view.`);
+  }, [commitSceneState, showNotice]);
+
+  const handleUpdateCamera = useCallback(
+    (id: string, patch: Partial<SceneCamera>) => {
+      const curr = camerasRef.current;
+      const existing = curr.find((c) => c.id === id);
+      if (!existing) return;
+      const updated = sanitizeCameraPatch(existing, patch);
+      const next = curr.map((c) => (c.id === id ? updated : c));
+      commitSceneState(
+        objectsRef.current,
+        animationRef.current,
+        environmentRef.current,
+        groupModifiersRef.current,
+        lightsRef.current,
+        next,
+      );
+      if (activeCameraIdRef.current === id) {
+        canvasRef.current?.setCameraPose(updated.position, updated.target, updated.fov);
+      }
+    },
+    [commitSceneState],
+  );
+
+  const handleMatchCurrentView = useCallback(
+    (id: string) => {
+      const pose = canvasRef.current?.getCameraPose();
+      if (!pose) return;
+      handleUpdateCamera(id, {
+        position: pose.position,
+        target: pose.target,
+        fov: pose.fov,
+      });
+      showNotice('info', 'Updated camera to current view.');
+    },
+    [handleUpdateCamera, showNotice],
+  );
+
+  const handleDeleteCamera = useCallback(
+    (id: string) => {
+      const next = camerasRef.current.filter((c) => c.id !== id);
+      const nextActive = activeCameraIdRef.current === id ? null : activeCameraIdRef.current;
+      commitSceneState(
+        objectsRef.current,
+        animationRef.current,
+        environmentRef.current,
+        groupModifiersRef.current,
+        lightsRef.current,
+        next,
+        nextActive,
+      );
+      if (selectedCameraId === id) setSelectedCameraId(null);
+    },
+    [commitSceneState, selectedCameraId],
+  );
+
+  const handleSetActiveCamera = useCallback(
+    (id: string | null) => {
+      activeCameraIdRef.current = id;
+      setActiveCameraId(id);
+      setIsDirty(true);
+      setSaveStatus('idle');
+      if (id) {
+        const cam = camerasRef.current.find((c) => c.id === id);
+        if (cam) {
+          canvasRef.current?.setCameraPose(cam.position, cam.target, cam.fov);
+        }
+      }
+    },
+    [],
+  );
+
+  const handleSwitchCameraAtPlayhead = useCallback(
+    (cam: SceneCamera, cut = true) => {
+      const nextAnim = upsertCameraKeyframe(
+        animationRef.current,
+        playheadRef.current,
+        cam.position,
+        cam.target,
+        cut ? 'linear' : 'easeInOut',
+        {
+          cameraId: cam.id,
+          fov: cam.fov,
+          cut,
+          dofEnabled: cam.dofEnabled,
+          dofFocus: cam.dofFocus,
+          dofAperture: cam.dofAperture,
+          dofMaxBlur: cam.dofMaxBlur,
+        },
+      );
+      commitAnimation(nextAnim);
+      showNotice(
+        'info',
+        `${cut ? 'Switched' : 'Eased'} to ${cam.name} at ${playheadRef.current.toFixed(1)}s.`,
+      );
+    },
+    [commitAnimation, showNotice],
+  );
+
+  const handleAddSwitchToAnimationFromSheet = useCallback(
+    (cam: SceneCamera) => {
+      handleSwitchCameraAtPlayhead(cam, true);
+      setActiveSheet(null);
+      setAnimateMode(true);
+      setIsPlaying(false);
+    },
+    [handleSwitchCameraAtPlayhead],
+  );
 
   const saveProjectNow = useCallback(async (): Promise<boolean> => {
     if (!projectMeta) return false;
@@ -1588,6 +2141,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         updatedAt: Date.now(),
         objects: cloneSceneObjects(objectsRef.current),
         groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        lights: cloneLights(lightsRef.current),
+        cameras: cloneCameras(camerasRef.current),
+        activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
         thumbnail,
@@ -1797,7 +2353,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   );
 
   const handleJumpToCameraKeyframe = useCallback((kf: CameraKeyframe) => {
-    canvasRef.current?.setCameraPose(kf.position, kf.target);
+    canvasRef.current?.setCameraPose(kf.position, kf.target, kf.fov);
   }, []);
 
   const handleExportPng = useCallback(() => {
@@ -1965,6 +2521,38 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           setSaveStatus('idle');
           aiTaskMutatedRef.current = true;
         },
+        getLights: () => lightsRef.current,
+        setLights: (nextLights) => {
+          const { lights: cloned } = enforceShadowLightLimit(cloneLights(nextLights));
+          lightsRef.current = cloned;
+          setLights(cloned);
+          setIsDirty(true);
+          setSaveStatus('idle');
+          aiTaskMutatedRef.current = true;
+        },
+        getCameras: () => camerasRef.current,
+        setCameras: (nextCameras) => {
+          const cloned = cloneCameras(nextCameras);
+          camerasRef.current = cloned;
+          setCameras(cloned);
+          setIsDirty(true);
+          setSaveStatus('idle');
+          aiTaskMutatedRef.current = true;
+        },
+        getActiveCameraId: () => activeCameraIdRef.current,
+        setActiveCameraId: (id) => {
+          activeCameraIdRef.current = id;
+          setActiveCameraId(id);
+          if (id) {
+            const cam = camerasRef.current.find((c) => c.id === id);
+            if (cam) {
+              canvasRef.current?.setCameraPose(cam.position, cam.target, cam.fov);
+            }
+          }
+          setIsDirty(true);
+          setSaveStatus('idle');
+          aiTaskMutatedRef.current = true;
+        },
         onSavedMaterialsChanged: () => {
           setSavedMaterials(loadSavedMaterials());
         },
@@ -1981,6 +2569,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           canvasRef.current?.getCameraPose() ?? {
             position: [7, 5.5, 9],
             target: [0, 0.75, 0],
+            fov: 45,
           },
         getSceneBounds: () => canvasRef.current?.getSceneBounds() ?? null,
         applyObjectsAndAnimation: applyObjectsAndAnimLive,
@@ -2156,6 +2745,9 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       aiTaskStartRef.current = {
         objects: cloneSceneObjects(objectsRef.current),
         groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        lights: cloneLights(lightsRef.current),
+        cameras: cloneCameras(camerasRef.current),
+        activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
       };
@@ -2265,7 +2857,14 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       } else if (!mod && !e.altKey && lower === 's') {
         e.preventDefault();
         setTransformMode('scale');
+      } else if (!mod && !e.altKey && e.key === 'Tab') {
+        e.preventDefault();
+        handleToggleEditMode();
       } else if (e.key === 'Escape') {
+        if (editMode.active) {
+          handleExitEditMode();
+          return;
+        }
         setActiveSheet(null);
         if (aiOpen && aiRunning) {
           setAiMinimized(true);
@@ -2276,6 +2875,15 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setTextSheetOpen(false);
         setDepthTarget(null);
         setSelectedId(null);
+        setSelectedLightId(null);
+        setSelectedCameraId(null);
+      } else if (
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        editMode.active &&
+        editMode.selectedIndices.length > 0
+      ) {
+        e.preventDefault();
+        handleEditDeleteSelection();
       } else if (
         (e.key === 'Delete' || e.key === 'Backspace') &&
         selectionInfo.selectedIds.length > 0
@@ -2292,6 +2900,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     handleRedo,
     handleSave,
     handleDeleteSelected,
+    handleToggleEditMode,
+    handleExitEditMode,
+    handleEditDeleteSelection,
+    editMode.active,
+    editMode.selectedIndices.length,
     selectionInfo.selectedIds.length,
     aiOpen,
     aiRunning,
@@ -2370,8 +2983,16 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           ref={canvasRef}
           objects={objects}
           groupModifiers={groupModifiers}
+          lights={lights}
+          selectedLightId={selectedLightId}
+          cameras={cameras}
+          activeCameraId={activeCameraId}
+          selectedCameraId={selectedCameraId}
+          editMode={editMode.active ? editMode : null}
           selectedIds={selectionInfo.selectedIds}
-          transformMode={selectionInfo.selectedIds.length > 0 ? transformMode : null}
+          transformMode={
+            editMode.active || selectionInfo.selectedIds.length > 0 ? transformMode : null
+          }
           settings={settings}
           environment={environment}
           animateMode={animateMode}
@@ -2379,7 +3000,17 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           playheadTime={playheadTime}
           isPlaying={isPlaying}
           uiScale={uiScale}
-          onSelectObject={handleSelectObject}
+          onSelectObject={(id) => {
+            if (id) {
+              setSelectedLightId(null);
+              setSelectedCameraId(null);
+            }
+            handleSelectObject(id);
+          }}
+          onSelectLight={handleSelectLight}
+          onSelectCamera={handleSelectCamera}
+          onSelectSubElement={handleSelectSubElement}
+          onEditMeshChange={handleEditMeshChange}
           onTransformCommit={handleTransformCommit}
         />
       </div>
@@ -2603,6 +3234,10 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               addOpen={activeSheet === 'add'}
               aiOpen={aiOpen && !aiMinimized}
               animateMode={animateMode}
+              editModeActive={editMode.active}
+              canEditMesh={Boolean(
+                selectionInfo.primary && canEditObjectMesh(selectionInfo.primary).editable,
+              )}
               transformMode={transformMode}
               hasSelection={selectionInfo.selectedIds.length > 0}
               onToggleAdd={() => {
@@ -2613,6 +3248,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                 setActiveSheet((curr) => (curr === 'add' ? null : 'add'));
               }}
               onSetTransformMode={handleSetTransformMode}
+              onToggleEditMode={handleToggleEditMode}
               onToggleAi={() => {
                 if (aiOpen && !aiMinimized) {
                   if (aiRunning) setAiMinimized(true);
@@ -2675,6 +3311,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                   open
                   onClose={() => {}}
                   objects={objects}
+                  lights={lights}
+                  selectedLightId={selectedLightId}
+                  cameras={cameras}
+                  activeCameraId={activeCameraId}
+                  selectedCameraId={selectedCameraId}
                   selectedIds={selectionInfo.selectedIds}
                   selectedGroupId={selectionInfo.selectedGroupId}
                   environment={environment}
@@ -2688,6 +3329,17 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                   onToggleLock={handleToggleLock}
                   onDeleteGroup={handleDeleteGroup}
                   onDeleteObject={(id) => handleDeleteByIds([id])}
+                  onSelectLight={handleSelectLight}
+                  onAddLight={handleAddLight}
+                  onUpdateLight={handleUpdateLight}
+                  onDeleteLight={handleDeleteLight}
+                  onAddCameraFromView={handleAddCameraFromView}
+                  onSelectCamera={handleSelectCamera}
+                  onSetActiveCamera={handleSetActiveCamera}
+                  onUpdateCamera={handleUpdateCamera}
+                  onMatchCurrentView={handleMatchCurrentView}
+                  onDeleteCamera={handleDeleteCamera}
+                  onAddSwitchToAnimation={handleAddSwitchToAnimationFromSheet}
                   onChangeEnvironment={handleChangeEnvironment}
                   onChangeSettings={(next: StudioSettings) => {
                     setSettings(next);
@@ -2755,6 +3407,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                           },
                     )
                   }
+                  onEnterEditMode={handleEnterEditMode}
                 />
               )}
             </aside>
@@ -2799,6 +3452,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                   setSelectedKeyframe(null);
                   setAnimateMode(false);
                 }}
+                cameras={cameras}
+                onSwitchCameraAtPlayhead={handleSwitchCameraAtPlayhead}
               />
             )}
           </>
@@ -2841,6 +3496,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               setSelectedKeyframe(null);
               setAnimateMode(false);
             }}
+            cameras={cameras}
+            onSwitchCameraAtPlayhead={handleSwitchCameraAtPlayhead}
           />
         ) : (
           <>
@@ -2915,6 +3572,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                       },
                 )
               }
+              onEnterEditMode={handleEnterEditMode}
             />
 
             <SceneSheet
@@ -2922,6 +3580,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               open={activeSheet === 'scene'}
               onClose={() => setActiveSheet(null)}
               objects={objects}
+              lights={lights}
+              selectedLightId={selectedLightId}
+              cameras={cameras}
+              activeCameraId={activeCameraId}
+              selectedCameraId={selectedCameraId}
               selectedIds={selectionInfo.selectedIds}
               selectedGroupId={selectionInfo.selectedGroupId}
               environment={environment}
@@ -2935,6 +3598,17 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               onToggleLock={handleToggleLock}
               onDeleteGroup={handleDeleteGroup}
               onDeleteObject={(id) => handleDeleteByIds([id])}
+              onSelectLight={handleSelectLight}
+              onAddLight={handleAddLight}
+              onUpdateLight={handleUpdateLight}
+              onDeleteLight={handleDeleteLight}
+              onAddCameraFromView={handleAddCameraFromView}
+              onSelectCamera={handleSelectCamera}
+              onSetActiveCamera={handleSetActiveCamera}
+              onUpdateCamera={handleUpdateCamera}
+              onMatchCurrentView={handleMatchCurrentView}
+              onDeleteCamera={handleDeleteCamera}
+              onAddSwitchToAnimation={handleAddSwitchToAnimationFromSheet}
               onChangeEnvironment={handleChangeEnvironment}
               onChangeSettings={(next: StudioSettings) => {
                 setSettings(next);
@@ -2951,6 +3625,33 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
             />
           </>
         )}
+
+        {/* Edit Mode Floating Bar */}
+        {editMode.active && editMode.objectId && (() => {
+          const editedObj = objects.find((o) => o.id === editMode.objectId);
+          if (!editedObj?.editableMesh) return null;
+          const stats = summarizeEditableMesh(editedObj.editableMesh);
+          return (
+            <EditModeBar
+              objectName={editedObj.name ?? editedObj.type}
+              subMode={editMode.subMode}
+              transformMode={transformMode}
+              selectedCount={editMode.selectedIndices.length}
+              vertexCount={stats.vertexCount}
+              edgeCount={stats.edgeCount}
+              faceCount={stats.faceCount}
+              canUndo={past.length > 0}
+              desktopLayout={isDesktopLayout}
+              onChangeSubMode={handleEditSubModeChange}
+              onChangeTransformMode={handleSetTransformMode}
+              onExtrude={handleEditExtrude}
+              onInset={handleEditInset}
+              onDelete={handleEditDeleteSelection}
+              onUndo={handleUndo}
+              onDone={handleExitEditMode}
+            />
+          );
+        })()}
 
         {/* AI Agent Sheet */}
         <AiAskSheet

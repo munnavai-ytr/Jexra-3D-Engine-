@@ -101,6 +101,53 @@ export type ModifierItem = MirrorModifier | ArrayModifier | BevelModifier;
 
 export type GroupModifiersMap = Record<string, ModifierItem[]>;
 
+export interface EditableMeshData {
+  /** Flat welded vertex coordinates [x0, y0, z0, x1, y1, z1, ...]. */
+  positions: number[];
+  /** Polygon faces referencing vertex indices (triangles, quads, or convex n-gons). */
+  faces: number[][];
+}
+
+export type EditSubMode = 'vertex' | 'edge' | 'face';
+
+export interface EditModeState {
+  active: boolean;
+  objectId: string | null;
+  subMode: EditSubMode;
+  selectedIndices: number[];
+}
+
+export type SceneLightType = 'sun' | 'point' | 'spot' | 'area';
+
+export interface SceneLight {
+  id: string;
+  name: string;
+  type: SceneLightType;
+  color: string;
+  intensity: number;
+  position: Vec3Tuple;
+  target: Vec3Tuple;
+  distance: number; // point/spot falloff range (0 = infinite)
+  angle: number; // spot cone angle in degrees (5..85)
+  penumbra: number; // spot softness 0..1
+  width: number; // area light width
+  height: number; // area light height
+  castShadow: boolean;
+  enabled: boolean;
+}
+
+export interface SceneCamera {
+  id: string;
+  name: string;
+  position: Vec3Tuple;
+  target: Vec3Tuple;
+  fov: number; // degrees 15..110
+  dofEnabled: boolean;
+  dofFocus: number; // meters 0.5..60
+  dofAperture: number; // 0..0.05 (gentle bokeh scaling)
+  dofMaxBlur: number; // 0..0.02
+}
+
 /**
  * Clean, AI-ready JSON representation of a 3D object.
  * Old projects containing only primitive fields continue to load cleanly.
@@ -115,6 +162,7 @@ export interface SceneObject {
   material?: MaterialPresetId;
   materialOverride?: MaterialOverride;
   modifiers?: ModifierItem[];
+  editableMesh?: EditableMeshData;
   name?: string;
   groupId?: string;
   hidden?: boolean;
@@ -160,6 +208,9 @@ export interface SceneProject {
   updatedAt: number;
   objects: SceneObject[];
   groupModifiers?: GroupModifiersMap;
+  lights?: SceneLight[];
+  cameras?: SceneCamera[];
+  activeCameraId?: string | null;
   thumbnail?: string;
   animation?: SceneAnimation;
   environment?: EnvironmentPresetId;

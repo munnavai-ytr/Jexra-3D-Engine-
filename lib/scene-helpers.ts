@@ -1,4 +1,7 @@
 import { PrimitiveShapeType, SceneObject, SceneObjectType, Vec3Tuple } from '@/types/scene';
+import { cloneMaterialOverride } from '@/lib/materials-library';
+import { cloneModifierList } from '@/lib/modifiers';
+import { cloneEditableMesh, summarizeEditableMesh } from '@/lib/editable-mesh';
 
 export const DEFAULT_COLOR_PALETTE: { label: string; hex: string }[] = [
   { label: 'Blue', hex: '#2563EB' },
@@ -166,6 +169,15 @@ export function cloneSceneObject(obj: SceneObject): SceneObject {
     scale: [obj.scale[0], obj.scale[1], obj.scale[2]],
     color: obj.color,
     ...(obj.material !== undefined ? { material: obj.material } : {}),
+    ...(obj.materialOverride !== undefined
+      ? { materialOverride: cloneMaterialOverride(obj.materialOverride) }
+      : {}),
+    ...(obj.modifiers && obj.modifiers.length > 0
+      ? { modifiers: cloneModifierList(obj.modifiers) }
+      : {}),
+    ...(obj.editableMesh !== undefined
+      ? { editableMesh: cloneEditableMesh(obj.editableMesh) }
+      : {}),
     ...(obj.name !== undefined ? { name: obj.name } : {}),
     ...(obj.groupId !== undefined ? { groupId: obj.groupId } : {}),
     ...(obj.hidden !== undefined ? { hidden: obj.hidden } : {}),
@@ -268,6 +280,7 @@ export function serializeForAi(objects: SceneObject[]) {
     ...(obj.material ? { material: obj.material } : {}),
     ...(obj.materialOverride ? { materialOverride: obj.materialOverride } : {}),
     ...(obj.modifiers && obj.modifiers.length > 0 ? { modifiers: obj.modifiers } : {}),
+    ...(obj.editableMesh ? { editableMesh: summarizeEditableMesh(obj.editableMesh) } : {}),
     ...(obj.name ? { name: obj.name } : {}),
     ...(obj.groupId ? { groupId: obj.groupId } : {}),
     ...(obj.hidden ? { hidden: true } : {}),

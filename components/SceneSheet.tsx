@@ -25,6 +25,9 @@ import {
 import {
   EnvironmentPresetId,
   QualityLevel,
+  SceneCamera,
+  SceneLight,
+  SceneLightType,
   SceneObject,
   StudioSettings,
 } from '@/types/scene';
@@ -32,14 +35,23 @@ import { exportSceneJson, getObjectDisplayName } from '@/lib/scene-helpers';
 import { ENVIRONMENT_PRESETS } from '@/lib/environment-presets';
 import { QUALITY_LEVELS } from '@/lib/settings';
 import { ShapeIcon } from '@/components/ShapeIcon';
+import {
+  CamerasPanelSection,
+  LightsPanelSection,
+} from '@/components/LightsAndCamerasPanel';
 
-export type SceneSheetTab = 'objects' | 'environment' | 'json';
+export type SceneSheetTab = 'objects' | 'lights' | 'cameras' | 'environment' | 'json';
 
 interface SceneSheetProps {
   open: boolean;
   onClose: () => void;
   variant?: 'mobile' | 'desktop-embedded';
   objects: SceneObject[];
+  lights?: SceneLight[];
+  selectedLightId?: string | null;
+  cameras?: SceneCamera[];
+  activeCameraId?: string | null;
+  selectedCameraId?: string | null;
   selectedIds: string[];
   selectedGroupId: string | null;
   environment: EnvironmentPresetId;
@@ -53,6 +65,17 @@ interface SceneSheetProps {
   onToggleLock: (ids: string[]) => void;
   onDeleteGroup: (groupId: string) => void;
   onDeleteObject: (id: string) => void;
+  onSelectLight?: (id: string | null) => void;
+  onAddLight?: (type: SceneLightType) => void;
+  onUpdateLight?: (id: string, patch: Partial<SceneLight>) => void;
+  onDeleteLight?: (id: string) => void;
+  onAddCameraFromView?: () => void;
+  onSelectCamera?: (id: string | null) => void;
+  onSetActiveCamera?: (id: string | null) => void;
+  onUpdateCamera?: (id: string, patch: Partial<SceneCamera>) => void;
+  onMatchCurrentView?: (id: string) => void;
+  onDeleteCamera?: (id: string) => void;
+  onAddSwitchToAnimation?: (cam: SceneCamera) => void;
   onChangeEnvironment: (env: EnvironmentPresetId) => void;
   onChangeSettings: (next: StudioSettings) => void;
   onResetCamera: () => void;
@@ -68,6 +91,11 @@ export function SceneSheet({
   onClose,
   variant = 'mobile',
   objects,
+  lights = [],
+  selectedLightId = null,
+  cameras = [],
+  activeCameraId = null,
+  selectedCameraId = null,
   selectedIds,
   selectedGroupId,
   environment,
@@ -81,6 +109,17 @@ export function SceneSheet({
   onToggleLock,
   onDeleteGroup,
   onDeleteObject,
+  onSelectLight,
+  onAddLight,
+  onUpdateLight,
+  onDeleteLight,
+  onAddCameraFromView,
+  onSelectCamera,
+  onSetActiveCamera,
+  onUpdateCamera,
+  onMatchCurrentView,
+  onDeleteCamera,
+  onAddSwitchToAnimation,
   onChangeEnvironment,
   onChangeSettings,
   onResetCamera,
@@ -264,12 +303,14 @@ export function SceneSheet({
           )}
 
           {/* Segmented Tabs */}
-          <div className="border-b border-slate-100 px-4 py-2">
-            <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1">
+          <div className="border-b border-slate-100 px-3 py-2">
+            <div className="no-scrollbar flex items-center gap-1 overflow-x-auto rounded-xl bg-slate-100 p-1">
               {(
                 [
                   { id: 'objects', label: 'Objects' },
-                  { id: 'environment', label: 'Lighting' },
+                  { id: 'lights', label: lights.length > 0 ? `Lights (${lights.length})` : 'Lights' },
+                  { id: 'cameras', label: cameras.length > 0 ? `Cams (${cameras.length})` : 'Cams' },
+                  { id: 'environment', label: 'Sky' },
                   { id: 'json', label: 'JSON' },
                 ] as const
               ).map((item) => {
@@ -279,8 +320,8 @@ export function SceneSheet({
                     key={item.id}
                     type="button"
                     onClick={() => setTab(item.id)}
-                    className={`rounded-lg px-2 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                      isEmbedded ? 'h-8' : 'h-11'
+                    className={`shrink-0 flex-1 rounded-lg px-2 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                      isEmbedded ? 'h-8' : 'h-10'
                     } ${
                       active
                         ? 'bg-white text-blue-600 shadow-xs'
@@ -402,6 +443,41 @@ export function SceneSheet({
                   })}
                 </ul>
               ))}
+
+            {tab === 'lights' && onSelectLight && onAddLight && onUpdateLight && onDeleteLight && (
+              <LightsPanelSection
+                lights={lights}
+                selectedLightId={selectedLightId}
+                isEmbedded={isEmbedded}
+                onSelectLight={onSelectLight}
+                onAddLight={onAddLight}
+                onUpdateLight={onUpdateLight}
+                onDeleteLight={onDeleteLight}
+              />
+            )}
+
+            {tab === 'cameras' &&
+              onAddCameraFromView &&
+              onSelectCamera &&
+              onSetActiveCamera &&
+              onUpdateCamera &&
+              onMatchCurrentView &&
+              onDeleteCamera &&
+              onAddSwitchToAnimation && (
+                <CamerasPanelSection
+                  cameras={cameras}
+                  activeCameraId={activeCameraId}
+                  selectedCameraId={selectedCameraId}
+                  isEmbedded={isEmbedded}
+                  onAddCameraFromView={onAddCameraFromView}
+                  onSelectCamera={onSelectCamera}
+                  onSetActiveCamera={onSetActiveCamera}
+                  onUpdateCamera={onUpdateCamera}
+                  onMatchCurrentView={onMatchCurrentView}
+                  onDeleteCamera={onDeleteCamera}
+                  onAddSwitchToAnimation={onAddSwitchToAnimation}
+                />
+              )}
 
             {tab === 'environment' && (
               <div className="space-y-4 px-1 py-1">

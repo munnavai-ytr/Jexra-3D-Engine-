@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  BoxSelect,
   Check,
   Copy,
   Dices,
@@ -31,6 +32,7 @@ import {
   Vec3Tuple,
 } from '@/types/scene';
 import { getObjectDisplayName } from '@/lib/scene-helpers';
+import { canEditObjectMesh, summarizeEditableMesh } from '@/lib/editable-mesh';
 import {
   getTreeSpeciesMeta,
   TREE_BARK_LIST,
@@ -87,6 +89,7 @@ interface PropertiesSheetProps {
   onCommitObjectPreview: () => void;
   onCommitObjectPatch: (id: string, patch: Partial<SceneObject>) => void;
   onOpenDepth: (obj: SceneObject) => void;
+  onEnterEditMode?: (obj: SceneObject) => void;
 }
 
 const RAD_TO_DEG = 180 / Math.PI;
@@ -307,6 +310,7 @@ export function PropertiesSheet({
   onCommitObjectPreview,
   onCommitObjectPatch,
   onOpenDepth,
+  onEnterEditMode,
 }: PropertiesSheetProps) {
   const [tabChoice, setTabChoice] = useState<{ key: string; tab: PropertiesTab } | null>(null);
   const [editingForId, setEditingForId] = useState<string | null>(null);
@@ -641,6 +645,31 @@ export function PropertiesSheet({
                           <RotateCcw className="h-3.5 w-3.5" />
                           <span>Reset rotation &amp; scale</span>
                         </button>
+
+                        {onEnterEditMode && (() => {
+                          const editSupport = canEditObjectMesh(primary);
+                          const meshStats = primary.editableMesh
+                            ? summarizeEditableMesh(primary.editableMesh)
+                            : null;
+                          return editSupport.editable ? (
+                            <button
+                              type="button"
+                              onClick={() => onEnterEditMode(primary)}
+                              className="inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
+                            >
+                              <BoxSelect className="h-4 w-4" />
+                              <span>
+                                {meshStats
+                                  ? `Edit Mesh (${meshStats.vertexCount}V · ${meshStats.faceCount}F)`
+                                  : 'Convert & Edit Mesh'}
+                              </span>
+                            </button>
+                          ) : (
+                            <p className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
+                              {editSupport.reason}
+                            </p>
+                          );
+                        })()}
                       </div>
                     ) : (
                       <p className="rounded-xl bg-slate-50 px-3 py-2.5 text-xs text-slate-600">

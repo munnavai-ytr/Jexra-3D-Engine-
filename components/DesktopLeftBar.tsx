@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  BoxSelect,
   Film,
   Maximize2,
   Move,
@@ -16,10 +17,13 @@ interface DesktopLeftBarProps {
   addOpen: boolean;
   aiOpen: boolean;
   animateMode: boolean;
+  editModeActive?: boolean;
+  canEditMesh?: boolean;
   transformMode: TransformMode;
   hasSelection: boolean;
   onToggleAdd: () => void;
   onSetTransformMode: (mode: TransformMode) => void;
+  onToggleEditMode?: () => void;
   onToggleAi: () => void;
   onToggleAnimate: () => void;
   onResetCamera: () => void;
@@ -81,10 +85,13 @@ export function DesktopLeftBar({
   addOpen,
   aiOpen,
   animateMode,
+  editModeActive = false,
+  canEditMesh = false,
   transformMode,
   hasSelection,
   onToggleAdd,
   onSetTransformMode,
+  onToggleEditMode,
   onToggleAi,
   onToggleAnimate,
   onResetCamera,
@@ -127,6 +134,22 @@ export function DesktopLeftBar({
           active={transformMode === 'scale'}
           onClick={() => onSetTransformMode('scale')}
         />
+        {onToggleEditMode && (
+          <LeftToolButton
+            label="Edit"
+            tooltip={
+              editModeActive
+                ? 'Exit Edit Mode (Tab)'
+                : canEditMesh
+                  ? 'Edit Mesh (Tab)'
+                  : 'Select a basic shape to edit mesh'
+            }
+            icon={<BoxSelect className="h-4.5 w-4.5" />}
+            active={editModeActive}
+            disabled={!editModeActive && !canEditMesh}
+            onClick={onToggleEditMode}
+          />
+        )}
 
         <div className="my-1.5 h-px w-9 bg-slate-200" aria-hidden="true" />
 

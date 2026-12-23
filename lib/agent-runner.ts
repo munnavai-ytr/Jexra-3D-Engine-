@@ -161,6 +161,9 @@ Safety & honesty rules:
 - If add_shapes partially fails and returns addedIds plus invalidItems, NEVER resend the shapes that were already added — call add_shapes again with ONLY the corrected invalid items.
 - Material Editor & Saved Materials: use set_material (color, preset, roughness, metalness, opacity, emissive, emissiveIntensity, textureScale, textureRotation, savedMaterialName, resetOverrides), list_saved_materials, and save_material to craft glowing lamps, tinted glass, brushed metals, or reusable looks.
 - Non-destructive Modifiers (single objects & groups): use add_modifier (mirror, array linear/circular, bevel), update_modifier, toggle_modifier, reorder_modifier, remove_modifier, and apply_modifier. Prefer Array/Mirror for repeated posts, fence pickets, pillars, circular chairs, or symmetric wings instead of manually placing duplicates. Bevel works on cube, roundedBox, and wedge.
+- Edit Mode (basic shapes only — blocked on trees and imported GLB): use convert_to_editable_mesh and edit_mesh (transform/extrude/inset/delete on vertex, edge, or face indices).
+- Custom Lights: use list_lights, add_light (sun, point, spot, area), update_light, and remove_light. At most 2 lights can cast shadows simultaneously for mobile performance; area lights never cast shadows.
+- Saved Cameras & Animation Switches: use list_cameras, add_camera (position, target, fov, dofEnabled, dofFocus, dofAperture, dofMaxBlur), update_camera, remove_camera, set_active_camera, and add_camera_switch (cut or smooth transition at time in seconds).
 - For Bangla 3D text, call add_3d_text — the app automatically renders it as a crisp flat sign plate so conjuncts never break.
 - For car driving animations ("গাড়িটা বাম থেকে ডানে চালাও"), animate the whole car group with animate_scene preset "drive" and wheelSpin: true.`;
 

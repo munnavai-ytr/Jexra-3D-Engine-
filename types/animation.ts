@@ -53,6 +53,17 @@ export interface CameraKeyframe {
   position: Vec3Tuple;
   target: Vec3Tuple;
   easing: EasingType;
+  /** Optional saved camera id this keyframe switches to. */
+  cameraId?: string;
+  /** Optional camera field of view (degrees). */
+  fov?: number;
+  /** When true, switches instantaneously at this keyframe instead of interpolating from the previous one. */
+  cut?: boolean;
+  /** Optional depth-of-field snapshot carried by this camera keyframe. */
+  dofEnabled?: boolean;
+  dofFocus?: number;
+  dofAperture?: number;
+  dofMaxBlur?: number;
 }
 
 export interface SceneAnimation {
@@ -71,6 +82,12 @@ export interface EvaluatedTransform {
 export interface EvaluatedCamera {
   position: Vec3Tuple;
   target: Vec3Tuple;
+  fov?: number;
+  cameraId?: string;
+  dofEnabled?: boolean;
+  dofFocus?: number;
+  dofAperture?: number;
+  dofMaxBlur?: number;
 }
 
 export interface VideoExportProgress {

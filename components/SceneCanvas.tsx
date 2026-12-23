@@ -9,8 +9,12 @@ import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
+import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import {
+  EditModeState,
+  EditableMeshData,
   EnvironmentPresetId,
   GroupModifiersMap,
   MaterialOverride,
@@ -18,12 +22,23 @@ import {
   ModifierItem,
   PrimitiveShapeType,
   QualityLevel,
+  SceneCamera,
+  SceneLight,
   SceneObject,
   StudioSettings,
   TransformMode,
   Vec3Tuple,
 } from '@/types/scene';
 import { SceneAnimation } from '@/types/animation';
+import {
+  applyTransformToMeshSelection,
+  buildGeometryFromEditableMesh,
+  computeSelectionCentroid,
+  deriveMeshEdges,
+  getVertexPos,
+  serializeEditableMeshSignature,
+} from '@/lib/editable-mesh';
+import { MAX_SHADOW_LIGHTS } from '@/lib/lights-cameras';
 import {
   SceneBounds,
   computeGroupRestCentroid,
@@ -100,8 +115,8 @@ export interface SceneCanvasHandle {
   captureThumbnail: () => string | null;
   exportPng: (fileName: string) => void;
   exportGlb: (fileName: string) => Promise<void>;
-  getCameraPose: () => { position: Vec3Tuple; target: Vec3Tuple };
-  setCameraPose: (position: Vec3Tuple, target: Vec3Tuple) => void;
+  getCameraPose: () => { position: Vec3Tuple; target: Vec3Tuple; fov: number };
+  setCameraPose: (position: Vec3Tuple, target: Vec3Tuple, fov?: number) => void;
   getSceneBounds: () => SceneBounds | null;
   applyPreviewTime: (timeSeconds: number, applyCamera: boolean) => void;
   prepareVideoExport: (width: number, height: number) => void;
@@ -113,6 +128,12 @@ export interface SceneCanvasHandle {
 interface SceneCanvasProps {
   objects: SceneObject[];
   groupModifiers?: GroupModifiersMap;
+  lights?: SceneLight[];
+  selectedLightId?: string | null;
+  cameras?: SceneCamera[];
+  activeCameraId?: string | null;
+  selectedCameraId?: string | null;
+  editMode?: EditModeState | null;
   selectedIds: string[];
   transformMode: TransformMode | null;
   settings: StudioSettings;
@@ -123,6 +144,10 @@ interface SceneCanvasProps {
   isPlaying?: boolean;
   onSelectObject: (id: string | null) => void;
   onTransformCommit: (updates: TransformUpdateItem[]) => void;
+  onSelectLight?: (id: string | null) => void;
+  onSelectCamera?: (id: string | null) => void;
+  onSelectSubElement?: (index: number, additive: boolean) => void;
+  onEditMeshChange?: (objectId: string, nextMesh: EditableMeshData, commit: boolean) => void;
   uiScale?: number;
 }
 
@@ -242,11 +267,12 @@ function createPrimitiveMesh(
   const matPreset: MaterialPresetId = item.material ?? 'matte';
   const ov = item.materialOverride;
   const activeBevel = getActiveBevelModifier(getCombinedModifiersForItem(item, groupModifiers));
-  const geo =
-    activeBevel && (item.type === 'cube' || item.type === 'roundedBox' || item.type === 'wedge')
+  const geo = item.editableMesh
+    ? buildGeometryFromEditableMesh(item.editableMesh)
+    : activeBevel && (item.type === 'cube' || item.type === 'roundedBox' || item.type === 'wedge')
       ? createBeveledGeometry(item.type, activeBevel, quality)
       : createProceduralGeometry(item.type as PrimitiveShapeType, quality);
-  if (TEXTURED_MATERIALS.has(matPreset) || Boolean(ov?.textureAssetId)) {
+  if (!item.editableMesh && (TEXTURED_MATERIALS.has(matPreset) || Boolean(ov?.textureAssetId))) {
     applyConsistentWorldUvs(
       geo,
       item.type as PrimitiveShapeType,
@@ -309,7 +335,10 @@ function getBuildSignature(
       TEXTURED_MATERIALS.has(matPreset) || item.materialOverride?.textureAssetId
         ? `${Math.round(item.scale[0] * 10)}_${Math.round(item.scale[1] * 10)}_${Math.round(item.scale[2] * 10)}`
         : '';
-    return `prim:${item.type}:${matPreset}:${item.color.trim().toLowerCase()}:${quality}:${scaleKey}:${ovKey}:${customTexLoaded ? '1' : '0'}:${bevelKey}`;
+    const meshKey = item.editableMesh
+      ? `em:${serializeEditableMeshSignature(item.editableMesh)}`
+      : '';
+    return `prim:${item.type}:${matPreset}:${item.color.trim().toLowerCase()}:${quality}:${scaleKey}:${ovKey}:${customTexLoaded ? '1' : '0'}:${bevelKey}:${meshKey}`;
   }
   if (item.type === 'text') {
     const bangla = Boolean(item.isBangla || (item.text && hasBanglaText(item.text)));
@@ -421,6 +450,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     {
       objects,
       groupModifiers = {},
+      lights = [],
+      selectedLightId = null,
+      cameras = [],
+      activeCameraId = null,
+      selectedCameraId = null,
+      editMode = null,
       selectedIds,
       transformMode,
       settings,
@@ -431,6 +466,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       isPlaying = false,
       onSelectObject,
       onTransformCommit,
+      onSelectLight,
+      onSelectCamera,
+      onSelectSubElement,
+      onEditMeshChange,
       uiScale = 1,
     },
     ref,
@@ -440,8 +479,18 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
     const onSelectRef = useRef(onSelectObject);
     const onCommitRef = useRef(onTransformCommit);
+    const onSelectLightRef = useRef(onSelectLight);
+    const onSelectCameraRef = useRef(onSelectCamera);
+    const onSelectSubElementRef = useRef(onSelectSubElement);
+    const onEditMeshChangeRef = useRef(onEditMeshChange);
     const objectsRef = useRef(objects);
     const groupModifiersRef = useRef<GroupModifiersMap>(groupModifiers);
+    const lightsRef = useRef<SceneLight[]>(lights);
+    const selectedLightIdRef = useRef<string | null>(selectedLightId);
+    const camerasRef = useRef<SceneCamera[]>(cameras);
+    const activeCameraIdRef = useRef<string | null>(activeCameraId);
+    const selectedCameraIdRef = useRef<string | null>(selectedCameraId);
+    const editModeRef = useRef<EditModeState | null>(editMode);
     const selectedIdsRef = useRef(selectedIds);
     const transformModeRef = useRef(transformMode);
     const settingsRef = useRef(settings);
@@ -454,8 +503,18 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
     onSelectRef.current = onSelectObject;
     onCommitRef.current = onTransformCommit;
+    onSelectLightRef.current = onSelectLight;
+    onSelectCameraRef.current = onSelectCamera;
+    onSelectSubElementRef.current = onSelectSubElement;
+    onEditMeshChangeRef.current = onEditMeshChange;
     objectsRef.current = objects;
     groupModifiersRef.current = groupModifiers;
+    lightsRef.current = lights;
+    selectedLightIdRef.current = selectedLightId;
+    camerasRef.current = cameras;
+    activeCameraIdRef.current = activeCameraId;
+    selectedCameraIdRef.current = selectedCameraId;
+    editModeRef.current = editMode;
     selectedIdsRef.current = selectedIds;
     transformModeRef.current = transformMode;
     settingsRef.current = settings;
@@ -471,12 +530,15 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       syncSelection: () => void;
       syncSettings: () => void;
       syncEnvironment: () => void;
+      syncCustomLights: () => void;
+      syncSavedCameras: () => void;
+      syncEditOverlay: () => void;
       resetCamera: () => void;
       captureThumbnail: () => string | null;
       exportPng: (fileName: string) => void;
       exportGlb: (fileName: string) => Promise<void>;
-      getCameraPose: () => { position: Vec3Tuple; target: Vec3Tuple };
-      setCameraPose: (position: Vec3Tuple, target: Vec3Tuple) => void;
+      getCameraPose: () => { position: Vec3Tuple; target: Vec3Tuple; fov: number };
+      setCameraPose: (position: Vec3Tuple, target: Vec3Tuple, fov?: number) => void;
       getSceneBounds: () => SceneBounds | null;
       applyPreviewTime: (timeSeconds: number, applyCamera: boolean) => void;
       prepareVideoExport: (width: number, height: number) => void;
@@ -496,9 +558,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         apiRef.current?.getCameraPose() ?? {
           position: [DEFAULT_CAM_POS.x, DEFAULT_CAM_POS.y, DEFAULT_CAM_POS.z],
           target: [DEFAULT_CAM_TARGET.x, DEFAULT_CAM_TARGET.y, DEFAULT_CAM_TARGET.z],
+          fov: 45,
         },
-      setCameraPose: (position: Vec3Tuple, target: Vec3Tuple) =>
-        apiRef.current?.setCameraPose(position, target),
+      setCameraPose: (position: Vec3Tuple, target: Vec3Tuple, fov?: number) =>
+        apiRef.current?.setCameraPose(position, target, fov),
       getSceneBounds: () => apiRef.current?.getSceneBounds() ?? null,
       applyPreviewTime: (timeSeconds: number, applyCamera: boolean) =>
         apiRef.current?.applyPreviewTime(timeSeconds, applyCamera),
@@ -605,17 +668,24 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       const _instQuat = new THREE.Quaternion();
       const _instScale = new THREE.Vector3();
 
-      // Half-res Depth AO pipeline with WebGL2 MSAA render target (keeps edges razor sharp!)
+      // Half-res Depth AO + optional Bokeh DoF pipeline with WebGL2 MSAA render target
       let composer: EffectComposer | null = null;
       let composerTarget: THREE.WebGLRenderTarget | null = null;
       let aoPass: ShaderPass | null = null;
+      let bokehPass: BokehPass | null = null;
       let depthTarget: THREE.WebGLRenderTarget | null = null;
+      const activeDofState = {
+        enabled: false,
+        focus: 8,
+        aperture: 0.008,
+        maxblur: 0.006,
+      };
       const depthOverrideMat = new THREE.MeshDepthMaterial({
         depthPacking: THREE.RGBADepthPacking,
       });
 
       const ensureAoPipeline = (w: number, h: number) => {
-        if (isSoftwareGl || activeQuality !== 'high') return;
+        if (isSoftwareGl || (activeQuality !== 'high' && !activeDofState.enabled)) return;
         const safeW = Math.max(1, Math.round(w));
         const safeH = Math.max(1, Math.round(h));
         const dw = Math.max(1, Math.round(safeW * 0.5));
@@ -636,9 +706,16 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           composer.setSize(safeW, safeH);
           const renderPass = new RenderPass(scene, camera);
           aoPass = new ShaderPass(AO_COMPOSITE_SHADER);
+          bokehPass = new BokehPass(scene, camera, {
+            focus: activeDofState.focus,
+            aperture: activeDofState.aperture * 0.015,
+            maxblur: activeDofState.maxblur,
+          });
+          bokehPass.enabled = activeDofState.enabled;
           const outputPass = new OutputPass();
           composer.addPass(renderPass);
           composer.addPass(aoPass);
+          composer.addPass(bokehPass);
           composer.addPass(outputPass);
         } else {
           composer.setPixelRatio(pr);
@@ -656,6 +733,13 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           aoPass.uniforms.tDepth.value = depthTarget.texture;
           aoPass.uniforms.resolution.value.set(dw, dh);
         }
+        if (bokehPass) {
+          bokehPass.enabled = activeDofState.enabled;
+          const u = bokehPass.uniforms as Record<string, { value: number }>;
+          if (u.focus) u.focus.value = activeDofState.focus;
+          if (u.aperture) u.aperture.value = activeDofState.aperture * 0.015;
+          if (u.maxblur) u.maxblur.value = activeDofState.maxblur;
+        }
       };
 
       const disposeAoPipeline = () => {
@@ -666,6 +750,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         composerTarget?.dispose();
         composerTarget = null;
         aoPass = null;
+        bokehPass = null;
       };
 
       const getShadowMapSize = (q: QualityLevel): number => {
@@ -828,6 +913,45 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       modifierReplicasGroup.name = '__modifier_replicas';
       scene.add(modifierReplicasGroup);
       let lastReplicaSig = '';
+
+      // Initialize RectAreaLight LTC lookup textures once on GPU
+      if (!isSoftwareGl) {
+        RectAreaLightUniformsLib.init();
+      }
+
+      // Dedicated groups for custom lights, light helpers, camera helpers, and Edit Mode overlay
+      const customLightsGroup = new THREE.Group();
+      customLightsGroup.name = '__custom_lights';
+      scene.add(customLightsGroup);
+
+      const lightHelpersGroup = new THREE.Group();
+      lightHelpersGroup.name = '__light_helpers';
+      scene.add(lightHelpersGroup);
+
+      const cameraHelpersGroup = new THREE.Group();
+      cameraHelpersGroup.name = '__camera_helpers';
+      scene.add(cameraHelpersGroup);
+
+      const editOverlayGroup = new THREE.Group();
+      editOverlayGroup.name = '__edit_overlay';
+      scene.add(editOverlayGroup);
+
+      const editPivotDummy = new THREE.Object3D();
+      editPivotDummy.name = '__edit_pivot';
+      scene.add(editPivotDummy);
+      let editDragSnapshot: {
+        objectId: string;
+        baseMesh: EditableMeshData;
+        pivotLocal: THREE.Vector3;
+        startWorldQuat: THREE.Quaternion;
+        startScale: THREE.Vector3;
+        startPivotPos: THREE.Vector3;
+        startPivotQuat: THREE.Quaternion;
+        startPivotScale: THREE.Vector3;
+        lastMesh: EditableMeshData;
+      } | null = null;
+      let lastAppliedCameraId: string | null = null;
+      let freeViewCameraBackup: { pos: THREE.Vector3; target: THREE.Vector3; fov: number } | null = null;
 
       // Map of SceneObject id -> Object3D root + build signature
       const objectMap = new Map<string, THREE.Object3D>();
@@ -1056,6 +1180,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         if (activeQuality === 'high' && !isSoftwareGl) {
           ensureAoPipeline(w, h);
+        } else if (activeDofState.enabled && !isSoftwareGl) {
+          ensureAoPipeline(w, h);
         } else {
           disposeAoPipeline();
         }
@@ -1071,59 +1197,88 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             updateNatureLod(obj, camera);
           }
         }
-        if (!isSoftwareGl && activeQuality === 'high' && composer && depthTarget && aoPass) {
-          const prevGrid = gridHelper.visible;
-          const prevOrigin = originGroup.visible;
-          const prevBox = selectionBox.visible;
-          const prevGizmo = transformHelper.visible;
-          const prevFloor = floorMesh.visible;
-          const prevHaze = horizonHaze.mesh.visible;
-          const prevContacts = contactShadowGroup.visible;
-          const prevBg = scene.background;
-          const hiddenTransparent: THREE.Object3D[] = [];
+        const useComposer =
+          !isSoftwareGl && (activeQuality === 'high' || activeDofState.enabled);
+        if (useComposer && !composer) {
+          const cs = new THREE.Vector2();
+          renderer.getSize(cs);
+          ensureAoPipeline(cs.x || container?.clientWidth || 1, cs.y || container?.clientHeight || 1);
+        }
 
-          // Depth pre-pass for contact & crevice AO (only solid scene objects + ground)
-          gridHelper.visible = false;
-          originGroup.visible = false;
-          selectionBox.visible = false;
-          transformHelper.visible = false;
-          floorMesh.visible = false;
-          horizonHaze.mesh.visible = false;
-          contactShadowGroup.visible = false;
-          scene.background = null;
-
-          for (const root of objectMap.values()) {
-            root.traverse((node) => {
-              if (node.visible && node.userData?.isTransparent === true) {
-                node.visible = false;
-                hiddenTransparent.push(node);
-              }
-            });
+        if (useComposer && composer && depthTarget && aoPass) {
+          const useAo = activeQuality === 'high';
+          aoPass.enabled = useAo;
+          if (bokehPass) {
+            bokehPass.enabled = activeDofState.enabled;
+            const u = bokehPass.uniforms as Record<string, { value: number }>;
+            if (u.focus) u.focus.value = activeDofState.focus;
+            if (u.aperture) u.aperture.value = activeDofState.aperture * 0.015;
+            if (u.maxblur) u.maxblur.value = activeDofState.maxblur;
           }
 
-          scene.overrideMaterial = depthOverrideMat;
+          if (useAo) {
+            const prevGrid = gridHelper.visible;
+            const prevOrigin = originGroup.visible;
+            const prevBox = selectionBox.visible;
+            const prevGizmo = transformHelper.visible;
+            const prevFloor = floorMesh.visible;
+            const prevHaze = horizonHaze.mesh.visible;
+            const prevContacts = contactShadowGroup.visible;
+            const prevLightHelpers = lightHelpersGroup.visible;
+            const prevCamHelpers = cameraHelpersGroup.visible;
+            const prevEditOverlay = editOverlayGroup.visible;
+            const prevBg = scene.background;
+            const hiddenTransparent: THREE.Object3D[] = [];
 
-          renderer.setRenderTarget(depthTarget);
-          renderer.setClearColor(0xffffff, 1);
-          renderer.clear();
-          renderer.render(scene, camera);
+            // Depth pre-pass for contact & crevice AO (only solid scene objects + ground)
+            gridHelper.visible = false;
+            originGroup.visible = false;
+            selectionBox.visible = false;
+            transformHelper.visible = false;
+            floorMesh.visible = false;
+            horizonHaze.mesh.visible = false;
+            contactShadowGroup.visible = false;
+            lightHelpersGroup.visible = false;
+            cameraHelpersGroup.visible = false;
+            editOverlayGroup.visible = false;
+            scene.background = null;
 
-          scene.overrideMaterial = null;
-          renderer.setRenderTarget(null);
-          scene.background = prevBg;
-          for (const node of hiddenTransparent) {
-            node.visible = true;
+            for (const root of objectMap.values()) {
+              root.traverse((node) => {
+                if (node.visible && node.userData?.isTransparent === true) {
+                  node.visible = false;
+                  hiddenTransparent.push(node);
+                }
+              });
+            }
+
+            scene.overrideMaterial = depthOverrideMat;
+
+            renderer.setRenderTarget(depthTarget);
+            renderer.setClearColor(0xffffff, 1);
+            renderer.clear();
+            renderer.render(scene, camera);
+
+            scene.overrideMaterial = null;
+            renderer.setRenderTarget(null);
+            scene.background = prevBg;
+            for (const node of hiddenTransparent) {
+              node.visible = true;
+            }
+            gridHelper.visible = prevGrid;
+            originGroup.visible = prevOrigin;
+            selectionBox.visible = prevBox;
+            transformHelper.visible = prevGizmo;
+            floorMesh.visible = prevFloor;
+            horizonHaze.mesh.visible = prevHaze;
+            contactShadowGroup.visible = prevContacts;
+            lightHelpersGroup.visible = prevLightHelpers;
+            cameraHelpersGroup.visible = prevCamHelpers;
+            editOverlayGroup.visible = prevEditOverlay;
+
+            aoPass.uniforms.cameraNear.value = camera.near;
+            aoPass.uniforms.cameraFar.value = camera.far;
           }
-          gridHelper.visible = prevGrid;
-          originGroup.visible = prevOrigin;
-          selectionBox.visible = prevBox;
-          transformHelper.visible = prevGizmo;
-          floorMesh.visible = prevFloor;
-          horizonHaze.mesh.visible = prevHaze;
-          contactShadowGroup.visible = prevContacts;
-
-          aoPass.uniforms.cameraNear.value = camera.near;
-          aoPass.uniforms.cameraFar.value = camera.far;
           composer.render();
           return;
         }
@@ -1438,6 +1593,16 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           if (camPose) {
             camera.position.set(camPose.position[0], camPose.position[1], camPose.position[2]);
             orbitControls.target.set(camPose.target[0], camPose.target[1], camPose.target[2]);
+            if (typeof camPose.fov === 'number' && Math.abs(camera.fov - camPose.fov) > 0.05) {
+              camera.fov = Math.max(15, Math.min(110, camPose.fov));
+              camera.updateProjectionMatrix();
+            }
+            if (camPose.dofEnabled !== undefined) {
+              activeDofState.enabled = Boolean(camPose.dofEnabled);
+              activeDofState.focus = camPose.dofFocus ?? 8;
+              activeDofState.aperture = camPose.dofAperture ?? 0.008;
+              activeDofState.maxblur = camPose.dofMaxBlur ?? 0.006;
+            }
             orbitControls.update();
           }
         }
@@ -1625,6 +1790,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           const matPreset: MaterialPresetId = item.material ?? 'matte';
           if (matPreset === 'glass' || matPreset === 'water') continue;
           if (item.materialOverride) continue;
+          if (item.editableMesh) continue;
           if (item.modifiers?.some((m) => m.enabled)) continue;
           if (
             item.groupId &&
@@ -1999,6 +2165,403 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           transformHelper.visible = true;
         }
 
+        if (editModeRef.current?.active && editModeRef.current.objectId) {
+          syncEditOverlay();
+          return;
+        }
+
+        requestRender();
+      }
+
+      function clearGroupSubtree(group: THREE.Group) {
+        while (group.children.length > 0) {
+          const child = group.children[0];
+          group.remove(child);
+          disposeObjectSubtree(child);
+        }
+      }
+
+      function syncCustomLights() {
+        clearGroupSubtree(customLightsGroup);
+        clearGroupSubtree(lightHelpersGroup);
+        const list = lightsRef.current ?? [];
+        const selId = selectedLightIdRef.current;
+        const canShadow = !isSoftwareGl && settingsRef.current.showShadows;
+        let usedShadows = 0;
+
+        for (const l of list) {
+          if (!l.enabled) continue;
+          const color = new THREE.Color(l.color || '#ffffff');
+          const wantsShadow = canShadow && l.castShadow && l.type !== 'area' && usedShadows < MAX_SHADOW_LIGHTS;
+          if (wantsShadow) usedShadows++;
+
+          let markerColor = '#f59e0b';
+
+          if (l.type === 'sun') {
+            const dir = new THREE.DirectionalLight(color, l.intensity);
+            dir.position.set(l.position[0], l.position[1], l.position[2]);
+            dir.target.position.set(l.target[0], l.target[1], l.target[2]);
+            if (wantsShadow) {
+              dir.castShadow = true;
+              const sm = activeQuality === 'low' ? 512 : 1024;
+              dir.shadow.mapSize.set(sm, sm);
+              dir.shadow.bias = -0.0005;
+              dir.shadow.normalBias = 0.02;
+              dir.shadow.radius = 2.5;
+              dir.shadow.camera.left = -12;
+              dir.shadow.camera.right = 12;
+              dir.shadow.camera.top = 12;
+              dir.shadow.camera.bottom = -12;
+              dir.shadow.camera.near = 0.5;
+              dir.shadow.camera.far = 60;
+            }
+            customLightsGroup.add(dir);
+            customLightsGroup.add(dir.target);
+            markerColor = '#f59e0b';
+          } else if (l.type === 'point') {
+            const pt = new THREE.PointLight(color, l.intensity, l.distance, 2);
+            pt.position.set(l.position[0], l.position[1], l.position[2]);
+            if (wantsShadow) {
+              pt.castShadow = true;
+              pt.shadow.mapSize.set(512, 512);
+              pt.shadow.bias = -0.003;
+            }
+            customLightsGroup.add(pt);
+            markerColor = '#fb923c';
+          } else if (l.type === 'spot') {
+            const sp = new THREE.SpotLight(
+              color,
+              l.intensity,
+              l.distance,
+              THREE.MathUtils.degToRad(Math.max(5, Math.min(85, l.angle))),
+              l.penumbra,
+              2,
+            );
+            sp.position.set(l.position[0], l.position[1], l.position[2]);
+            sp.target.position.set(l.target[0], l.target[1], l.target[2]);
+            if (wantsShadow) {
+              sp.castShadow = true;
+              sp.shadow.mapSize.set(512, 512);
+              sp.shadow.bias = -0.0006;
+              sp.shadow.radius = 2.2;
+            }
+            customLightsGroup.add(sp);
+            customLightsGroup.add(sp.target);
+            markerColor = '#38bdf8';
+          } else if (l.type === 'area' && !isSoftwareGl) {
+            const rect = new THREE.RectAreaLight(color, l.intensity, l.width, l.height);
+            rect.position.set(l.position[0], l.position[1], l.position[2]);
+            rect.lookAt(l.target[0], l.target[1], l.target[2]);
+            customLightsGroup.add(rect);
+            markerColor = '#a78bfa';
+          }
+
+          // Clean clickable marker sphere + direction ray
+          const isSel = l.id === selId;
+          const markerGroup = new THREE.Group();
+          markerGroup.position.set(l.position[0], l.position[1], l.position[2]);
+          const sphere = new THREE.Mesh(
+            new THREE.SphereGeometry(isSel ? 0.24 : 0.17, 12, 10),
+            new THREE.MeshBasicMaterial({
+              color: isSel ? '#2563eb' : l.color || markerColor,
+              depthTest: false,
+              transparent: true,
+              opacity: isSel ? 0.95 : 0.8,
+            }),
+          );
+          sphere.renderOrder = 950;
+          sphere.userData.lightId = l.id;
+          markerGroup.add(sphere);
+
+          const ring = new THREE.Mesh(
+            new THREE.TorusGeometry(isSel ? 0.34 : 0.24, 0.025, 8, 20),
+            new THREE.MeshBasicMaterial({
+              color: isSel ? '#2563eb' : markerColor,
+              depthTest: false,
+              transparent: true,
+              opacity: isSel ? 0.95 : 0.55,
+            }),
+          );
+          ring.renderOrder = 950;
+          ring.userData.lightId = l.id;
+          markerGroup.add(ring);
+
+          if (l.type === 'sun' || l.type === 'spot' || l.type === 'area') {
+            const rayGeo = new THREE.BufferGeometry().setFromPoints([
+              new THREE.Vector3(l.position[0], l.position[1], l.position[2]),
+              new THREE.Vector3(l.target[0], l.target[1], l.target[2]),
+            ]);
+            const rayLine = new THREE.Line(
+              rayGeo,
+              new THREE.LineBasicMaterial({
+                color: isSel ? '#2563eb' : markerColor,
+                transparent: true,
+                opacity: isSel ? 0.75 : 0.3,
+              }),
+            );
+            lightHelpersGroup.add(rayLine);
+          }
+
+          lightHelpersGroup.add(markerGroup);
+        }
+
+        requestRender();
+      }
+
+      function syncSavedCameras() {
+        clearGroupSubtree(cameraHelpersGroup);
+        const list = camerasRef.current ?? [];
+        const activeId = activeCameraIdRef.current;
+        const selId = selectedCameraIdRef.current;
+
+        // Draw minimal wireframe frustum markers for non-active saved cameras
+        for (const camItem of list) {
+          if (camItem.id === activeId) continue;
+          const isSel = camItem.id === selId;
+          const holder = new THREE.Group();
+          holder.position.set(camItem.position[0], camItem.position[1], camItem.position[2]);
+          holder.lookAt(camItem.target[0], camItem.target[1], camItem.target[2]);
+
+          const body = new THREE.Mesh(
+            new THREE.BoxGeometry(0.32, 0.24, 0.42),
+            new THREE.MeshBasicMaterial({
+              color: isSel ? '#2563eb' : '#0f172a',
+              transparent: true,
+              opacity: isSel ? 0.9 : 0.72,
+            }),
+          );
+          body.userData.cameraId = camItem.id;
+          holder.add(body);
+
+          const lens = new THREE.Mesh(
+            new THREE.ConeGeometry(0.24, 0.42, 4),
+            new THREE.MeshBasicMaterial({
+              color: isSel ? '#2563eb' : '#475569',
+              wireframe: true,
+            }),
+          );
+          lens.rotation.x = -Math.PI / 2;
+          lens.rotation.y = Math.PI / 4;
+          lens.position.z = 0.36;
+          lens.userData.cameraId = camItem.id;
+          holder.add(lens);
+
+          cameraHelpersGroup.add(holder);
+        }
+
+        // Handle active look-through camera & DoF sync
+        const activeCam = activeId ? list.find((c) => c.id === activeId) ?? null : null;
+        if (activeCam) {
+          if (lastAppliedCameraId === null) {
+            freeViewCameraBackup = {
+              pos: camera.position.clone(),
+              target: orbitControls.target.clone(),
+              fov: camera.fov,
+            };
+          }
+          if (!animateModeRef.current || !isPlayingRef.current) {
+            camera.position.set(activeCam.position[0], activeCam.position[1], activeCam.position[2]);
+            orbitControls.target.set(activeCam.target[0], activeCam.target[1], activeCam.target[2]);
+            camera.fov = Math.max(15, Math.min(110, activeCam.fov));
+            camera.updateProjectionMatrix();
+            orbitControls.update();
+          }
+          activeDofState.enabled = Boolean(activeCam.dofEnabled);
+          activeDofState.focus = activeCam.dofFocus;
+          activeDofState.aperture = activeCam.dofAperture;
+          activeDofState.maxblur = activeCam.dofMaxBlur;
+          lastAppliedCameraId = activeCam.id;
+        } else {
+          if (lastAppliedCameraId !== null && freeViewCameraBackup) {
+            camera.position.copy(freeViewCameraBackup.pos);
+            orbitControls.target.copy(freeViewCameraBackup.target);
+            camera.fov = freeViewCameraBackup.fov;
+            camera.updateProjectionMatrix();
+            orbitControls.update();
+            freeViewCameraBackup = null;
+          }
+          lastAppliedCameraId = null;
+          activeDofState.enabled = false;
+        }
+
+        const sz = new THREE.Vector2();
+        renderer.getSize(sz);
+        if (!isSoftwareGl && (activeQuality === 'high' || activeDofState.enabled)) {
+          ensureAoPipeline(sz.x || container?.clientWidth || 1, sz.y || container?.clientHeight || 1);
+        } else if (activeQuality !== 'high') {
+          disposeAoPipeline();
+        }
+        requestRender();
+      }
+
+      function syncEditOverlay() {
+        clearGroupSubtree(editOverlayGroup);
+        const em = editModeRef.current;
+        if (!em || !em.active || !em.objectId) {
+          if (transformControls.object === editPivotDummy) {
+            transformControls.detach();
+          }
+          return;
+        }
+
+        const targetItem = objectsRef.current.find((o) => o.id === em.objectId);
+        const targetObj3D = objectMap.get(em.objectId);
+        if (!targetItem || !targetItem.editableMesh || !targetObj3D) {
+          if (transformControls.object === editPivotDummy) {
+            transformControls.detach();
+          }
+          return;
+        }
+
+        targetObj3D.updateMatrixWorld(true);
+        const mesh = targetItem.editableMesh;
+        const matWorld = targetObj3D.matrixWorld;
+        const selSet = new Set(em.selectedIndices);
+
+        // Wireframe topology edges
+        const edges = deriveMeshEdges(mesh.faces);
+        const wirePts: number[] = [];
+        for (const e of edges) {
+          const a = getVertexPos(mesh, e.a).applyMatrix4(matWorld);
+          const b = getVertexPos(mesh, e.b).applyMatrix4(matWorld);
+          wirePts.push(a.x, a.y, a.z, b.x, b.y, b.z);
+        }
+        const wireGeo = new THREE.BufferGeometry();
+        wireGeo.setAttribute('position', new THREE.Float32BufferAttribute(wirePts, 3));
+        const wireLines = new THREE.LineSegments(
+          wireGeo,
+          new THREE.LineBasicMaterial({
+            color: '#0f172a',
+            depthTest: false,
+            transparent: true,
+            opacity: 0.72,
+          }),
+        );
+        wireLines.renderOrder = 980;
+        editOverlayGroup.add(wireLines);
+
+        const distScale = Math.max(
+          0.55,
+          Math.min(1.8, camera.position.distanceTo(targetObj3D.position) * 0.085),
+        );
+
+        if (em.subMode === 'vertex') {
+          const vCount = Math.floor(mesh.positions.length / 3);
+          const hitGeo = new THREE.SphereGeometry(0.11 * distScale, 10, 8);
+          for (let vi = 0; vi < vCount; vi++) {
+            const p = getVertexPos(mesh, vi).applyMatrix4(matWorld);
+            const isSel = selSet.has(vi);
+            const dot = new THREE.Mesh(
+              hitGeo.clone(),
+              new THREE.MeshBasicMaterial({
+                color: isSel ? '#2563eb' : '#f97316',
+                depthTest: false,
+                transparent: true,
+                opacity: isSel ? 1 : 0.92,
+              }),
+            );
+            dot.position.copy(p);
+            dot.scale.setScalar(isSel ? 1.25 : 0.95);
+            dot.renderOrder = 995;
+            dot.userData.editKind = 'vertex';
+            dot.userData.editIndex = vi;
+            editOverlayGroup.add(dot);
+          }
+          hitGeo.dispose();
+        } else if (em.subMode === 'edge') {
+          for (const e of edges) {
+            const a = getVertexPos(mesh, e.a).applyMatrix4(matWorld);
+            const b = getVertexPos(mesh, e.b).applyMatrix4(matWorld);
+            const mid = new THREE.Vector3().addVectors(a, b).multiplyScalar(0.5);
+            const len = Math.max(0.05, a.distanceTo(b));
+            const isSel = selSet.has(e.index);
+            const cyl = new THREE.Mesh(
+              new THREE.CylinderGeometry((isSel ? 0.055 : 0.036) * distScale, (isSel ? 0.055 : 0.036) * distScale, len, 6, 1),
+              new THREE.MeshBasicMaterial({
+                color: isSel ? '#2563eb' : '#fb923c',
+                depthTest: false,
+                transparent: true,
+                opacity: isSel ? 0.95 : 0.65,
+              }),
+            );
+            cyl.position.copy(mid);
+            const dir = new THREE.Vector3().subVectors(b, a).normalize();
+            cyl.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+            cyl.renderOrder = 990;
+            cyl.userData.editKind = 'edge';
+            cyl.userData.editIndex = e.index;
+            editOverlayGroup.add(cyl);
+          }
+        } else {
+          // Face highlights + large touchable center handles
+          for (let fi = 0; fi < mesh.faces.length; fi++) {
+            const face = mesh.faces[fi];
+            if (face.length < 3) continue;
+            const isSel = selSet.has(fi);
+            const verts = face.map((vi) => getVertexPos(mesh, vi).applyMatrix4(matWorld));
+            const triPts: number[] = [];
+            for (let i = 1; i < verts.length - 1; i++) {
+              triPts.push(
+                verts[0].x, verts[0].y, verts[0].z,
+                verts[i].x, verts[i].y, verts[i].z,
+                verts[i + 1].x, verts[i + 1].y, verts[i + 1].z,
+              );
+            }
+            const fGeo = new THREE.BufferGeometry();
+            fGeo.setAttribute('position', new THREE.Float32BufferAttribute(triPts, 3));
+            const fMesh = new THREE.Mesh(
+              fGeo,
+              new THREE.MeshBasicMaterial({
+                color: isSel ? '#2563eb' : '#94a3b8',
+                side: THREE.DoubleSide,
+                depthTest: false,
+                transparent: true,
+                opacity: isSel ? 0.42 : 0.08,
+              }),
+            );
+            fMesh.renderOrder = 975;
+            fMesh.userData.editKind = 'face';
+            fMesh.userData.editIndex = fi;
+            editOverlayGroup.add(fMesh);
+
+            const centroid = new THREE.Vector3();
+            for (const v of verts) centroid.add(v);
+            centroid.divideScalar(verts.length);
+            const handle = new THREE.Mesh(
+              new THREE.SphereGeometry((isSel ? 0.09 : 0.065) * distScale, 8, 8),
+              new THREE.MeshBasicMaterial({
+                color: isSel ? '#2563eb' : '#475569',
+                depthTest: false,
+                transparent: true,
+                opacity: isSel ? 0.96 : 0.72,
+              }),
+            );
+            handle.position.copy(centroid);
+            handle.renderOrder = 995;
+            handle.userData.editKind = 'face';
+            handle.userData.editIndex = fi;
+            editOverlayGroup.add(handle);
+          }
+        }
+
+        // Attach gizmo to selected sub-element centroid
+        selectionBox.visible = false;
+        const mode = transformModeRef.current;
+        if (em.selectedIndices.length > 0 && mode && !isGizmoDragging) {
+          const localCentroid = computeSelectionCentroid(mesh, em.subMode, em.selectedIndices);
+          const worldCentroid = localCentroid.clone().applyMatrix4(matWorld);
+          editPivotDummy.position.copy(worldCentroid);
+          editPivotDummy.quaternion.copy(targetObj3D.quaternion);
+          editPivotDummy.scale.set(1, 1, 1);
+          editPivotDummy.updateMatrixWorld(true);
+          transformControls.setMode(mode);
+          transformControls.attach(editPivotDummy);
+          transformHelper.visible = true;
+        } else if (!isGizmoDragging) {
+          transformControls.detach();
+          transformHelper.visible = false;
+        }
+
         requestRender();
       }
 
@@ -2137,6 +2700,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const prevGizmoVis = transformHelper.visible;
         const prevGridVis = gridHelper.visible;
         const prevOriginVis = originGroup.visible;
+        const prevLightHelpers = lightHelpersGroup.visible;
+        const prevCamHelpers = cameraHelpersGroup.visible;
+        const prevEditOverlay = editOverlayGroup.visible;
 
         try {
           // Temporarily elevate to High quality with tight 2048 shadows & MSAA AO for crisp export
@@ -2152,15 +2718,18 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             longestEdge * targetBasePr > 3840 ? 3840 / longestEdge : targetBasePr;
           renderer.setPixelRatio(Math.max(1, clampedPr));
           renderer.setSize(viewW, viewH, false);
-          if (!isSoftwareGl && activeQuality === 'high') {
+          if (!isSoftwareGl && (activeQuality === 'high' || activeDofState.enabled)) {
             ensureAoPipeline(viewW, viewH);
           }
 
-          // Hide only editor overlays so PNG matches the editor's sky, ground, lighting, shadows, water & AO
+          // Hide only editor overlays so PNG matches the editor's sky, ground, lighting, shadows, water, AO & DoF
           selectionBox.visible = false;
           transformHelper.visible = false;
           gridHelper.visible = false;
           originGroup.visible = false;
+          lightHelpersGroup.visible = false;
+          cameraHelpersGroup.visible = false;
+          editOverlayGroup.visible = false;
 
           applyCoplanarOffsets();
           updateContactShadows();
@@ -2217,6 +2786,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           transformHelper.visible = prevGizmoVis;
           gridHelper.visible = prevGridVis;
           originGroup.visible = prevOriginVis;
+          lightHelpersGroup.visible = prevLightHelpers;
+          cameraHelpersGroup.visible = prevCamHelpers;
+          editOverlayGroup.visible = prevEditOverlay;
 
           if (!isSoftwareGl && activeQuality !== prevQuality) {
             applyQualityLevel(prevQuality);
@@ -2309,24 +2881,37 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         floorVis: boolean;
         boxVis: boolean;
         gizmoVis: boolean;
+        lightHelpersVis: boolean;
+        camHelpersVis: boolean;
+        editOverlayVis: boolean;
+        fov: number;
+        dofEnabled: boolean;
+        dofFocus: number;
+        dofAperture: number;
+        dofMaxblur: number;
         bg: THREE.Scene['background'];
         fog: THREE.Scene['fog'];
       } | null = null;
 
-      function getCameraPose(): { position: Vec3Tuple; target: Vec3Tuple } {
+      function getCameraPose(): { position: Vec3Tuple; target: Vec3Tuple; fov: number } {
         return {
           position: roundVec3([camera.position.x, camera.position.y, camera.position.z], 3),
           target: roundVec3(
             [orbitControls.target.x, orbitControls.target.y, orbitControls.target.z],
             3,
           ),
+          fov: Math.round(camera.fov * 10) / 10,
         };
       }
 
-      function setCameraPose(position: Vec3Tuple, target: Vec3Tuple) {
+      function setCameraPose(position: Vec3Tuple, target: Vec3Tuple, fov?: number) {
         resettingCamera = false;
         camera.position.set(position[0], position[1], position[2]);
         orbitControls.target.set(target[0], target[1], target[2]);
+        if (typeof fov === 'number' && Number.isFinite(fov)) {
+          camera.fov = Math.max(15, Math.min(110, fov));
+          camera.updateProjectionMatrix();
+        }
         orbitControls.update();
         requestRender();
       }
@@ -2380,6 +2965,14 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           floorVis: floorMesh.visible,
           boxVis: selectionBox.visible,
           gizmoVis: transformHelper.visible,
+          lightHelpersVis: lightHelpersGroup.visible,
+          camHelpersVis: cameraHelpersGroup.visible,
+          editOverlayVis: editOverlayGroup.visible,
+          fov: camera.fov,
+          dofEnabled: activeDofState.enabled,
+          dofFocus: activeDofState.focus,
+          dofAperture: activeDofState.aperture,
+          dofMaxblur: activeDofState.maxblur,
           bg: scene.background,
           fog: scene.fog,
         };
@@ -2393,13 +2986,16 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         transformHelper.visible = false;
         gridHelper.visible = false;
         originGroup.visible = false;
+        lightHelpersGroup.visible = false;
+        cameraHelpersGroup.visible = false;
+        editOverlayGroup.visible = false;
 
-        // Keep environment sky, textured ground, fog, lighting, shadows & AO identical to editor
+        // Keep environment sky, textured ground, fog, lighting, shadows, AO & DoF identical to editor
         renderer.setPixelRatio(1);
         renderer.setSize(targetWidth, targetHeight, false);
         camera.aspect = targetWidth / targetHeight;
         camera.updateProjectionMatrix();
-        if (activeQuality === 'high' && !isSoftwareGl) {
+        if ((activeQuality === 'high' || activeDofState.enabled) && !isSoftwareGl) {
           ensureAoPipeline(targetWidth, targetHeight);
         }
         fitShadowCameraNow();
@@ -2436,8 +3032,15 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         floorMesh.visible = b.floorVis;
         selectionBox.visible = b.boxVis;
         transformHelper.visible = b.gizmoVis;
+        lightHelpersGroup.visible = b.lightHelpersVis;
+        cameraHelpersGroup.visible = b.camHelpersVis;
+        editOverlayGroup.visible = b.editOverlayVis;
         scene.background = b.bg;
         scene.fog = b.fog;
+        activeDofState.enabled = b.dofEnabled;
+        activeDofState.focus = b.dofFocus;
+        activeDofState.aperture = b.dofAperture;
+        activeDofState.maxblur = b.dofMaxblur;
 
         if (!isSoftwareGl && activeQuality !== b.quality) {
           applyQualityLevel(b.quality);
@@ -2446,11 +3049,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         renderer.setPixelRatio(b.pixelRatio);
         renderer.setSize(b.width, b.height, false);
         camera.aspect = b.aspect;
+        camera.fov = b.fov;
         camera.position.copy(b.camPos);
         orbitControls.target.copy(b.camTarget);
         camera.updateProjectionMatrix();
         orbitControls.update();
-        if (activeQuality === 'high' && !isSoftwareGl) {
+        if ((activeQuality === 'high' || activeDofState.enabled) && !isSoftwareGl) {
           ensureAoPipeline(b.width, b.height);
         }
 
@@ -2572,6 +3176,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         syncSelection,
         syncSettings,
         syncEnvironment,
+        syncCustomLights,
+        syncSavedCameras,
+        syncEditOverlay,
         resetCamera,
         captureThumbnail,
         exportPng,
@@ -2595,6 +3202,59 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
       const handleTransformChange = () => {
         if (isGizmoDragging) {
+          if (transformControls.object === editPivotDummy && editDragSnapshot) {
+            const targetObj = objectMap.get(editDragSnapshot.objectId);
+            if (targetObj) {
+              const invWorld = targetObj.matrixWorld.clone().invert();
+              const currWorldPos = editPivotDummy.position.clone();
+              const startWorldPos = editDragSnapshot.startPivotPos.clone();
+              const deltaWorldPos = currWorldPos.sub(startWorldPos);
+              const invRot = targetObj.quaternion.clone().invert();
+              const deltaLocalPos = deltaWorldPos
+                .applyQuaternion(invRot)
+                .divide(
+                  new THREE.Vector3(
+                    Math.abs(targetObj.scale.x) || 1,
+                    Math.abs(targetObj.scale.y) || 1,
+                    Math.abs(targetObj.scale.z) || 1,
+                  ),
+                );
+              const deltaWorldQuat = editPivotDummy.quaternion
+                .clone()
+                .multiply(editDragSnapshot.startPivotQuat.clone().invert());
+              const deltaLocalQuat = invRot
+                .clone()
+                .multiply(deltaWorldQuat)
+                .multiply(targetObj.quaternion);
+              const deltaScale = new THREE.Vector3(
+                Math.max(0.05, editPivotDummy.scale.x / (editDragSnapshot.startPivotScale.x || 1)),
+                Math.max(0.05, editPivotDummy.scale.y / (editDragSnapshot.startPivotScale.y || 1)),
+                Math.max(0.05, editPivotDummy.scale.z / (editDragSnapshot.startPivotScale.z || 1)),
+              );
+              const em = editModeRef.current;
+              if (em) {
+                const updatedMesh = applyTransformToMeshSelection(
+                  editDragSnapshot.baseMesh,
+                  em.subMode,
+                  em.selectedIndices,
+                  editDragSnapshot.pivotLocal,
+                  deltaLocalPos,
+                  deltaLocalQuat,
+                  deltaScale,
+                );
+                editDragSnapshot.lastMesh = updatedMesh;
+                const liveMesh = targetObj as THREE.Mesh;
+                if (liveMesh.isMesh) {
+                  const prevGeo = liveMesh.geometry;
+                  liveMesh.geometry = buildGeometryFromEditableMesh(updatedMesh);
+                  prevGeo?.dispose();
+                }
+                void invWorld;
+              }
+            }
+            requestRender();
+            return;
+          }
           if (transformControls.getMode() === 'scale' && transformControls.object) {
             const target = transformControls.object;
             target.scale.x = Math.max(0.05, target.scale.x);
@@ -2610,6 +3270,42 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const dragging = Boolean(event.value);
         isGizmoDragging = dragging;
         orbitControls.enabled = !dragging;
+
+        const em = editModeRef.current;
+        if (em?.active && em.objectId && transformControls.object === editPivotDummy) {
+          if (dragging) {
+            const item = objectsRef.current.find((o) => o.id === em.objectId);
+            const obj3D = objectMap.get(em.objectId);
+            if (item?.editableMesh && obj3D) {
+              const pivotLocal = computeSelectionCentroid(
+                item.editableMesh,
+                em.subMode,
+                em.selectedIndices,
+              );
+              editDragSnapshot = {
+                objectId: item.id,
+                baseMesh: item.editableMesh,
+                pivotLocal,
+                startWorldQuat: obj3D.quaternion.clone(),
+                startScale: obj3D.scale.clone(),
+                startPivotPos: editPivotDummy.position.clone(),
+                startPivotQuat: editPivotDummy.quaternion.clone(),
+                startPivotScale: editPivotDummy.scale.clone(),
+                lastMesh: item.editableMesh,
+              };
+            }
+            requestRender();
+            return;
+          }
+          gizmoJustEndedAt = performance.now();
+          if (editDragSnapshot) {
+            const done = editDragSnapshot;
+            editDragSnapshot = null;
+            onEditMeshChangeRef.current?.(done.objectId, done.lastMesh, true);
+          }
+          requestRender();
+          return;
+        }
 
         const ids = selectedIdsRef.current.filter((id) => objectMap.has(id));
 
@@ -2746,6 +3442,43 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
 
         raycaster.setFromCamera(pointerNDC, camera);
+
+        // In Edit Mode, prioritize tapping vertex / edge / face handles
+        const em = editModeRef.current;
+        if (em?.active && em.objectId) {
+          const editHits = raycaster.intersectObjects(editOverlayGroup.children, true);
+          for (const hit of editHits) {
+            const kind = hit.object.userData?.editKind as string | undefined;
+            const idx = hit.object.userData?.editIndex as number | undefined;
+            if (kind === em.subMode && typeof idx === 'number') {
+              onSelectSubElementRef.current?.(idx, Boolean(e.shiftKey));
+              return;
+            }
+          }
+          onSelectSubElementRef.current?.(-1, false);
+          return;
+        }
+
+        // Allow selecting custom light / camera helpers directly in the 3D view
+        const helperHits = raycaster.intersectObjects(
+          [...lightHelpersGroup.children, ...cameraHelpersGroup.children],
+          true,
+        );
+        if (helperHits.length > 0) {
+          for (const hit of helperHits) {
+            const lId = hit.object.userData?.lightId as string | undefined;
+            if (lId) {
+              onSelectLightRef.current?.(lId);
+              return;
+            }
+            const cId = hit.object.userData?.cameraId as string | undefined;
+            if (cId) {
+              onSelectCameraRef.current?.(cId);
+              return;
+            }
+          }
+        }
+
         const targets: THREE.Object3D[] = [
           ...Array.from(objectMap.values()).filter((o) => o.visible),
           ...modifierReplicasGroup.children,
@@ -2788,6 +3521,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
       syncObjects();
       syncSettings();
+      syncCustomLights();
+      syncSavedCameras();
+      syncEditOverlay();
       if (!isSoftwareGl) {
         renderer.compile(scene, camera);
       }
@@ -2800,7 +3536,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         camera.aspect = nextW / nextH;
         camera.updateProjectionMatrix();
         renderer.setSize(nextW, nextH);
-        if (activeQuality === 'high' && !isSoftwareGl) {
+        if ((activeQuality === 'high' || activeDofState.enabled) && !isSoftwareGl) {
           ensureAoPipeline(nextW, nextH);
         }
         requestRender();
@@ -2831,6 +3567,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         clearInstancedBatches();
         disposeReplicaTempMaterials();
         clearModifierReplicas();
+        clearGroupSubtree(customLightsGroup);
+        clearGroupSubtree(lightHelpersGroup);
+        clearGroupSubtree(cameraHelpersGroup);
+        clearGroupSubtree(editOverlayGroup);
         for (const obj of objectMap.values()) {
           disposeObjectSubtree(obj);
         }
@@ -2886,19 +3626,33 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
     useEffect(() => {
       apiRef.current?.syncObjects();
+      apiRef.current?.syncEditOverlay();
     }, [objects, groupModifiers]);
 
     useEffect(() => {
       apiRef.current?.syncSelection();
-    }, [selectedIds, transformMode, isPlaying]);
+    }, [selectedIds, transformMode, isPlaying, editMode]);
 
     useEffect(() => {
       apiRef.current?.syncSettings();
+      apiRef.current?.syncCustomLights();
     }, [settings]);
 
     useEffect(() => {
       apiRef.current?.syncEnvironment();
     }, [environment]);
+
+    useEffect(() => {
+      apiRef.current?.syncCustomLights();
+    }, [lights, selectedLightId]);
+
+    useEffect(() => {
+      apiRef.current?.syncSavedCameras();
+    }, [cameras, activeCameraId, selectedCameraId]);
+
+    useEffect(() => {
+      apiRef.current?.syncEditOverlay();
+    }, [editMode, transformMode]);
 
     useEffect(() => {
       if (animateMode) {

@@ -1,4 +1,5 @@
 import {
+  EditSubMode,
   EnvironmentPresetId,
   GroupModifiersMap,
   MaterialOverride,
@@ -7,11 +8,34 @@ import {
   ModifierItem,
   NatureClusterKind,
   PrimitiveShapeType,
+  SceneCamera,
+  SceneLight,
+  SceneLightType,
   SceneObject,
   TreeBarkId,
   TreeSpeciesId,
   Vec3Tuple,
 } from '@/types/scene';
+import {
+  canEditObjectMesh,
+  convertObjectToEditableMesh,
+  deleteMeshSelection,
+  extrudeFaces,
+  insetFaces,
+  summarizeEditableMesh,
+  transformMeshSelectionSimple,
+} from '@/lib/editable-mesh';
+import {
+  MAX_SHADOW_LIGHTS,
+  cloneCameras,
+  cloneLights,
+  countActiveShadowLights,
+  createDefaultCamera,
+  createDefaultLight,
+  enforceShadowLightLimit,
+  sanitizeCameraPatch,
+  sanitizeLightPatch,
+} from '@/lib/lights-cameras';
 import { ALLOWED_MATERIALS, isValidMaterial } from '@/lib/pbr-materials';
 import {
   cloneMaterialOverride,
@@ -109,11 +133,17 @@ export interface AgentToolContext {
   getObjects: () => SceneObject[];
   getGroupModifiers?: () => GroupModifiersMap;
   setGroupModifiers?: (next: GroupModifiersMap) => void;
+  getLights?: () => SceneLight[];
+  setLights?: (next: SceneLight[]) => void;
+  getCameras?: () => SceneCamera[];
+  setCameras?: (next: SceneCamera[]) => void;
+  getActiveCameraId?: () => string | null;
+  setActiveCameraId?: (id: string | null) => void;
   onSavedMaterialsChanged?: () => void;
   getAnimation: () => SceneAnimation;
   getEnvironment?: () => EnvironmentPresetId;
   setEnvironment?: (env: EnvironmentPresetId) => void;
-  getCameraPose: () => { position: Vec3Tuple; target: Vec3Tuple };
+  getCameraPose: () => { position: Vec3Tuple; target: Vec3Tuple; fov?: number };
   getSceneBounds?: () => SceneBounds | null;
   applyObjectsAndAnimation: (nextObjects: SceneObject[], nextAnimation?: SceneAnimation) => void;
   setSelectedId: (id: string | null) => void;
@@ -655,6 +685,171 @@ export const AGENT_FUNCTION_DECLARATIONS = [
     },
   },
   {
+    name: 'convert_to_editable_mesh',
+    description:
+      'Convert a basic shape (cube, roundedBox, sphere, cylinder, cone, plane, torus, capsule, wedge, tube, rock) to an editable mesh so vertices, edges, and faces can be moved, extruded, inset, or deleted. Blocked for trees and imported GLB models.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetId: { type: 'STRING', description: 'Object id or exact name.' },
+      },
+      required: ['targetId'],
+    },
+  },
+  {
+    name: 'edit_mesh',
+    description:
+      'Edit vertices, edges, or faces of an editable mesh (auto-converts basic shapes first). Actions: transform (move/rotateDeg/scale), extrude (faces), inset (faces), delete.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetId: { type: 'STRING' },
+        action: { type: 'STRING', enum: ['transform', 'extrude', 'inset', 'delete'] },
+        subMode: { type: 'STRING', enum: ['vertex', 'edge', 'face'] },
+        indices: { type: 'ARRAY', items: { type: 'NUMBER' }, description: 'Indices of selected vertices, edges, or faces.' },
+        move: { type: 'ARRAY', items: { type: 'NUMBER' }, description: '[dx, dy, dz] offset for transform.' },
+        rotateDeg: { type: 'ARRAY', items: { type: 'NUMBER' }, description: '[rx, ry, rz] degrees for transform.' },
+        scale: { type: 'ARRAY', items: { type: 'NUMBER' }, description: '[sx, sy, sz] scale factor for transform.' },
+        amount: { type: 'NUMBER', description: 'Extrude distance (default 0.35) or inset factor 0.05..0.85 (default 0.22).' },
+      },
+      required: ['targetId', 'action', 'indices'],
+    },
+  },
+  {
+    name: 'list_lights',
+    description: 'List all custom lights (sun, point, spot, area) and shadow cap status.',
+    parameters: { type: 'OBJECT', properties: {} },
+  },
+  {
+    name: 'add_light',
+    description:
+      'Add a custom light (sun, point, spot, or area) with color, intensity, position, and shadow option. Max 2 shadow-casting lights are active at once.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        type: { type: 'STRING', enum: ['sun', 'point', 'spot', 'area'] },
+        name: { type: 'STRING' },
+        color: { type: 'STRING', description: 'Hex color like #FFD2A1' },
+        intensity: { type: 'NUMBER' },
+        position: { type: 'ARRAY', items: { type: 'NUMBER' } },
+        target: { type: 'ARRAY', items: { type: 'NUMBER' } },
+        distance: { type: 'NUMBER' },
+        angle: { type: 'NUMBER', description: 'Spot cone angle in degrees (5..85).' },
+        penumbra: { type: 'NUMBER', description: 'Spot softness 0..1.' },
+        width: { type: 'NUMBER', description: 'Area light width.' },
+        height: { type: 'NUMBER', description: 'Area light height.' },
+        castShadow: { type: 'BOOLEAN' },
+      },
+      required: ['type'],
+    },
+  },
+  {
+    name: 'update_light',
+    description: 'Update an existing custom light by id or name.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        lightId: { type: 'STRING' },
+        name: { type: 'STRING' },
+        color: { type: 'STRING' },
+        intensity: { type: 'NUMBER' },
+        position: { type: 'ARRAY', items: { type: 'NUMBER' } },
+        target: { type: 'ARRAY', items: { type: 'NUMBER' } },
+        distance: { type: 'NUMBER' },
+        angle: { type: 'NUMBER' },
+        penumbra: { type: 'NUMBER' },
+        width: { type: 'NUMBER' },
+        height: { type: 'NUMBER' },
+        enabled: { type: 'BOOLEAN' },
+        castShadow: { type: 'BOOLEAN' },
+      },
+      required: ['lightId'],
+    },
+  },
+  {
+    name: 'remove_light',
+    description: 'Remove a custom light by id or name.',
+    parameters: {
+      type: 'OBJECT',
+      properties: { lightId: { type: 'STRING' } },
+      required: ['lightId'],
+    },
+  },
+  {
+    name: 'list_cameras',
+    description: 'List saved cameras and which camera is currently active.',
+    parameters: { type: 'OBJECT', properties: {} },
+  },
+  {
+    name: 'add_camera',
+    description:
+      'Save a new camera with position, target, field of view (fov), and optional depth of field (dofEnabled, dofFocus, dofAperture, dofMaxBlur).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        name: { type: 'STRING' },
+        position: { type: 'ARRAY', items: { type: 'NUMBER' } },
+        target: { type: 'ARRAY', items: { type: 'NUMBER' } },
+        fov: { type: 'NUMBER', description: 'Field of view 15..110 degrees.' },
+        dofEnabled: { type: 'BOOLEAN' },
+        dofFocus: { type: 'NUMBER' },
+        dofAperture: { type: 'NUMBER' },
+        dofMaxBlur: { type: 'NUMBER' },
+        setActive: { type: 'BOOLEAN' },
+      },
+    },
+  },
+  {
+    name: 'update_camera',
+    description: 'Update a saved camera by id or name.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        cameraId: { type: 'STRING' },
+        name: { type: 'STRING' },
+        position: { type: 'ARRAY', items: { type: 'NUMBER' } },
+        target: { type: 'ARRAY', items: { type: 'NUMBER' } },
+        fov: { type: 'NUMBER' },
+        dofEnabled: { type: 'BOOLEAN' },
+        dofFocus: { type: 'NUMBER' },
+        dofAperture: { type: 'NUMBER' },
+        dofMaxBlur: { type: 'NUMBER' },
+      },
+      required: ['cameraId'],
+    },
+  },
+  {
+    name: 'remove_camera',
+    description: 'Delete a saved camera by id or name.',
+    parameters: {
+      type: 'OBJECT',
+      properties: { cameraId: { type: 'STRING' } },
+      required: ['cameraId'],
+    },
+  },
+  {
+    name: 'set_active_camera',
+    description: 'Look through a saved camera (pass cameraId) or pass "free" / empty to return to free orbit view.',
+    parameters: {
+      type: 'OBJECT',
+      properties: { cameraId: { type: 'STRING' } },
+    },
+  },
+  {
+    name: 'add_camera_switch',
+    description:
+      'Add a camera switch or smooth transition keyframe to the animation timeline at time (seconds) targeting a saved camera.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        cameraId: { type: 'STRING' },
+        time: { type: 'NUMBER' },
+        cut: { type: 'BOOLEAN', description: 'True for instant cut, false for smooth move.' },
+      },
+      required: ['cameraId', 'time'],
+    },
+  },
+  {
     name: 'report_missing_tool',
     description:
       'Log a missing app capability to the Wishlist page whenever the user asks for something no tool supports (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a web URL directly, skeletal rigging, or un-uploaded logos/GLB files). Note: animated water surface IS supported via the "water" material preset. Never pretend an unsupported feature was done.',
@@ -806,6 +1001,30 @@ export function describeToolCall(name: string, args: Record<string, unknown>): s
       return 'Remove modifier';
     case 'apply_modifier':
       return 'Apply modifier permanently';
+    case 'convert_to_editable_mesh':
+      return `Convert ${String(args.targetId ?? 'object')} to mesh`;
+    case 'edit_mesh':
+      return `Edit mesh (${String(args.action ?? 'transform')})`;
+    case 'list_lights':
+      return 'List custom lights';
+    case 'add_light':
+      return `Add ${String(args.type ?? 'point')} light`;
+    case 'update_light':
+      return 'Update light settings';
+    case 'remove_light':
+      return 'Remove light';
+    case 'list_cameras':
+      return 'List saved cameras';
+    case 'add_camera':
+      return `Save camera "${String(args.name ?? 'Camera').slice(0, 20)}"`;
+    case 'update_camera':
+      return 'Update camera settings';
+    case 'remove_camera':
+      return 'Remove camera';
+    case 'set_active_camera':
+      return args.cameraId && args.cameraId !== 'free' ? 'Switch active camera' : 'Return to free camera';
+    case 'add_camera_switch':
+      return `Camera switch at ${Number(args.time ?? 0).toFixed(1)}s`;
     case 'report_missing_tool':
       return `Save to Wishlist: ${String(args.capability ?? 'feature').slice(0, 28)}`;
     default:
@@ -849,6 +1068,11 @@ export async function executeAgentTool(
               name: a.name,
             })),
             animation: serializeAnimationForAi(ctx.getAnimation()),
+            lights: ctx.getLights?.() ?? [],
+            shadowLightCount: countActiveShadowLights(ctx.getLights?.() ?? []),
+            maxShadowLights: MAX_SHADOW_LIGHTS,
+            cameras: ctx.getCameras?.() ?? [],
+            activeCameraId: ctx.getActiveCameraId?.() ?? null,
             camera: ctx.getCameraPose(),
           },
         };
@@ -2418,6 +2642,368 @@ export async function executeAgentTool(
           label,
           mutated: true,
           response: { ok: true, modifierCount: nextList.length, targetKind, targetId },
+        };
+      }
+
+      case 'convert_to_editable_mesh': {
+        const ref = sanitizeText(args.targetId, 80);
+        const current = ctx.getObjects();
+        const target = current.find((o) => o.id === ref || o.name === ref);
+        if (!target) {
+          return { ok: false, toolName: name, label, response: { error: `Object "${ref ?? ''}" not found.` } };
+        }
+        const support = canEditObjectMesh(target);
+        if (!support.editable) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: support.reason ?? 'This object cannot be converted to an editable mesh.' },
+          };
+        }
+        const mesh = target.editableMesh ?? convertObjectToEditableMesh(target, 'medium');
+        if (!mesh) {
+          return { ok: false, toolName: name, label, response: { error: 'Could not convert object to editable mesh.' } };
+        }
+        const nextObjects = cloneSceneObjects(current).map((o) =>
+          o.id === target.id ? { ...o, editableMesh: mesh } : o,
+        );
+        ctx.applyObjectsAndAnimation(nextObjects);
+        ctx.setSelectedId(target.id);
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: {
+            id: target.id,
+            ...summarizeEditableMesh(mesh),
+          },
+        };
+      }
+
+      case 'edit_mesh': {
+        const ref = sanitizeText(args.targetId, 80);
+        const action = String(args.action ?? '');
+        const subMode = (
+          args.subMode === 'vertex' || args.subMode === 'edge' || args.subMode === 'face'
+            ? args.subMode
+            : 'face'
+        ) as EditSubMode;
+        const indices = Array.isArray(args.indices)
+          ? args.indices.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0)
+          : [];
+        if (indices.length === 0) {
+          return { ok: false, toolName: name, label, response: { error: 'Provide at least one element index in indices.' } };
+        }
+        const current = ctx.getObjects();
+        const target = current.find((o) => o.id === ref || o.name === ref);
+        if (!target) {
+          return { ok: false, toolName: name, label, response: { error: `Object "${ref ?? ''}" not found.` } };
+        }
+        const support = canEditObjectMesh(target);
+        if (!support.editable) {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: { error: support.reason ?? 'This object cannot be edited in Edit Mode.' },
+          };
+        }
+        const baseMesh = target.editableMesh ?? convertObjectToEditableMesh(target, 'medium');
+        if (!baseMesh) {
+          return { ok: false, toolName: name, label, response: { error: 'Could not prepare editable mesh.' } };
+        }
+
+        let nextMesh = baseMesh;
+        let nextSelected = indices;
+        if (action === 'transform') {
+          nextMesh = transformMeshSelectionSimple(baseMesh, subMode, indices, {
+            move: isFiniteVec3(args.move) ? (args.move as Vec3Tuple) : undefined,
+            rotateDeg: isFiniteVec3(args.rotateDeg) ? (args.rotateDeg as Vec3Tuple) : undefined,
+            scale: isFiniteVec3(args.scale) ? (args.scale as Vec3Tuple) : undefined,
+          });
+        } else if (action === 'extrude') {
+          if (subMode !== 'face') {
+            return { ok: false, toolName: name, label, response: { error: 'Extrude works on face mode (subMode: "face").' } };
+          }
+          const dist = typeof args.amount === 'number' && Number.isFinite(args.amount) ? Math.max(-5, Math.min(5, args.amount)) : 0.35;
+          const res = extrudeFaces(baseMesh, indices, dist);
+          nextMesh = res.mesh;
+          nextSelected = res.nextSelectedFaces;
+        } else if (action === 'inset') {
+          if (subMode !== 'face') {
+            return { ok: false, toolName: name, label, response: { error: 'Inset works on face mode (subMode: "face").' } };
+          }
+          const amt = typeof args.amount === 'number' && Number.isFinite(args.amount) ? args.amount : 0.22;
+          const res = insetFaces(baseMesh, indices, amt);
+          nextMesh = res.mesh;
+          nextSelected = res.nextSelectedFaces;
+        } else if (action === 'delete') {
+          const res = deleteMeshSelection(baseMesh, subMode, indices);
+          if (res.error) {
+            return { ok: false, toolName: name, label, response: { error: res.error } };
+          }
+          nextMesh = res.mesh;
+          nextSelected = [];
+        } else {
+          return { ok: false, toolName: name, label, response: { error: 'Unknown edit_mesh action.' } };
+        }
+
+        const nextObjects = cloneSceneObjects(current).map((o) =>
+          o.id === target.id ? { ...o, editableMesh: nextMesh } : o,
+        );
+        ctx.applyObjectsAndAnimation(nextObjects);
+        ctx.setSelectedId(target.id);
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: {
+            id: target.id,
+            action,
+            selectedIndices: nextSelected,
+            ...summarizeEditableMesh(nextMesh),
+          },
+        };
+      }
+
+      case 'list_lights': {
+        const list = ctx.getLights?.() ?? [];
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          response: {
+            lights: list,
+            activeShadowLights: countActiveShadowLights(list),
+            maxShadowLights: MAX_SHADOW_LIGHTS,
+          },
+        };
+      }
+
+      case 'add_light': {
+        if (!ctx.getLights || !ctx.setLights) {
+          return { ok: false, toolName: name, label, response: { error: 'Lights control unavailable.' } };
+        }
+        const rawType = String(args.type ?? 'point');
+        if (rawType !== 'sun' && rawType !== 'point' && rawType !== 'spot' && rawType !== 'area') {
+          return { ok: false, toolName: name, label, response: { error: 'Light type must be sun, point, spot, or area.' } };
+        }
+        const curr = ctx.getLights();
+        const base = createDefaultLight(rawType as SceneLightType, curr);
+        const patched = sanitizeLightPatch(base, {
+          name: sanitizeText(args.name, 36),
+          color: typeof args.color === 'string' ? args.color : undefined,
+          intensity: typeof args.intensity === 'number' ? args.intensity : undefined,
+          position: isFiniteVec3(args.position) ? (args.position as Vec3Tuple) : undefined,
+          target: isFiniteVec3(args.target) ? (args.target as Vec3Tuple) : undefined,
+          distance: typeof args.distance === 'number' ? args.distance : undefined,
+          angle: typeof args.angle === 'number' ? args.angle : undefined,
+          penumbra: typeof args.penumbra === 'number' ? args.penumbra : undefined,
+          width: typeof args.width === 'number' ? args.width : undefined,
+          height: typeof args.height === 'number' ? args.height : undefined,
+          castShadow: typeof args.castShadow === 'boolean' ? args.castShadow : undefined,
+        });
+        const { lights: next, capped } = enforceShadowLightLimit([...curr, patched], patched.id);
+        ctx.setLights(next);
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: { light: next.find((l) => l.id === patched.id), shadowCapApplied: capped },
+        };
+      }
+
+      case 'update_light': {
+        if (!ctx.getLights || !ctx.setLights) {
+          return { ok: false, toolName: name, label, response: { error: 'Lights control unavailable.' } };
+        }
+        const ref = sanitizeText(args.lightId, 80);
+        const curr = ctx.getLights();
+        const existing = curr.find((l) => l.id === ref || l.name === ref);
+        if (!existing) {
+          return { ok: false, toolName: name, label, response: { error: `Light "${ref ?? ''}" not found.` } };
+        }
+        const updated = sanitizeLightPatch(existing, {
+          name: sanitizeText(args.name, 36),
+          color: typeof args.color === 'string' ? args.color : undefined,
+          intensity: typeof args.intensity === 'number' ? args.intensity : undefined,
+          position: isFiniteVec3(args.position) ? (args.position as Vec3Tuple) : undefined,
+          target: isFiniteVec3(args.target) ? (args.target as Vec3Tuple) : undefined,
+          distance: typeof args.distance === 'number' ? args.distance : undefined,
+          angle: typeof args.angle === 'number' ? args.angle : undefined,
+          penumbra: typeof args.penumbra === 'number' ? args.penumbra : undefined,
+          width: typeof args.width === 'number' ? args.width : undefined,
+          height: typeof args.height === 'number' ? args.height : undefined,
+          enabled: typeof args.enabled === 'boolean' ? args.enabled : undefined,
+          castShadow: typeof args.castShadow === 'boolean' ? args.castShadow : undefined,
+        });
+        const rawNext = cloneLights(curr).map((l) => (l.id === existing.id ? updated : l));
+        const { lights: next, capped } = enforceShadowLightLimit(
+          rawNext,
+          args.castShadow === true ? existing.id : undefined,
+        );
+        ctx.setLights(next);
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: { light: next.find((l) => l.id === existing.id), shadowCapApplied: capped },
+        };
+      }
+
+      case 'remove_light': {
+        if (!ctx.getLights || !ctx.setLights) {
+          return { ok: false, toolName: name, label, response: { error: 'Lights control unavailable.' } };
+        }
+        const ref = sanitizeText(args.lightId, 80);
+        const curr = ctx.getLights();
+        const existing = curr.find((l) => l.id === ref || l.name === ref);
+        if (!existing) {
+          return { ok: false, toolName: name, label, response: { error: `Light "${ref ?? ''}" not found.` } };
+        }
+        ctx.setLights(curr.filter((l) => l.id !== existing.id));
+        return { ok: true, toolName: name, label, mutated: true, response: { removedId: existing.id } };
+      }
+
+      case 'list_cameras': {
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          response: {
+            cameras: ctx.getCameras?.() ?? [],
+            activeCameraId: ctx.getActiveCameraId?.() ?? null,
+          },
+        };
+      }
+
+      case 'add_camera': {
+        if (!ctx.getCameras || !ctx.setCameras) {
+          return { ok: false, toolName: name, label, response: { error: 'Camera control unavailable.' } };
+        }
+        const pose = ctx.getCameraPose();
+        const pos = isFiniteVec3(args.position) ? (args.position as Vec3Tuple) : pose.position;
+        const tgt = isFiniteVec3(args.target) ? (args.target as Vec3Tuple) : pose.target;
+        const fov = typeof args.fov === 'number' ? args.fov : pose.fov ?? 45;
+        const curr = ctx.getCameras();
+        const base = createDefaultCamera(curr, pos, tgt, fov);
+        const cam = sanitizeCameraPatch(base, {
+          name: sanitizeText(args.name, 36),
+          dofEnabled: typeof args.dofEnabled === 'boolean' ? args.dofEnabled : undefined,
+          dofFocus: typeof args.dofFocus === 'number' ? args.dofFocus : undefined,
+          dofAperture: typeof args.dofAperture === 'number' ? args.dofAperture : undefined,
+          dofMaxBlur: typeof args.dofMaxBlur === 'number' ? args.dofMaxBlur : undefined,
+        });
+        const next = [...cloneCameras(curr), cam];
+        ctx.setCameras(next);
+        if (args.setActive === true && ctx.setActiveCameraId) {
+          ctx.setActiveCameraId(cam.id);
+        }
+        return { ok: true, toolName: name, label, mutated: true, response: { camera: cam } };
+      }
+
+      case 'update_camera': {
+        if (!ctx.getCameras || !ctx.setCameras) {
+          return { ok: false, toolName: name, label, response: { error: 'Camera control unavailable.' } };
+        }
+        const ref = sanitizeText(args.cameraId, 80);
+        const curr = ctx.getCameras();
+        const existing = curr.find((c) => c.id === ref || c.name === ref);
+        if (!existing) {
+          return { ok: false, toolName: name, label, response: { error: `Camera "${ref ?? ''}" not found.` } };
+        }
+        const updated = sanitizeCameraPatch(existing, {
+          name: sanitizeText(args.name, 36),
+          position: isFiniteVec3(args.position) ? (args.position as Vec3Tuple) : undefined,
+          target: isFiniteVec3(args.target) ? (args.target as Vec3Tuple) : undefined,
+          fov: typeof args.fov === 'number' ? args.fov : undefined,
+          dofEnabled: typeof args.dofEnabled === 'boolean' ? args.dofEnabled : undefined,
+          dofFocus: typeof args.dofFocus === 'number' ? args.dofFocus : undefined,
+          dofAperture: typeof args.dofAperture === 'number' ? args.dofAperture : undefined,
+          dofMaxBlur: typeof args.dofMaxBlur === 'number' ? args.dofMaxBlur : undefined,
+        });
+        const next = cloneCameras(curr).map((c) => (c.id === existing.id ? updated : c));
+        ctx.setCameras(next);
+        if (ctx.getActiveCameraId?.() === existing.id && ctx.setActiveCameraId) {
+          ctx.setActiveCameraId(existing.id);
+        }
+        return { ok: true, toolName: name, label, mutated: true, response: { camera: updated } };
+      }
+
+      case 'remove_camera': {
+        if (!ctx.getCameras || !ctx.setCameras) {
+          return { ok: false, toolName: name, label, response: { error: 'Camera control unavailable.' } };
+        }
+        const ref = sanitizeText(args.cameraId, 80);
+        const curr = ctx.getCameras();
+        const existing = curr.find((c) => c.id === ref || c.name === ref);
+        if (!existing) {
+          return { ok: false, toolName: name, label, response: { error: `Camera "${ref ?? ''}" not found.` } };
+        }
+        ctx.setCameras(curr.filter((c) => c.id !== existing.id));
+        if (ctx.getActiveCameraId?.() === existing.id && ctx.setActiveCameraId) {
+          ctx.setActiveCameraId(null);
+        }
+        return { ok: true, toolName: name, label, mutated: true, response: { removedId: existing.id } };
+      }
+
+      case 'set_active_camera': {
+        if (!ctx.getCameras || !ctx.setActiveCameraId) {
+          return { ok: false, toolName: name, label, response: { error: 'Camera control unavailable.' } };
+        }
+        const ref = sanitizeText(args.cameraId, 80);
+        if (!ref || ref === 'free') {
+          ctx.setActiveCameraId(null);
+          return { ok: true, toolName: name, label, mutated: true, response: { activeCameraId: null } };
+        }
+        const cam = ctx.getCameras().find((c) => c.id === ref || c.name === ref);
+        if (!cam) {
+          return { ok: false, toolName: name, label, response: { error: `Camera "${ref}" not found.` } };
+        }
+        ctx.setActiveCameraId(cam.id);
+        return { ok: true, toolName: name, label, mutated: true, response: { activeCameraId: cam.id, name: cam.name } };
+      }
+
+      case 'add_camera_switch': {
+        if (!ctx.getCameras) {
+          return { ok: false, toolName: name, label, response: { error: 'Camera control unavailable.' } };
+        }
+        const ref = sanitizeText(args.cameraId, 80);
+        const cam = ctx.getCameras().find((c) => c.id === ref || c.name === ref);
+        if (!cam) {
+          return { ok: false, toolName: name, label, response: { error: `Camera "${ref ?? ''}" not found.` } };
+        }
+        const anim = ctx.getAnimation();
+        const t = clampTime(typeof args.time === 'number' ? args.time : 0, anim.duration);
+        const cut = args.cut !== false;
+        const nextAnim = upsertCameraKeyframe(
+          anim,
+          t,
+          cam.position,
+          cam.target,
+          cut ? 'linear' : 'easeInOut',
+          {
+            cameraId: cam.id,
+            fov: cam.fov,
+            cut,
+            dofEnabled: cam.dofEnabled,
+            dofFocus: cam.dofFocus,
+            dofAperture: cam.dofAperture,
+            dofMaxBlur: cam.dofMaxBlur,
+          },
+        );
+        ctx.applyObjectsAndAnimation(ctx.getObjects(), nextAnim);
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: { cameraId: cam.id, name: cam.name, time: t, cut },
         };
       }
 

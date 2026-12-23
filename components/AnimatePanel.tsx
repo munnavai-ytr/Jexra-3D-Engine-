@@ -24,6 +24,7 @@ import {
   ObjectKeyframe,
   SceneAnimation,
 } from '@/types/animation';
+import type { SceneCamera } from '@/types/scene';
 import {
   ANIMATION_PRESETS,
   CAMERA_PRESETS,
@@ -62,6 +63,8 @@ interface AnimatePanelProps {
   onOpenVideoExport: () => void;
   onCloseAnimate: () => void;
   desktopLayout?: boolean;
+  cameras?: SceneCamera[];
+  onSwitchCameraAtPlayhead?: (camera: SceneCamera, cut: boolean) => void;
 }
 
 export function AnimatePanel({
@@ -88,6 +91,8 @@ export function AnimatePanel({
   onOpenVideoExport,
   onCloseAnimate,
   desktopLayout = false,
+  cameras = [],
+  onSwitchCameraAtPlayhead,
 }: AnimatePanelProps) {
   const railRef = useRef<HTMLDivElement>(null);
   const [draggingRef, setDraggingRef] = useState<SelectedKeyframeRef>(null);
@@ -569,6 +574,24 @@ export function AnimatePanel({
               <span>{camPreset.label}</span>
             </button>
           ))}
+
+          {cameras.length > 0 && onSwitchCameraAtPlayhead && (
+            <>
+              <div className="mx-1 h-6 w-px shrink-0 bg-slate-200" aria-hidden="true" />
+              {cameras.map((cam) => (
+                <button
+                  key={cam.id}
+                  type="button"
+                  onClick={() => onSwitchCameraAtPlayhead(cam, true)}
+                  title={`Cut to ${cam.name} at ${formatTimeLabel(playheadTime)}`}
+                  className="inline-flex h-10 shrink-0 items-center gap-1 rounded-xl border border-blue-200 bg-blue-50 px-2.5 text-xs font-semibold text-blue-700 whitespace-nowrap hover:bg-blue-100 cursor-pointer"
+                >
+                  <Camera className="h-3.5 w-3.5" />
+                  <span>Cut: {cam.name}</span>
+                </button>
+              ))}
+            </>
+          )}
         </div>
       </div>
     </div>

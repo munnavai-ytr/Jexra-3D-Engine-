@@ -105,6 +105,13 @@ export function cloneAnimation(anim?: SceneAnimation | null): SceneAnimation {
             position: [kf.position[0], kf.position[1], kf.position[2]] as Vec3Tuple,
             target: [kf.target[0], kf.target[1], kf.target[2]] as Vec3Tuple,
             easing: isValidEasing(kf.easing) ? kf.easing : 'easeInOut',
+            ...(kf.cameraId !== undefined ? { cameraId: kf.cameraId } : {}),
+            ...(kf.fov !== undefined ? { fov: kf.fov } : {}),
+            ...(kf.cut !== undefined ? { cut: Boolean(kf.cut) } : {}),
+            ...(kf.dofEnabled !== undefined ? { dofEnabled: Boolean(kf.dofEnabled) } : {}),
+            ...(kf.dofFocus !== undefined ? { dofFocus: kf.dofFocus } : {}),
+            ...(kf.dofAperture !== undefined ? { dofAperture: kf.dofAperture } : {}),
+            ...(kf.dofMaxBlur !== undefined ? { dofMaxBlur: kf.dofMaxBlur } : {}),
           }))
           .sort((a, b) => a.time - b.time)
       : [],
@@ -217,31 +224,54 @@ export function evaluateCameraAtTime(
 ): EvaluatedCamera | null {
   if (!keyframes || keyframes.length === 0) return null;
 
+  const snap = (kf: CameraKeyframe): EvaluatedCamera => ({
+    position: [...kf.position] as Vec3Tuple,
+    target: [...kf.target] as Vec3Tuple,
+    ...(kf.fov !== undefined ? { fov: kf.fov } : {}),
+    ...(kf.cameraId !== undefined ? { cameraId: kf.cameraId } : {}),
+    ...(kf.dofEnabled !== undefined ? { dofEnabled: kf.dofEnabled } : {}),
+    ...(kf.dofFocus !== undefined ? { dofFocus: kf.dofFocus } : {}),
+    ...(kf.dofAperture !== undefined ? { dofAperture: kf.dofAperture } : {}),
+    ...(kf.dofMaxBlur !== undefined ? { dofMaxBlur: kf.dofMaxBlur } : {}),
+  });
+
   if (keyframes.length === 1 || time <= keyframes[0].time) {
-    return {
-      position: [...keyframes[0].position] as Vec3Tuple,
-      target: [...keyframes[0].target] as Vec3Tuple,
-    };
+    return snap(keyframes[0]);
   }
 
   const last = keyframes[keyframes.length - 1];
   if (time >= last.time) {
-    return {
-      position: [...last.position] as Vec3Tuple,
-      target: [...last.target] as Vec3Tuple,
-    };
+    return snap(last);
   }
 
   for (let i = 0; i < keyframes.length - 1; i++) {
     const a = keyframes[i];
     const b = keyframes[i + 1];
     if (time >= a.time && time <= b.time) {
+      // Instant camera cut holds A until reaching B's exact time
+      if (b.cut) {
+        return time >= b.time - 0.0005 ? snap(b) : snap(a);
+      }
       const span = b.time - a.time;
       const rawT = span > 0.00001 ? (time - a.time) / span : 1;
       const easedT = applyEasing(rawT, b.easing ?? 'easeInOut');
+      const fovA = a.fov ?? 45;
+      const fovB = b.fov ?? fovA;
+      const hasFov = a.fov !== undefined || b.fov !== undefined;
+      const hasDof = a.dofEnabled !== undefined || b.dofEnabled !== undefined;
       return {
         position: lerpVec3(a.position, b.position, easedT),
         target: lerpVec3(a.target, b.target, easedT),
+        ...(hasFov ? { fov: lerpNum(fovA, fovB, easedT) } : {}),
+        ...(easedT < 0.5 && a.cameraId ? { cameraId: a.cameraId } : b.cameraId ? { cameraId: b.cameraId } : {}),
+        ...(hasDof
+          ? {
+              dofEnabled: easedT < 0.5 ? Boolean(a.dofEnabled) : Boolean(b.dofEnabled),
+              dofFocus: lerpNum(a.dofFocus ?? 8, b.dofFocus ?? a.dofFocus ?? 8, easedT),
+              dofAperture: lerpNum(a.dofAperture ?? 0.008, b.dofAperture ?? a.dofAperture ?? 0.008, easedT),
+              dofMaxBlur: lerpNum(a.dofMaxBlur ?? 0.006, b.dofMaxBlur ?? a.dofMaxBlur ?? 0.006, easedT),
+            }
+          : {}),
       };
     }
   }
@@ -473,6 +503,12 @@ export function upsertCameraKeyframe(
   position: Vec3Tuple,
   target: Vec3Tuple,
   easing: EasingType = 'easeInOut',
+  extra?: Partial<
+    Pick<
+      CameraKeyframe,
+      'cameraId' | 'fov' | 'cut' | 'dofEnabled' | 'dofFocus' | 'dofAperture' | 'dofMaxBlur'
+    >
+  >,
 ): SceneAnimation {
   const next = cloneAnimation(anim);
   const clampedT = clampTime(time, next.duration);
@@ -480,6 +516,18 @@ export function upsertCameraKeyframe(
   const cleanTarget = roundVec3(target, 3);
 
   const idx = next.cameraKeyframes.findIndex((kf) => Math.abs(kf.time - clampedT) < 0.08);
+  const extraClean = extra
+    ? {
+        ...(extra.cameraId !== undefined ? { cameraId: extra.cameraId } : {}),
+        ...(extra.fov !== undefined ? { fov: extra.fov } : {}),
+        ...(extra.cut !== undefined ? { cut: extra.cut } : {}),
+        ...(extra.dofEnabled !== undefined ? { dofEnabled: extra.dofEnabled } : {}),
+        ...(extra.dofFocus !== undefined ? { dofFocus: extra.dofFocus } : {}),
+        ...(extra.dofAperture !== undefined ? { dofAperture: extra.dofAperture } : {}),
+        ...(extra.dofMaxBlur !== undefined ? { dofMaxBlur: extra.dofMaxBlur } : {}),
+      }
+    : {};
+
   if (idx >= 0) {
     next.cameraKeyframes[idx] = {
       ...next.cameraKeyframes[idx],
@@ -487,6 +535,7 @@ export function upsertCameraKeyframe(
       position: cleanPos,
       target: cleanTarget,
       easing,
+      ...extraClean,
     };
   } else {
     next.cameraKeyframes.push({
@@ -495,6 +544,7 @@ export function upsertCameraKeyframe(
       position: cleanPos,
       target: cleanTarget,
       easing,
+      ...extraClean,
     });
   }
   next.cameraKeyframes.sort((a, b) => a.time - b.time);
