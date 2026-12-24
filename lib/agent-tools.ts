@@ -201,8 +201,228 @@ export interface AgentToolContext {
   triggerExportGlb: () => Promise<void>;
   openExportMp4: () => void;
   onPlanSubmitted: (steps: string[]) => void;
+  onRequestTools?: (groups: ToolGroupName[]) => ToolGroupName[];
   onWishlistAdded: (capability: string) => void;
   onEnterAnimatePreview: () => void;
+}
+
+export type ToolGroupName =
+  | 'builders'
+  | 'world'
+  | 'editing'
+  | 'assets'
+  | 'animation'
+  | 'lights_cameras';
+
+export const TOOL_GROUP_NAMES: readonly ToolGroupName[] = [
+  'builders',
+  'world',
+  'editing',
+  'assets',
+  'animation',
+  'lights_cameras',
+] as const;
+
+export const CORE_TOOL_NAMES: readonly string[] = [
+  'get_scene',
+  'submit_plan',
+  'request_tools',
+  'add_shapes',
+  'update_objects',
+  'delete_objects',
+  'duplicate_objects',
+  'group_objects',
+  'rename_object',
+  'color_objects',
+  'get_parameters',
+  'set_parameters',
+  'set_material',
+  'check_and_fix_scene',
+  'report_missing_tool',
+  'save_project',
+] as const;
+
+export const TOOL_GROUPS: Record<ToolGroupName, readonly string[]> = {
+  builders: [
+    'build_building',
+    'build_castle',
+    'build_bridge',
+    'build_road',
+    'build_fence',
+    'create_tree',
+    'add_nature',
+  ],
+  world: [
+    'set_environment',
+    'create_or_update_terrain',
+    'sculpt_terrain',
+    'get_terrain_height',
+  ],
+  editing: [
+    'add_modifier',
+    'update_modifier',
+    'toggle_modifier',
+    'reorder_modifier',
+    'remove_modifier',
+    'apply_modifier',
+    'convert_to_editable_mesh',
+    'edit_mesh',
+    'list_saved_materials',
+    'save_material',
+  ],
+  assets: [
+    'add_3d_text',
+    'place_uploaded_logo',
+    'place_uploaded_glb',
+    'export_scene',
+  ],
+  animation: [
+    'animate_scene',
+    'animate_camera',
+  ],
+  lights_cameras: [
+    'list_lights',
+    'add_light',
+    'update_light',
+    'remove_light',
+    'list_cameras',
+    'add_camera',
+    'update_camera',
+    'remove_camera',
+    'set_active_camera',
+    'add_camera_switch',
+  ],
+};
+
+export const TOOL_GROUP_RULES: Record<ToolGroupName, string> = {
+  builders: `Tool group "builders" rules:
+- Smart Builders FIRST: ALWAYS prefer the dedicated Smart Builder tools over assembling structures from individual primitive shapes:
+  * "build_building" for houses, cottages, villas, shops, apartments, and office towers (real door/window openings, floors, balconies, stairs, roof types, style presets — do NOT stack cubes!).
+  * "build_castle" for castles/fortresses (curtain walls, towers, battlements, arched gate + hinged door, drawbridge, animated water moat — do NOT build from loose cylinders!).
+  * "build_bridge" for bridges (arch, suspension, beam, cable-stayed, real piers, extruded arches, towers, hanging cables/chains — do NOT build from loose boxes!).
+  * "build_road" for roads/paths/streets following terrain height along [x, z] waypoints.
+  * "build_fence" for fences/walls following terrain height along [x, z] waypoints.
+- ALWAYS use the "create_tree" tool for trees (real bark, alpha-tested leaf cards, full green canopies near and far, smooth wind, no shape jump on zoom). You can customize: species (oak, pine, ash, aspen, bush), seed, height (0.8..25), trunkThickness, branchCount (at least 4), leafSize, leafDensity (at least 0.85 for full green foliage), leafColor (#RRGGBB), bark (oak, pine, birch, willow), and wind.
+- NEVER add sphere, cone, or blob shapes on top of a generated tree!
+- Use "add_nature" for GPU-instanced ground cover: dense small thin "grassTuft", "bush", multi-petal "flowerPatch", and sparse shoreline "rockCluster" (spread up to 60m). Nature clusters automatically conform to terrain height/slope and avoid water & buildings.
+- Water bodies ("water" shape/material) automatically carve natural smooth basins into terrain and stay perfectly level with soft shores — place rocks ONLY sparsely along dry shorelines, never underwater.`,
+
+  world: `Tool group "world" rules:
+- Environments (call set_environment to switch CC0 HDRI sky lighting, matched sun direction, ground texture & fog):
+  * "day" (default sunlit pure sky HDRI + grass), "sunset" (golden hour HDRI), "night" (moonlit starry HDRI), "studio" (clean neutral product studio).
+- Seamless 500x500 Open-World Terrain (create_or_update_terrain, sculpt_terrain, get_terrain_height):
+  * For open worlds, hills, mountains, valleys, islands, villages, or natural landscapes, call create_or_update_terrain with preset (plains, hills, mountains, valley, island), seed, hillsHeight (0..60), hillsScale (0.3..3.0), valleyDepth (0..35), flatness (0..0.95), roughness (0..1), cliffAngle (20..70), snowHeight (5..90), scatterDensity (0..1), and colors.
+  * Use sculpt_terrain (tools: raise, lower, hills, valleys, flatten, smooth, paint with grass/dirt/rock/snow) to carve rivers/canyons, flatten village plateaus, raise peaks, or paint dirt roads!
+  * Before placing buildings or multi-part landmarks on hills, call get_terrain_height for [x,z] elevation & slopeDeg (or flatten a pad first), OR pass placeOnTerrain: true on add_shapes, create_tree, add_nature, update_objects, and place_uploaded_glb so position[1] automatically sits on top of the terrain height!
+  * For flat studio floors, yards, pools, rivers, or castle moats over ground/terrain, use a SINGLE "ground" or "water" object up to 500x500 scale.`,
+
+  editing: `Tool group "editing" rules:
+- Material Editor & Saved Materials: use set_material (color, preset, roughness, metalness, opacity, emissive, emissiveIntensity, textureScale, textureRotation, savedMaterialName, resetOverrides), list_saved_materials, and save_material to craft glowing lamps, tinted glass, brushed metals, or reusable looks.
+- Non-destructive Modifiers (single objects & groups): use add_modifier (mirror, array linear/circular, bevel), update_modifier, toggle_modifier, reorder_modifier, remove_modifier, and apply_modifier. Prefer Array/Mirror for repeated posts, fence pickets, pillars, circular chairs, or symmetric wings instead of manually placing duplicates. Bevel works on cube, roundedBox, and wedge.
+- Edit Mode (basic shapes only — blocked on trees and imported GLB): use convert_to_editable_mesh and edit_mesh (transform/extrude/inset/delete on vertex, edge, or face indices).`,
+
+  assets: `Tool group "assets" rules:
+- Check get_scene FIRST for uploaded GLB assets or existing library models — if a matching model exists, place/reuse it with place_uploaded_glb or duplicate_objects BEFORE building from primitive shapes!
+- For uploaded SVG/PNG/JPG logos, call place_uploaded_logo using its assetId from get_scene.
+- If the user asks to place a logo/GLB that hasn't been uploaded yet, call report_missing_tool and state plainly what is missing.
+- For Bangla 3D text, call add_3d_text — the app automatically renders it as a crisp flat sign plate so conjuncts never break.
+- export_scene exports the current scene as PNG, GLB, or opens the MP4 video export dialog (for user confirmation and progress).`,
+
+  animation: `Tool group "animation" rules:
+- Use animate_scene to animate an object or group using a preset (spin, bounce, float, slideIn, popIn, drive) or custom keyframes, and optionally set timeline duration (3 to 30 seconds).
+- For car driving animations ("গাড়িটা বাম থেকে ডানে চালাও"), animate the whole car group with animate_scene preset "drive" and wheelSpin: true.
+- Use animate_camera to apply a camera preset (orbit or zoomIn) or save a camera keyframe at a given time in seconds.`,
+
+  lights_cameras: `Tool group "lights_cameras" rules:
+- Light & camera helper lines are hidden automatically unless selected and in exports.
+- Custom Lights: use list_lights, add_light (sun, point, spot, area), update_light, and remove_light. At most 2 lights can cast shadows simultaneously for mobile performance; area lights never cast shadows.
+- Saved Cameras & Animation Switches: use list_cameras, add_camera (position, target, fov, dofEnabled, dofAperture, dofMaxBlur), update_camera, remove_camera, set_active_camera, and add_camera_switch (cut or smooth transition at time in seconds). ALWAYS keep dofEnabled false unless the user explicitly asks for blur, bokeh, or depth of field.`,
+};
+
+export function isValidToolGroupName(value: unknown): value is ToolGroupName {
+  return (
+    typeof value === 'string' &&
+    (TOOL_GROUP_NAMES as readonly string[]).includes(value)
+  );
+}
+
+export function getToolGroupForName(toolName: string): ToolGroupName | null {
+  for (const group of TOOL_GROUP_NAMES) {
+    if (TOOL_GROUPS[group].includes(toolName)) {
+      return group;
+    }
+  }
+  return null;
+}
+
+export function buildCompactSceneSummary(ctx: AgentToolContext) {
+  const objects = ctx.getObjects();
+  const terrainState = ctx.getTerrain?.();
+  const lights = ctx.getLights?.() ?? [];
+  const cameras = ctx.getCameras?.() ?? [];
+  const activeCameraId = ctx.getActiveCameraId?.() ?? null;
+  const anim = ctx.getAnimation();
+  const terrainSummary = terrainState?.enabled
+    ? {
+        enabled: true,
+        preset: terrainState.preset,
+        hillsHeight: terrainState.hillsHeight,
+        valleyDepth: terrainState.valleyDepth,
+        flatness: terrainState.flatness,
+        scatterDensity: terrainState.scatterDensity,
+        hasSculpt: Boolean(terrainState.heightsB64 || terrainState.splatB64),
+      }
+    : { enabled: false };
+
+  return {
+    objectCount: objects.length,
+    objects: objects.map((obj) => ({
+      id: obj.id,
+      ...(obj.name ? { name: obj.name } : {}),
+      type: obj.type,
+      ...(obj.groupId ? { groupId: obj.groupId } : {}),
+      position: roundVec3(obj.position, 2),
+      rotation: roundVec3(obj.rotation, 3),
+      scale: roundVec3(obj.scale, 2),
+      color: obj.color,
+      ...(obj.material ? { material: obj.material } : {}),
+    })),
+    selectedId: ctx.selectedId,
+    ...(ctx.getSelectedGroupId?.() ? { selectedGroupId: ctx.getSelectedGroupId() } : {}),
+    ...(ctx.getSelectedLightId?.() ? { selectedLightId: ctx.getSelectedLightId() } : {}),
+    ...(ctx.getSelectedCameraId?.() ? { selectedCameraId: ctx.getSelectedCameraId() } : {}),
+    ...(ctx.getTerrainSelected?.() ? { terrainSelected: true } : {}),
+    environment: ctx.getEnvironment?.() ?? 'day',
+    terrain: terrainSummary,
+    lights: lights.map((l) => ({
+      id: l.id,
+      name: l.name,
+      type: l.type,
+      color: l.color,
+      intensity: l.intensity,
+      position: roundVec3(l.position, 2),
+      castShadow: l.castShadow,
+      enabled: l.enabled,
+    })),
+    cameras: cameras.map((c) => ({
+      id: c.id,
+      name: c.name,
+      position: roundVec3(c.position, 2),
+      target: roundVec3(c.target, 2),
+      fov: c.fov,
+      active: c.id === activeCameraId,
+    })),
+    activeCameraId,
+    ...(anim.tracks.length > 0 || anim.cameraKeyframes.length > 0
+      ? {
+          animation: {
+            duration: anim.duration,
+            trackCount: anim.tracks.length,
+            cameraKeyframeCount: anim.cameraKeyframes.length,
+          },
+        }
+      : {}),
+  };
 }
 
 export interface AgentToolResult {
@@ -226,7 +446,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'submit_plan',
     description:
-      'Share a short step-by-step plan in the user language before executing changes. Always call this once at the start of a multi-step build.',
+      'Share a short step-by-step plan in the user language and choose any extra tool groups to load before executing a build or multi-step task.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -235,8 +455,35 @@ export const AGENT_FUNCTION_DECLARATIONS = [
           description: '2 to 6 short plain-language steps in the user language (Bangla or English).',
           items: { type: 'STRING' },
         },
+        toolGroups: {
+          type: 'ARRAY',
+          description: 'Optional tool groups needed for this plan (builders, world, editing, assets, animation, lights_cameras).',
+          items: {
+            type: 'STRING',
+            enum: ['builders', 'world', 'editing', 'assets', 'animation', 'lights_cameras'],
+          },
+        },
       },
       required: ['steps'],
+    },
+  },
+  {
+    name: 'request_tools',
+    description:
+      'Load one or more on-demand tool groups and their detailed rules before using those tools, building by hand with primitives, or reporting a feature as unsupported.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        groups: {
+          type: 'ARRAY',
+          description: 'One or more tool group names to load: builders, world, editing, assets, animation, lights_cameras.',
+          items: {
+            type: 'STRING',
+            enum: ['builders', 'world', 'editing', 'assets', 'animation', 'lights_cameras'],
+          },
+        },
+      },
+      required: ['groups'],
     },
   },
   {
@@ -1305,6 +1552,17 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   },
 ];
 
+export function getToolDeclarationsForGroups(loadedGroups: readonly ToolGroupName[]) {
+  const allowed = new Set<string>(CORE_TOOL_NAMES);
+  for (const group of loadedGroups) {
+    const names = TOOL_GROUPS[group];
+    if (names) {
+      for (const n of names) allowed.add(n);
+    }
+  }
+  return AGENT_FUNCTION_DECLARATIONS.filter((decl) => allowed.has(decl.name));
+}
+
 const USER_DELETE_INTENT_RE =
   /\b(delete|remove|erase|clear|reset|drop|destroy|clean up|get rid of|trash)\b|(মুছে|বাদ|সরাও|ডিলিট|পরিষ্কার|খালি|হটাও)/i;
 
@@ -1391,6 +1649,10 @@ export function describeToolCall(name: string, args: Record<string, unknown>): s
       return 'Read scene & assets';
     case 'submit_plan':
       return 'Prepare build plan';
+    case 'request_tools': {
+      const groups = Array.isArray(args.groups) ? args.groups.join(', ') : 'tools';
+      return `Load tools: ${groups}`;
+    }
     case 'add_shapes': {
       const count = Array.isArray(args.shapes) ? args.shapes.length : 0;
       return `Add ${count} ${count === 1 ? 'shape' : 'shapes'}`;
@@ -1596,12 +1858,67 @@ export async function executeAgentTool(
             response: { error: 'steps must contain at least 1 short string.' },
           };
         }
+        const rawGroups = Array.isArray(args.toolGroups) ? args.toolGroups : [];
+        const requestedGroups = Array.from(
+          new Set(rawGroups.filter(isValidToolGroupName)),
+        );
         ctx.onPlanSubmitted(steps);
+        let newlyLoaded: ToolGroupName[] = [];
+        if (requestedGroups.length > 0 && ctx.onRequestTools) {
+          newlyLoaded = ctx.onRequestTools(requestedGroups);
+        }
+        const groupRules: Record<string, string> = {};
+        for (const g of newlyLoaded) {
+          groupRules[g] = TOOL_GROUP_RULES[g];
+        }
         return {
           ok: true,
           toolName: name,
           label,
-          response: { ok: true, stepCount: steps.length },
+          response: {
+            ok: true,
+            stepCount: steps.length,
+            ...(requestedGroups.length > 0
+              ? {
+                  requestedGroups,
+                  newlyLoaded,
+                  availableTools: requestedGroups.flatMap((g) => [...TOOL_GROUPS[g]]),
+                  ...(newlyLoaded.length > 0 ? { groupRules } : {}),
+                }
+              : {}),
+          },
+        };
+      }
+
+      case 'request_tools': {
+        const rawGroups = Array.isArray(args.groups) ? args.groups : [];
+        const validGroups = Array.from(new Set(rawGroups.filter(isValidToolGroupName)));
+        if (validGroups.length === 0) {
+          return {
+            ok: false,
+            toolName: name,
+            label: 'Load tools failed: no valid group names',
+            response: {
+              error: `Provide one or more valid group names: ${TOOL_GROUP_NAMES.join(', ')}`,
+            },
+          };
+        }
+        const newlyLoaded = ctx.onRequestTools ? ctx.onRequestTools(validGroups) : validGroups;
+        const groupRules: Record<string, string> = {};
+        for (const g of validGroups) {
+          groupRules[g] = TOOL_GROUP_RULES[g];
+        }
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          response: {
+            ok: true,
+            loadedGroups: validGroups,
+            newlyLoaded,
+            availableTools: validGroups.flatMap((g) => [...TOOL_GROUPS[g]]),
+            groupRules,
+          },
         };
       }
 

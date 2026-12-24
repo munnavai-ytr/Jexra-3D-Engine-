@@ -76,11 +76,14 @@ import {
   applyPresetToAnimation,
 } from '@/lib/animation-engine';
 import {
+  AiMemoryTask,
   GLB_WARN_BYTES,
   MAX_GLB_BYTES,
   MAX_IMAGE_BYTES,
   MAX_SVG_BYTES,
+  getAiMemory,
   getProject,
+  saveAiMemoryTask,
   saveAsset,
   saveProject,
 } from '@/lib/db';
@@ -160,7 +163,7 @@ import {
   createInitialCheckpoint,
   runAgentLoop,
 } from '@/lib/agent-runner';
-import { AgentToolContext } from '@/lib/agent-tools';
+import { AgentToolContext, buildCompactSceneSummary } from '@/lib/agent-tools';
 import { isValidGlbHeader } from '@/lib/custom-objects';
 import {
   MoveJoystickInput,
@@ -301,7 +304,17 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const [notice, setNotice] = useState<{ type: 'error' | 'info' | 'warning'; text: string } | null>(null);
 
   const savedTimerRef = useRef<number | null>(null);
+  const autosaveTimerRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef<boolean>(true);
+  const isLoadedRef = useRef<boolean>(false);
+  const projectMetaRef = useRef<{ id: string; name: string; createdAt: number } | null>(projectMeta);
+  const nameDraftRef = useRef<string>(nameDraft);
+  const isDirtyRef = useRef<boolean>(isDirty);
+  const saveInFlightRef = useRef<boolean>(false);
+  const pendingSaveRef = useRef<boolean>(false);
+  const changeVersionRef = useRef<number>(0);
+  const lastThumbnailRef = useRef<string | undefined>(undefined);
   const objectsRef = useRef<SceneObject[]>(objects);
   const groupModifiersRef = useRef<GroupModifiersMap>(groupModifiers);
   const lightsRef = useRef<SceneLight[]>(lights);
@@ -321,6 +334,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const aiChecklistRef = useRef<ChecklistItem[]>([]);
   const aiPromptRef = useRef<string>('');
   const aiConfigRef = useRef<StoredAiConfig>(DEFAULT_AI_CONFIG);
+  const aiMemoryRef = useRef<AiMemoryTask[]>([]);
   const aiTaskStartRef = useRef<SceneSnapshot | null>(null);
   const aiTaskMutatedRef = useRef(false);
   const aiCreatedIdsRef = useRef<Set<string>>(new Set());
@@ -381,6 +395,18 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   useEffect(() => {
     aiConfigRef.current = aiConfig;
   }, [aiConfig]);
+
+  useEffect(() => {
+    projectMetaRef.current = projectMeta;
+  }, [projectMeta]);
+
+  useEffect(() => {
+    nameDraftRef.current = nameDraft;
+  }, [nameDraft]);
+
+  useEffect(() => {
+    isDirtyRef.current = isDirty;
+  }, [isDirty]);
 
   const showNotice = useCallback((type: 'error' | 'info' | 'warning', text: string) => {
     setNotice({ type, text });
@@ -456,6 +482,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   // Load studio preferences and project from IndexedDB
   useEffect(() => {
     let cancelled = false;
+    isLoadedRef.current = false;
 
     async function load() {
       try {
@@ -470,12 +497,19 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           setLoading(false);
           return;
         }
-        setProjectMeta({
+        const loadedMemory = await getAiMemory(found.id).catch(() => []);
+        if (cancelled) return;
+        aiMemoryRef.current = loadedMemory;
+        const meta = {
           id: found.id,
           name: found.name,
           createdAt: found.createdAt,
-        });
+        };
+        setProjectMeta(meta);
+        projectMetaRef.current = meta;
         setNameDraft(found.name);
+        nameDraftRef.current = found.name;
+        lastThumbnailRef.current = found.thumbnail;
         const loadedObjects = cloneSceneObjects(found.objects);
         const loadedGroupMods = cloneGroupModifiers(found.groupModifiers);
         const loadedLights = cloneLights(found.lights);
@@ -508,6 +542,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setPast([]);
         setFuture([]);
         setIsDirty(false);
+        isDirtyRef.current = false;
+        isLoadedRef.current = true;
         setLoading(false);
       } catch (err) {
         if (cancelled) return;
@@ -2827,43 +2863,143 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   );
 
   const saveProjectNow = useCallback(async (): Promise<boolean> => {
-    if (!projectMeta) return false;
-    setSaveStatus('saving');
-    try {
-      const thumbnail = canvasRef.current?.captureThumbnail() ?? undefined;
-      const cleanName = nameDraft.trim() || projectMeta.name;
-      const record: SceneProject = {
-        id: projectMeta.id,
-        name: cleanName,
-        createdAt: projectMeta.createdAt,
-        updatedAt: Date.now(),
-        objects: cloneSceneObjects(objectsRef.current),
-        groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
-        lights: cloneLights(lightsRef.current),
-        cameras: cloneCameras(camerasRef.current),
-        activeCameraId: activeCameraIdRef.current,
-        animation: cloneAnimation(animationRef.current),
-        environment: environmentRef.current,
-        terrain: cloneTerrain(terrainRef.current),
-        thumbnail,
-      };
-      await saveProject(record);
-      setProjectMeta((prev) => (prev ? { ...prev, name: cleanName } : prev));
-      setNameDraft(cleanName);
-      setIsDirty(false);
-      setSaveStatus('saved');
+    const meta = projectMetaRef.current;
+    if (!isLoadedRef.current || !meta) return false;
 
-      if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
-      savedTimerRef.current = window.setTimeout(() => setSaveStatus('idle'), 2400);
-      return true;
-    } catch {
-      setSaveStatus('error');
-      return false;
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
     }
-  }, [projectMeta, nameDraft]);
+
+    if (saveInFlightRef.current) {
+      pendingSaveRef.current = true;
+      return true;
+    }
+
+    saveInFlightRef.current = true;
+    if (mountedRef.current) setSaveStatus('saving');
+
+    try {
+      let lastOk = true;
+      do {
+        pendingSaveRef.current = false;
+        const activeMeta = projectMetaRef.current ?? meta;
+        const versionAtStart = changeVersionRef.current;
+        const capturedThumb = canvasRef.current?.captureThumbnail() ?? undefined;
+        const thumbnail = capturedThumb ?? lastThumbnailRef.current;
+        if (capturedThumb) lastThumbnailRef.current = capturedThumb;
+        const cleanName = nameDraftRef.current.trim() || activeMeta.name;
+        const record: SceneProject = {
+          id: activeMeta.id,
+          name: cleanName,
+          createdAt: activeMeta.createdAt,
+          updatedAt: Date.now(),
+          objects: cloneSceneObjects(objectsRef.current),
+          groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+          lights: cloneLights(lightsRef.current),
+          cameras: cloneCameras(camerasRef.current),
+          activeCameraId: activeCameraIdRef.current,
+          animation: cloneAnimation(animationRef.current),
+          environment: environmentRef.current,
+          terrain: cloneTerrain(terrainRef.current),
+          thumbnail,
+        };
+        await saveProject(record);
+        const updatedMeta = { ...activeMeta, name: cleanName };
+        projectMetaRef.current = updatedMeta;
+        nameDraftRef.current = cleanName;
+        if (mountedRef.current) {
+          setProjectMeta((prev) => (prev ? { ...prev, name: cleanName } : prev));
+          setNameDraft(cleanName);
+        }
+        if (changeVersionRef.current === versionAtStart && !pendingSaveRef.current) {
+          isDirtyRef.current = false;
+          if (mountedRef.current) {
+            setIsDirty(false);
+            setSaveStatus('saved');
+            if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
+            savedTimerRef.current = window.setTimeout(() => {
+              if (mountedRef.current) setSaveStatus('idle');
+            }, 2400);
+          }
+        } else {
+          pendingSaveRef.current = true;
+        }
+        lastOk = true;
+      } while (pendingSaveRef.current && isLoadedRef.current && projectMetaRef.current);
+      return lastOk;
+    } catch {
+      if (mountedRef.current) setSaveStatus('error');
+      return false;
+    } finally {
+      saveInFlightRef.current = false;
+    }
+  }, []);
 
   const handleSave = useCallback(async () => {
     await saveProjectNow();
+  }, [saveProjectNow]);
+
+  // Autosave 2s after any change once project has finished loading
+  useEffect(() => {
+    if (loading || !isLoadedRef.current || !projectMeta || !isDirty) return;
+    changeVersionRef.current += 1;
+    isDirtyRef.current = true;
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+    }
+    autosaveTimerRef.current = window.setTimeout(() => {
+      autosaveTimerRef.current = null;
+      if (isLoadedRef.current && isDirtyRef.current) {
+        void saveProjectNow();
+      }
+    }, 2000);
+    return () => {
+      if (autosaveTimerRef.current !== null) {
+        window.clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+    };
+  }, [
+    isDirty,
+    loading,
+    projectMeta,
+    objects,
+    groupModifiers,
+    lights,
+    cameras,
+    activeCameraId,
+    animation,
+    environment,
+    terrain,
+    saveProjectNow,
+  ]);
+
+  // Save immediately when tab is hidden or user leaves the studio
+  useEffect(() => {
+    mountedRef.current = true;
+    const flushIfDirty = () => {
+      if (isLoadedRef.current && isDirtyRef.current) {
+        void saveProjectNow();
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushIfDirty();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', flushIfDirty);
+    return () => {
+      mountedRef.current = false;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', flushIfDirty);
+      if (autosaveTimerRef.current !== null) {
+        window.clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+      flushIfDirty();
+    };
   }, [saveProjectNow]);
 
   // Animation timeline actions
@@ -3102,7 +3238,12 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       return;
     }
     if (trimmed !== projectMeta.name) {
-      setProjectMeta({ ...projectMeta, name: trimmed });
+      const nextMeta = { ...projectMeta, name: trimmed };
+      setProjectMeta(nextMeta);
+      projectMetaRef.current = nextMeta;
+      nameDraftRef.current = trimmed;
+      changeVersionRef.current += 1;
+      isDirtyRef.current = true;
       setIsDirty(true);
       setSaveStatus('idle');
     }
@@ -3404,7 +3545,47 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         return;
       }
 
+      const computeAffectedIds = (checkpointIds?: string[]): string[] => {
+        const ids = new Set<string>(checkpointIds ?? []);
+        aiCreatedIdsRef.current.forEach((id) => ids.add(id));
+        const startObjs = aiTaskStartRef.current?.objects;
+        if (startObjs) {
+          const startMap = new Map(startObjs.map((o) => [o.id, JSON.stringify(o)]));
+          const currMap = new Map(objectsRef.current.map((o) => [o.id, JSON.stringify(o)]));
+          for (const [id, json] of currMap.entries()) {
+            const prev = startMap.get(id);
+            if (prev === undefined || prev !== json) ids.add(id);
+          }
+          for (const id of startMap.keys()) {
+            if (!currMap.has(id)) ids.add(id);
+          }
+        }
+        return Array.from(ids);
+      };
+
+      const persistMemory = (finalReply: string, checkpointIds?: string[]) => {
+        const prompt = aiPromptRef.current.trim();
+        if (!prompt) return;
+        const entry: AiMemoryTask = {
+          userMessage: prompt,
+          finalReply,
+          affectedObjectIds: computeAffectedIds(checkpointIds),
+          timestamp: Date.now(),
+        };
+        aiMemoryRef.current = [...aiMemoryRef.current, entry].slice(-6);
+        void saveAiMemoryTask(projectId, entry)
+          .then((saved) => {
+            aiMemoryRef.current = saved;
+          })
+          .catch(() => {
+            // Keep in-memory copy if IndexedDB write fails
+          });
+      };
+
       if (outcome.kind === 'stopped') {
+        if (result.checkpoint.mutatedAny) {
+          persistMemory(outcome.text, result.checkpoint.affectedObjectIds);
+        }
         finalizeAiTaskUndo();
         aiCheckpointRef.current = null;
         setAiStatusText('Stopped');
@@ -3420,6 +3601,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       }
 
       // outcome.kind === 'done'
+      persistMemory(outcome.text, result.checkpoint.affectedObjectIds);
       finalizeAiTaskUndo();
       aiCheckpointRef.current = null;
       setAiStatusText('Done');
@@ -3476,7 +3658,48 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       aiCreatedIdsRef.current = new Set();
       aiPromptRef.current = clean;
       aiChecklistRef.current = [];
-      aiCheckpointRef.current = createInitialCheckpoint(clean, freshConfig.agentMode);
+      const compactScene = buildCompactSceneSummary({
+        projectId,
+        userPrompt: clean,
+        selectedId: selectedIdRef.current,
+        getSelectedGroupId: () => {
+          if (editPartMode || !selectedIdRef.current) return null;
+          const obj = objectsRef.current.find((o) => o.id === selectedIdRef.current);
+          if (!obj?.groupId) return null;
+          const count = objectsRef.current.filter((o) => o.groupId === obj.groupId).length;
+          return count > 1 ? obj.groupId : null;
+        },
+        getSelectedLightId: () => selectedLightIdRef.current,
+        getSelectedCameraId: () => selectedCameraIdRef.current,
+        getTerrainSelected: () => terrainSelectedRef.current,
+        createdObjectIdsInTask: aiCreatedIdsRef.current,
+        getObjects: () => objectsRef.current,
+        getLights: () => lightsRef.current,
+        getCameras: () => camerasRef.current,
+        getActiveCameraId: () => activeCameraIdRef.current,
+        getTerrain: () => terrainRef.current,
+        getAnimation: () => animationRef.current,
+        getEnvironment: () => environmentRef.current,
+        getCameraPose: () =>
+          canvasRef.current?.getCameraPose() ?? {
+            position: [7, 5.5, 9],
+            target: [0, 0.75, 0],
+            fov: 45,
+          },
+        applyObjectsAndAnimation: applyObjectsAndAnimLive,
+        setSelectedId: () => {},
+        saveProjectNow,
+        triggerExportPng: handleExportPng,
+        triggerExportGlb: handleExportGlb,
+        openExportMp4: () => {},
+        onPlanSubmitted: () => {},
+        onWishlistAdded: () => {},
+        onEnterAnimatePreview: () => {},
+      });
+      aiCheckpointRef.current = createInitialCheckpoint(clean, freshConfig.agentMode, {
+        compactScene,
+        recentTasks: aiMemoryRef.current,
+      });
 
       setAiChecklist([]);
       setAiRequestsUsed(0);
@@ -3491,7 +3714,17 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
       void executeAgentCycle();
     },
-    [aiRunning, finalizeAiTaskUndo, executeAgentCycle],
+    [
+      aiRunning,
+      finalizeAiTaskUndo,
+      executeAgentCycle,
+      projectId,
+      editPartMode,
+      applyObjectsAndAnimLive,
+      saveProjectNow,
+      handleExportPng,
+      handleExportGlb,
+    ],
   );
 
   const handleAnswerQuestion = useCallback(
@@ -3782,6 +4015,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           <div className="flex min-w-0 items-center gap-1">
             <Link
               href="/"
+              onClick={() => {
+                if (isLoadedRef.current && isDirtyRef.current) {
+                  void saveProjectNow();
+                }
+              }}
               aria-label="Back to Home"
               title="Back to Home"
               className={`flex shrink-0 items-center justify-center rounded-xl text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-600 ${

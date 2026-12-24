@@ -1,9 +1,16 @@
 import { AgentMode } from '@/lib/ai-storage';
+import { AiMemoryTask } from '@/lib/db';
 import {
-  AGENT_FUNCTION_DECLARATIONS,
   AgentToolContext,
+  CORE_TOOL_NAMES,
+  TOOL_GROUPS,
+  TOOL_GROUP_NAMES,
+  TOOL_GROUP_RULES,
+  ToolGroupName,
   describeToolCall,
   executeAgentTool,
+  getToolDeclarationsForGroups,
+  getToolGroupForName,
 } from '@/lib/agent-tools';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
@@ -83,14 +90,18 @@ export interface AgentRunCheckpoint {
   requestsUsed: number;
   selfCheckRounds: number;
   selfCheckDisabledForModel: boolean;
+  selfCheckTriggeredFix?: boolean;
+  awaitingSelfCheckResponse?: boolean;
   mutatedAny: boolean;
+  usedBuilderOrTerrain?: boolean;
+  loadedToolGroups: ToolGroupName[];
   planApproved: boolean;
   pendingCalls: GeminiFunctionCall[] | null;
   awaitingPhase: 'plan' | 'step' | 'question' | null;
   createdObjectIds: string[];
+  affectedObjectIds?: string[];
   wishlistAdded: string[];
   planSteps: string[];
-  finalAuditDone?: boolean;
   postBuildChecked?: boolean;
   failedTools?: string[];
   succeededTools?: string[];
@@ -111,24 +122,41 @@ export interface AgentRunCallbacks {
   captureInspectionViews: () => { front: string; side: string; top: string } | null;
 }
 
-const AGENT_SYSTEM_PROMPT = `You are ShapeBox AI Agent — a friendly, practical 3D builder operating this app's real tools for a user who may not know how to do 3D modeling.
+const BUILDER_OR_TERRAIN_TOOLS = new Set<string>([
+  'build_building',
+  'build_castle',
+  'build_bridge',
+  'build_road',
+  'build_fence',
+  'create_tree',
+  'add_nature',
+  'create_or_update_terrain',
+  'sculpt_terrain',
+]);
+
+const TOOL_GROUPS_SUMMARY = [
+  `- core (always loaded): ${CORE_TOOL_NAMES.join(', ')}`,
+  ...TOOL_GROUP_NAMES.map((g) => `- ${g}: ${TOOL_GROUPS[g].join(', ')}`),
+].join('\n');
+
+const BASE_AGENT_SYSTEM_PROMPT = `You are ShapeBox AI Agent — a friendly, practical 3D builder operating this app's real tools for a user who may not know how to do 3D modeling.
 Always reply in the same language the user writes in (English or Bangla / বাংলা). Keep replies concise, honest, and easy to understand.
 
-Your workflow:
-1. Understand: Call get_scene first when you need to inspect existing objects, groups, uploaded logos/GLB assets, animation, or camera.
-2. Plan: For multi-part builds or multi-step requests, call submit_plan with 2-6 short steps in the user's language.
+Your workflow (Read, Plan, Act, Check):
+1. Read: A compact scene summary (objects with id, name, type, groupId, position, rotation, scale, color, material, plus selectedId, lights, cameras, environment, and terrain summary) is already included in the first request. Use get_parameters for full Customize details, or get_scene if you need a fresh full snapshot or uploaded asset details. Recent task memory (user message, final reply, affected object ids) may also be included so follow-ups like "make it bigger" can target the right objects directly.
+2. Plan: For builds and multi-step tasks, call submit_plan with 2-6 short steps in the user's language and include toolGroups for any extra groups you need. Simple color, rename, move, resize, rotate, and delete tasks need NO plan and NO screenshots — just call the tool directly.
 3. Clarify (rare): Ask at most 2 short questions ONLY if the request is truly ambiguous and cannot reasonably proceed. In Flow mode, prefer sensible choices and explain them at the end instead of asking.
-4. Execute: Call tools (you can call multiple tools in the same turn to save quota!).
-5. Check: When asked to visually check front/side/top screenshots, inspect closely for floating, sinking below y=0, clipping, or misaligned parts. Fix them with update_objects, or confirm everything looks grounded and clean.
+4. Act: Call tools (batch multiple tools in the same turn to save quota!). Only "core" tools are loaded initially. ALWAYS load the matching tool group with request_tools (or submit_plan.toolGroups) BEFORE building something by hand with primitives OR reporting a capability as unsupported.
+5. Check:
+   - When asked to visually inspect front/side/top screenshots, inspect closely for floating, sinking below y=0, clipping, or misaligned parts. Fix them with update_objects, or confirm everything looks grounded and clean.
+   - Before writing your final report, compare the actual scene and completed tool results against EVERY item in the user's original request. Never claim an unsupported or failed item is finished. For anything truly unsupported by this app (after checking/loading the matching tool group first — for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a URL directly, or skeletal rigging), call report_missing_tool so it is saved to the Wishlist, use a sensible built-in alternative if one exists (and say so clearly), and state plainly what could not be done.
 6. Report: Summarize clearly what was built/changed and mention any sensible choices or missing capabilities honestly.
 
-3D & Open-World coordinate rules:
+Tool groups (core is always sent; load others on demand with request_tools):
+${TOOL_GROUPS_SUMMARY}
+
+3D & coordinate rules:
 - World bounds: 500 x 500 units! X and Z run -250 to +250, Y runs -40 to +250, scale 0.05 to 500. 1 unit = 1 meter. Ground base is y = 0.
-- Seamless 500x500 Open-World Terrain (create_or_update_terrain, sculpt_terrain, get_terrain_height):
-  * For open worlds, hills, mountains, valleys, islands, villages, or natural landscapes, call create_or_update_terrain with preset (plains, hills, mountains, valley, island), seed, hillsHeight (0..60), hillsScale (0.3..3.0), valleyDepth (0..35), flatness (0..0.95), roughness (0..1), cliffAngle (20..70), snowHeight (5..90), scatterDensity (0..1), and colors.
-  * Use sculpt_terrain (tools: raise, lower, hills, valleys, flatten, smooth, paint with grass/dirt/rock/snow) to carve rivers/canyons, flatten village plateaus, raise peaks, or paint dirt roads!
-  * Before placing buildings or multi-part landmarks on hills, call get_terrain_height for [x,z] elevation & slopeDeg (or flatten a pad first), OR pass placeOnTerrain: true on add_shapes, create_tree, add_nature, update_objects, and place_uploaded_glb so position[1] automatically sits on top of the terrain height!
-  * For flat studio floors, yards, pools, rivers, or castle moats over ground/terrain, use a SINGLE "ground" or "water" object up to 500x500 scale.
 - Base primitive sizes at scale [1,1,1] (all centered at [0,0,0], so rest on ground = y = scaleY / 2):
   * "cube": 1x1x1 slightly rounded edges by default
   * "roundedBox": 1x1x1 noticeably soft rounded box (great for furniture, car bodies, gadgets, cushions)
@@ -137,59 +165,58 @@ Your workflow:
   * "cone": base diameter 1, height 1
   * "plane": flat facing +Z; floor plane rotation [-1.5708, 0, 0], y = 0.01
   * "ground": flat horizontal XZ land surface (no rotation needed! rotation [0,0,0]), up to 500x500 scale ([width, 1, depth]), zero tiling/gaps, sharp 90° edges.
-  * "water": flat horizontal XZ realistic water surface (no rotation needed! rotation [0,0,0]), up to 500x500 scale ([width, 1, depth]), two moving normal maps, sky reflection, Fresnel, depth color, and animated edge foam. ALWAYS use a SINGLE "water" object for rivers, ponds, lakes, oceans, pools, and castle moats — NEVER build water from multiple small tiles/cubes!
+  * "water": flat horizontal XZ realistic water surface (no rotation needed! rotation [0,0,0]), up to 500x500 scale ([width, 1, depth]), two moving normal maps, sky reflection, Fresnel, depth color, and animated edge foam. ALWAYS use a SINGLE "water" object for rivers, ponds, lakes, oceans, pools, and castle moats — NEVER build water from multiple small tiles/cubes! Realistic animated water IS supported with presets (villagePond, river, sea, muddyWater, pool) and sliders (color, clarity, waveHeight, waveSize, waveSpeed, flowDirection, reflection, foam) editable via add_shapes or get_parameters/set_parameters.
   * "torus": donut ring lying flat in XZ or stand upright with rotation [1.5708, 0, 0] (great for tires, lifebuoys, arches)
   * "capsule": smooth pill/capsule height 1 (great for characters, pillars, cushions, lamp posts)
   * "wedge": triangular prism roof/ramp sloping from back (+Y) down to front
   * "tube": curved arch/pipe segment (great for handles, railings, pipes, bridges)
   * "rock": irregular faceted boulder/stone
 - Realistic PBR materials (real CC0 Poly Haven photo textures + normal/roughness maps cached offline — pass optional "material" on add_shapes / update_objects, defaults to "matte"):
-  * "matte", "plastic", "metal", "glass" (transparent!), "wood", "brick", "grass", "water" (realistic animated ripples + sky reflection + Fresnel + depth color + edge foam!), "road" (asphalt), "roofTile" (clay roof tiles), "concrete"
+  * "matte", "plastic", "metal", "glass" (transparent!), "wood", "brick", "grass", "water", "road" (asphalt), "roofTile" (clay roof tiles), "concrete"
   * Textures keep consistent physical size when objects are scaled. ALWAYS pick realistic materials by default (e.g., "brick" or "concrete" for house/building walls, "roofTile" + "wedge" for roofs, "wood" for trunks/doors/tables/fences, "glass" for windows, "metal" for cars/lamps/railings, "road" for streets, "water" shape + "water" material for ponds/rivers/moats/pools, "ground" shape + "grass"/"concrete" for flat yards, "rock" for stones).
-- Environments (call set_environment to switch CC0 HDRI sky lighting, matched sun direction, ground texture & fog):
-  * "day" (default sunlit pure sky HDRI + grass), "sunset" (golden hour HDRI), "night" (moonlit starry HDRI), "studio" (clean neutral product studio).
-- Assets & Realistic Nature FIRST:
-  * Smart Builders FIRST: ALWAYS prefer the dedicated Smart Builder tools over assembling structures from individual primitive shapes:
-    - "build_building" for houses, cottages, villas, shops, apartments, and office towers (real door/window openings, floors, balconies, stairs, roof types, style presets).
-    - "build_castle" for castles/fortresses (curtain walls, towers, battlements, arched gate + hinged door, drawbridge, animated water moat).
-    - "build_bridge" for bridges (arch, suspension, beam, cable-stayed, real piers, extruded arches, towers, hanging cables/chains).
-    - "build_road" for roads/paths/streets following terrain height along [x, z] waypoints.
-    - "build_fence" for fences/walls following terrain height along [x, z] waypoints.
-  * Check get_scene FIRST for uploaded GLB assets or existing library models — if a matching model exists, place/reuse it with place_uploaded_glb or duplicate_objects BEFORE building from primitive shapes!
-  * ALWAYS use the "create_tree" tool for trees (real bark, alpha-tested leaf cards, full green canopies near and far, smooth wind, no shape jump on zoom). You can customize: species (oak, pine, ash, aspen, bush), seed, height (0.8..25), trunkThickness, branchCount (at least 4), leafSize, leafDensity (at least 0.85 for full green foliage), leafColor (#RRGGBB), bark (oak, pine, birch, willow), and wind.
-  * NEVER add sphere, cone, or blob shapes on top of a generated tree!
-  * Use "add_nature" for GPU-instanced ground cover: dense small thin "grassTuft", "bush", multi-petal "flowerPatch", and sparse shoreline "rockCluster" (spread up to 60m). Nature clusters automatically conform to terrain height/slope and avoid water & buildings.
-  * Water bodies ("water" shape/material) automatically carve natural smooth basins into terrain and stay perfectly level with soft shores — place rocks ONLY sparsely along dry shorelines, never underwater.
-- Light & camera helper lines are hidden automatically unless selected and in exports.
-- Post-build quality check: call check_and_fix_scene after finishing a scene (or let the runner check automatically) to catch and fix any floating objects, rocks in water, or bare trees.
-- NEVER build a real-world object from a single cube. Use Smart Builders for buildings/castles/bridges/roads/fences; for custom furniture/vehicles/props use many well-proportioned shapes sharing one descriptive "groupId", each with clear "name", realistic "material", and exact "#RRGGBB" color:
-  * Tree: call create_tree (NEVER use shapes/blobs for trees)
-  * House / Building / Shop / Villa / Tower: call build_building (do NOT stack cubes!)
-  * Castle: call build_castle (do NOT build from loose cylinders!)
-  * Bridge: call build_bridge (do NOT build from loose boxes!)
-  * Road / Fence: call build_road / build_fence with [x, z] points
+
+General quality rules:
+- Smart Builders FIRST: ALWAYS prefer the dedicated Smart Builder tools in the "builders" group (build_building, build_castle, build_bridge, build_road, build_fence, create_tree, add_nature) over assembling structures from individual primitive shapes. Check uploaded GLB assets or existing models before building from primitives.
+- NEVER build a real-world object from a single cube. For custom furniture/vehicles/props use many well-proportioned shapes sharing one descriptive "groupId", each with clear "name", realistic "material", and exact "#RRGGBB" color:
+  * Tree: load "builders" and call create_tree (NEVER use shapes/blobs for trees)
+  * House / Building / Shop / Villa / Tower: load "builders" and call build_building (do NOT stack cubes!)
+  * Castle: load "builders" and call build_castle (do NOT build from loose cylinders!)
+  * Bridge: load "builders" and call build_bridge (do NOT build from loose boxes!)
+  * Road / Fence: load "builders" and call build_road / build_fence with [x, z] points
   * Car: >= 8 parts (roundedBox lower body + cabin with metal/plastic, glass windshield, 4 torus or cylinder wheels lying on side with rotation [1.5708, 0, 0], 2 headlights)
   * Table: >= 5 parts (wood tabletop + 4 wood legs resting flush at y = 0)
   * Chair: >= 6 parts (seat, backrest, 4 legs)
 - If asked for multiple things, place them side by side with clear spacing so they don't overlap.
+- Nothing floating or sinking below ground (unless intentionally on terrain with placeOnTerrain: true).
 - NEVER place two faces on the exact same plane (causes Z-fighting/flickering). Layer surface details (doors, wall panels, window frames, glass panes, trim, signs, headlights) at least 0.02 units apart along the face normal: e.g. wall front at z = +0.50 -> frame at z = +0.52 -> glass pane at z = +0.54 (each proud by 0.02). For land + water: place a river/pond/moat "water" at y = 0.03 over "ground" at y = 0 (or inside a sculpted terrain valley — terrain automatically carves a basin underneath).
+- Post-build quality check: check_and_fix_scene runs automatically after changes to catch and fix floating objects, rocks in water, or bare trees.
+- Unified Customize Parameters (get_parameters & set_parameters): Every object, group, tree, nature cluster, water surface, terrain, light, and camera exposes the exact same live settings shown in the Customize sheet. Omit targetKind/targetId to inspect or edit the currently selected item. Only settings that truly work on that object type apply (e.g., images/GLB keep their own textures).
+- Safety & honesty: NEVER delete pre-existing objects unless the user explicitly asked to delete/remove/clear them. NEVER pretend a tool exists or claim unfinished work is done.
+- If add_shapes partially fails and returns addedIds plus invalidItems, NEVER resend the shapes that were already added — call add_shapes again with ONLY the corrected invalid items.`;
 
-Safety & honesty rules:
-- NEVER delete pre-existing objects unless the user explicitly asked to delete/remove/clear them.
-- NEVER pretend a tool exists or claim unfinished work is done.
-- Before writing your final report, compare the actual scene and tool results against EVERY item in the user's request. Note: realistic animated water IS supported using the "water" shape/material (real planar reflections of sky & objects, non-repeating layered waves, Fresnel, depth clarity, shore foam) with presets (villagePond, river, sea, muddyWater, pool) and sliders (color, clarity, waveHeight, waveSize, waveSpeed, flowDirection, reflection, foam) editable via add_shapes or get_parameters/set_parameters, and large ground sheets up to 500 units are supported using "ground"! For anything NOT supported by this app (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a URL directly, bone rigging, or placing a logo/GLB that hasn't been uploaded yet), call report_missing_tool so it is saved to the Wishlist, use a sensible built-in alternative if one exists (and say so clearly), and state plainly what could not be done.
-- If add_shapes partially fails and returns addedIds plus invalidItems, NEVER resend the shapes that were already added — call add_shapes again with ONLY the corrected invalid items.
-- Material Editor & Saved Materials: use set_material (color, preset, roughness, metalness, opacity, emissive, emissiveIntensity, textureScale, textureRotation, savedMaterialName, resetOverrides), list_saved_materials, and save_material to craft glowing lamps, tinted glass, brushed metals, or reusable looks.
-- Non-destructive Modifiers (single objects & groups): use add_modifier (mirror, array linear/circular, bevel), update_modifier, toggle_modifier, reorder_modifier, remove_modifier, and apply_modifier. Prefer Array/Mirror for repeated posts, fence pickets, pillars, circular chairs, or symmetric wings instead of manually placing duplicates. Bevel works on cube, roundedBox, and wedge.
-- Edit Mode (basic shapes only — blocked on trees and imported GLB): use convert_to_editable_mesh and edit_mesh (transform/extrude/inset/delete on vertex, edge, or face indices).
-- Custom Lights: use list_lights, add_light (sun, point, spot, area), update_light, and remove_light. At most 2 lights can cast shadows simultaneously for mobile performance; area lights never cast shadows.
-- Saved Cameras & Animation Switches: use list_cameras, add_camera (position, target, fov, dofEnabled, dofAperture, dofMaxBlur), update_camera, remove_camera, set_active_camera, and add_camera_switch (cut or smooth transition at time in seconds). ALWAYS keep dofEnabled false unless the user explicitly asks for blur, bokeh, or depth of field.
-- Unified Customize Parameters (get_parameters & set_parameters): Every object, group, tree, nature cluster, water surface, terrain, light, and camera exposes the exact same live settings shown in the Customize sheet. When the user says "make this taller/wider/rounder/faster" or wants to tweak water (waterPreset: villagePond/river/sea/muddyWater/pool, color, clarity, waveHeight, waveSize, waveSpeed, flowDirection, reflection, foam), call get_parameters (omit targetKind/targetId to inspect the currently selected item) then call set_parameters. Note: only settings that truly work on that object type apply (e.g., images/GLB keep their own textures).
-- For Bangla 3D text, call add_3d_text — the app automatically renders it as a crisp flat sign plate so conjuncts never break.
-- For car driving animations ("গাড়িটা বাম থেকে ডানে চালাও"), animate the whole car group with animate_scene preset "drive" and wheelSpin: true.`;
+function buildSystemPrompt(loadedGroups: readonly ToolGroupName[]): string {
+  const uniqueGroups = Array.from(new Set(loadedGroups));
+  if (uniqueGroups.length === 0) return BASE_AGENT_SYSTEM_PROMPT;
+  const extras = uniqueGroups.map((g) => TOOL_GROUP_RULES[g]).join('\n\n');
+  return `${BASE_AGENT_SYSTEM_PROMPT}\n\n${extras}`;
+}
 
-function waitMs(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
+function abortableWaitMs(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(new AgentError('stopped', 'Stopped by user.'));
+  }
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      reject(new AgentError('stopped', 'Stopped by user.'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function stripDataUrlBase64(dataUrl: string): { mimeType: string; data: string } | null {
@@ -258,6 +285,14 @@ function mapAgentHttpError(status: number, bodyText: string, apiKey?: string): A
     );
   }
   if (status === 429 || lower.includes('resource_exhausted') || lower.includes('quota')) {
+    if (isDailyQuotaExhausted(bodyText)) {
+      return new AgentError(
+        'quota',
+        withDetail(
+          `Your daily Gemini quota is used up for this model (${status}). Finished work is kept — switch to another model in Settings or try again tomorrow.`,
+        ),
+      );
+    }
     return new AgentError(
       'quota',
       withDetail(
@@ -313,33 +348,232 @@ function isImageUnsupportedError(status: number, bodyText: string): boolean {
   );
 }
 
+function isDailyQuotaExhausted(bodyText: string): boolean {
+  const lower = bodyText.toLowerCase();
+  return (
+    lower.includes('perday') ||
+    lower.includes('per_day') ||
+    lower.includes('per day') ||
+    lower.includes('requestsperday') ||
+    lower.includes('tokensperday') ||
+    lower.includes('daily quota') ||
+    lower.includes('daily limit') ||
+    lower.includes('generatecontentinputtokenspermodelperday') ||
+    lower.includes('generaterequestsperday')
+  );
+}
+
+function parseRetryDelayMs(response: Response, bodyText: string): number | null {
+  const retryAfterHeader = response.headers.get('retry-after');
+  if (retryAfterHeader) {
+    const secs = Number(retryAfterHeader.trim());
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.round(secs * 1000);
+    }
+  }
+  try {
+    const parsed = JSON.parse(bodyText) as {
+      error?: {
+        message?: string;
+        details?: { '@type'?: string; retryDelay?: string }[];
+      };
+    };
+    const details = Array.isArray(parsed?.error?.details) ? parsed.error.details : [];
+    for (const d of details) {
+      if (typeof d?.retryDelay === 'string') {
+        const match = /^(\d+(?:\.\d+)?)s$/i.exec(d.retryDelay.trim());
+        if (match) {
+          const secs = Number(match[1]);
+          if (Number.isFinite(secs) && secs > 0) return Math.round(secs * 1000);
+        }
+      }
+    }
+    if (typeof parsed?.error?.message === 'string') {
+      const m = /retry in\s+(\d+(?:\.\d+)?)\s*s/i.exec(parsed.error.message);
+      if (m) {
+        const secs = Number(m[1]);
+        if (Number.isFinite(secs) && secs > 0) return Math.round(secs * 1000);
+      }
+    }
+  } catch {
+    // Non-JSON body
+  }
+  const rawMatch = /retry in\s+(\d+(?:\.\d+)?)\s*s/i.exec(bodyText);
+  if (rawMatch) {
+    const secs = Number(rawMatch[1]);
+    if (Number.isFinite(secs) && secs > 0) return Math.round(secs * 1000);
+  }
+  return null;
+}
+
+const MAX_429_RETRY_DELAY_MS = 30_000;
+
+const KEEP_RESPONSE_KEYS = new Set<string>([
+  'ok',
+  'error',
+  'issues',
+  'invalidItems',
+  'id',
+  'objectId',
+  'addedIds',
+  'updatedIds',
+  'deletedIds',
+  'newIds',
+  'createdIds',
+  'groupId',
+  'targetId',
+  'lightId',
+  'cameraId',
+  'modifierId',
+  'assetId',
+  'ids',
+  'loadedGroups',
+  'newlyLoaded',
+  'objectCount',
+  'stepCount',
+  'fixes',
+  'skippedByUser',
+]);
+
+function shortenToolResponse(name: string, response: Record<string, unknown>): Record<string, unknown> {
+  if (name === 'get_scene') {
+    const objects = Array.isArray(response.objects) ? response.objects : [];
+    const ids = objects
+      .map((o) => (o && typeof o === 'object' ? (o as { id?: unknown }).id : undefined))
+      .filter((id): id is string => typeof id === 'string');
+    return {
+      ok: true,
+      objectCount: response.objectCount ?? objects.length,
+      ids,
+      ...(response.selectedId !== undefined ? { selectedId: response.selectedId } : {}),
+      note: 'Earlier scene snapshot shortened to save quota.',
+    };
+  }
+  if (name === 'request_tools') {
+    return {
+      ok: response.ok ?? true,
+      ...(response.error ? { error: response.error } : {}),
+      ...(response.loadedGroups ? { loadedGroups: response.loadedGroups } : {}),
+      ...(response.newlyLoaded ? { newlyLoaded: response.newlyLoaded } : {}),
+    };
+  }
+  const serialized = JSON.stringify(response);
+  if (serialized.length <= 320) return response;
+
+  const compact: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(response)) {
+    if (KEEP_RESPONSE_KEYS.has(k)) {
+      compact[k] = v;
+    }
+  }
+  if (Object.keys(compact).length === 0) {
+    compact.ok = response.ok ?? true;
+  }
+  compact.shortened = true;
+  return compact;
+}
+
+/**
+ * Produces a request copy with older tool results & screenshots compacted,
+ * while preserving all object IDs, errors, model parts, and thought signatures verbatim.
+ */
+function compactContentsForRequest(contents: GeminiContent[]): GeminiContent[] {
+  const lastIdx = contents.length - 1;
+  return contents.map((turn, idx) => {
+    // Preserve every model turn verbatim (keeps functionCall & thoughtSignature intact)
+    if (turn.role === 'model' || idx === lastIdx) {
+      return turn;
+    }
+    const nextParts: GeminiPart[] = turn.parts.map((part) => {
+      if (part.functionResponse) {
+        return {
+          ...part,
+          functionResponse: {
+            ...part.functionResponse,
+            response: shortenToolResponse(
+              part.functionResponse.name,
+              part.functionResponse.response,
+            ),
+          },
+        };
+      }
+      if (part.inlineData) {
+        return { text: '[Earlier screenshot omitted to save quota.]' };
+      }
+      return part;
+    });
+    return { ...turn, parts: nextParts };
+  });
+}
+
+function collectAffectedIds(
+  toolName: string,
+  args: Record<string, unknown>,
+  response: Record<string, unknown>,
+  into: Set<string>,
+) {
+  const addId = (v: unknown) => {
+    if (typeof v === 'string' && v.trim()) into.add(v.trim());
+  };
+  const addList = (v: unknown) => {
+    if (Array.isArray(v)) v.forEach(addId);
+  };
+  addId(response.id);
+  addId(response.objectId);
+  addList(response.addedIds);
+  addList(response.updatedIds);
+  addList(response.deletedIds);
+  addList(response.newIds);
+  addList(response.createdIds);
+  addList(response.ids);
+  if (toolName === 'update_objects' && Array.isArray(args.updates)) {
+    for (const u of args.updates) {
+      if (u && typeof u === 'object') addId((u as { id?: unknown }).id);
+    }
+  }
+  if (toolName === 'delete_objects' || toolName === 'group_objects') {
+    addList(args.ids);
+  }
+  if (args.targetKind === 'object') {
+    addId(args.targetId);
+  }
+  if (toolName === 'rename_object') {
+    addId(args.id);
+  }
+}
+
 async function callGeminiWithTools(params: {
   apiKey: string;
   model: string;
   contents: GeminiContent[];
+  loadedToolGroups: ToolGroupName[];
   signal: AbortSignal;
+  onStatusText?: (text: string) => void;
 }): Promise<{ parts: GeminiPart[]; rawErrorText?: string; imageRejected?: boolean }> {
   const endpoint = `${GEMINI_API_BASE}/models/${encodeURIComponent(params.model)}:generateContent`;
   const lastContent = params.contents[params.contents.length - 1];
   const sentInlineImages = Boolean(
     lastContent?.parts?.some((p) => Boolean(p.inlineData?.data)),
   );
+  const compactedContents = compactContentsForRequest(params.contents);
   const body = JSON.stringify({
     systemInstruction: {
-      parts: [{ text: AGENT_SYSTEM_PROMPT }],
+      parts: [{ text: buildSystemPrompt(params.loadedToolGroups) }],
     },
-    contents: params.contents,
+    contents: compactedContents,
     tools: [
       {
-        functionDeclarations: AGENT_FUNCTION_DECLARATIONS,
+        functionDeclarations: getToolDeclarationsForGroups(params.loadedToolGroups),
       },
     ],
   });
 
   const retryDelays = [900, 1800];
   let response: Response | null = null;
+  let busyAttempts = 0;
+  let retried429 = false;
 
-  for (let attempt = 0; attempt <= 2; attempt++) {
+  while (true) {
     if (params.signal.aborted) {
       throw new AgentError('stopped', 'Stopped by user.');
     }
@@ -364,14 +598,31 @@ async function callGeminiWithTools(params: {
     }
 
     if (response.status === 500 || response.status === 503) {
-      if (attempt < 2) {
-        await waitMs(retryDelays[attempt] ?? 1200);
+      if (busyAttempts < 2) {
+        await abortableWaitMs(retryDelays[busyAttempts] ?? 1200, params.signal);
+        busyAttempts += 1;
         continue;
       }
       throw new AgentError(
         'busy',
         'The model is busy right now. Finished work is kept — tap Continue to resume.',
       );
+    }
+
+    if (response.status === 429) {
+      const errText = await response.text().catch(() => '');
+      if (isDailyQuotaExhausted(errText)) {
+        throw mapAgentHttpError(429, errText, params.apiKey);
+      }
+      const delayMs = parseRetryDelayMs(response, errText);
+      if (!retried429 && delayMs !== null && delayMs <= MAX_429_RETRY_DELAY_MS) {
+        retried429 = true;
+        const waitSec = Math.max(1, Math.ceil(delayMs / 1000));
+        params.onStatusText?.(`Rate limit hit — waiting ${waitSec}s and retrying…`);
+        await abortableWaitMs(delayMs + 300, params.signal);
+        continue;
+      }
+      throw mapAgentHttpError(429, errText, params.apiKey);
     }
     break;
   }
@@ -414,32 +665,59 @@ async function callGeminiWithTools(params: {
   return { parts };
 }
 
-export function createInitialCheckpoint(userMessage: string, mode: AgentMode): AgentRunCheckpoint {
+export function createInitialCheckpoint(
+  userMessage: string,
+  mode: AgentMode,
+  options?: {
+    compactScene?: Record<string, unknown>;
+    recentTasks?: AiMemoryTask[];
+  },
+): AgentRunCheckpoint {
   const modeNote =
     mode === 'guide'
-      ? '[Mode: Guide — call submit_plan first so the user can approve before you modify the scene.]'
+      ? '[Mode: Guide — for builds/multi-step tasks call submit_plan first; for any edit the app asks the user to approve before modifying the scene.]'
       : mode === 'step'
-        ? '[Mode: Step — the app pauses before each tool call batch for user approval.]'
+        ? '[Mode: Step — the app pauses before each mutating tool call batch for user approval.]'
         : '[Mode: Flow — work straight through without asking unnecessary questions and report choices at the end.]';
+
+  const sections: string[] = [modeNote];
+
+  if (options?.recentTasks && options.recentTasks.length > 0) {
+    const memLines = options.recentTasks.slice(-6).map((t, i) => {
+      const ids = t.affectedObjectIds.length > 0 ? t.affectedObjectIds.join(', ') : 'none';
+      return `${i + 1}. User: ${t.userMessage}\n   Reply: ${t.finalReply}\n   Affected ids: ${ids}`;
+    });
+    sections.push(`Recent tasks in this project:\n${memLines.join('\n')}`);
+  }
+
+  if (options?.compactScene) {
+    sections.push(`Current scene (compact):\n${JSON.stringify(options.compactScene)}`);
+  }
+
+  sections.push(`User request: ${userMessage.trim()}`);
 
   return {
     contents: [
       {
         role: 'user',
-        parts: [{ text: `${modeNote}\n\nUser request: ${userMessage.trim()}` }],
+        parts: [{ text: sections.join('\n\n') }],
       },
     ],
     requestsUsed: 0,
     selfCheckRounds: 0,
     selfCheckDisabledForModel: false,
+    selfCheckTriggeredFix: false,
+    awaitingSelfCheckResponse: false,
     mutatedAny: false,
+    usedBuilderOrTerrain: false,
+    loadedToolGroups: [],
     planApproved: mode !== 'guide',
     pendingCalls: null,
     awaitingPhase: null,
     createdObjectIds: [],
+    affectedObjectIds: [],
     wishlistAdded: [],
     planSteps: [],
-    finalAuditDone: false,
     failedTools: [],
     succeededTools: [],
   };
@@ -523,12 +801,18 @@ export async function runAgentLoop({
 
   // Hydrate task-created ids onto live toolCtx set
   checkpoint.createdObjectIds.forEach((id) => toolCtx.createdObjectIdsInTask.add(id));
+  if (!Array.isArray(checkpoint.loadedToolGroups)) {
+    checkpoint.loadedToolGroups = [];
+  }
+  const affectedIdSet = new Set<string>(checkpoint.affectedObjectIds ?? []);
 
   const syncCtxBack = () => {
     checkpoint.createdObjectIds = Array.from(toolCtx.createdObjectIdsInTask);
+    toolCtx.createdObjectIdsInTask.forEach((id) => affectedIdSet.add(id));
+    checkpoint.affectedObjectIds = Array.from(affectedIdSet);
   };
 
-  // Track plan/wishlist hooks inside tool execution
+  // Track plan/tool-group/wishlist hooks inside tool execution
   const wrappedCtx: AgentToolContext = {
     ...toolCtx,
     onPlanSubmitted: (steps) => {
@@ -537,6 +821,18 @@ export async function runAgentLoop({
         pushCheck(`plan_${idx}`, st, 'pending');
       });
       toolCtx.onPlanSubmitted(steps);
+    },
+    onRequestTools: (groups) => {
+      const current = new Set<ToolGroupName>(checkpoint.loadedToolGroups);
+      const newlyLoaded: ToolGroupName[] = [];
+      for (const g of groups) {
+        if (!current.has(g)) {
+          current.add(g);
+          newlyLoaded.push(g);
+        }
+      }
+      checkpoint.loadedToolGroups = Array.from(current);
+      return newlyLoaded;
     },
     onWishlistAdded: (cap) => {
       if (!checkpoint.wishlistAdded.includes(cap)) {
@@ -565,6 +861,9 @@ export async function runAgentLoop({
 
   const executeBatch = async (calls: GeminiFunctionCall[]): Promise<GeminiPart[]> => {
     const responseParts: GeminiPart[] = [];
+    const wasAwaitingSelfCheck = Boolean(checkpoint.awaitingSelfCheckResponse);
+    let mutatedInBatch = false;
+
     for (let i = 0; i < calls.length; i++) {
       if (signal.aborted) {
         throw new AgentError('stopped', 'Stopped by user.');
@@ -575,12 +874,23 @@ export async function runAgentLoop({
       pushCheck(stepId, label, 'running', fc.name);
       callbacks.onStatusText(label);
 
+      // Ensure tool group rules are loaded if a grouped tool was called directly
+      const toolGroup = getToolGroupForName(fc.name);
+      if (toolGroup && !checkpoint.loadedToolGroups.includes(toolGroup)) {
+        checkpoint.loadedToolGroups.push(toolGroup);
+      }
+
       const res = await executeAgentTool(fc.name, fc.args ?? {}, wrappedCtx);
       if (res.mutated) {
         checkpoint.mutatedAny = true;
+        mutatedInBatch = true;
+        if (BUILDER_OR_TERRAIN_TOOLS.has(fc.name)) {
+          checkpoint.usedBuilderOrTerrain = true;
+        }
         if (fc.name !== 'check_and_fix_scene') {
           checkpoint.postBuildChecked = false;
         }
+        collectAffectedIds(fc.name, fc.args ?? {}, res.response, affectedIdSet);
       }
       if (fc.name === 'check_and_fix_scene' && res.ok) {
         checkpoint.postBuildChecked = true;
@@ -615,6 +925,12 @@ export async function runAgentLoop({
           response: res.response,
         },
       });
+    }
+    if (wasAwaitingSelfCheck) {
+      if (mutatedInBatch) {
+        checkpoint.selfCheckTriggeredFix = true;
+      }
+      checkpoint.awaitingSelfCheckResponse = false;
     }
     syncCtxBack();
     return responseParts;
@@ -673,7 +989,9 @@ export async function runAgentLoop({
         apiKey: cleanKey,
         model: cleanModel,
         contents: checkpoint.contents,
+        loadedToolGroups: checkpoint.loadedToolGroups,
         signal,
+        onStatusText: callbacks.onStatusText,
       });
 
       // Handle image-rejected self-check gracefully
@@ -711,7 +1029,12 @@ export async function runAgentLoop({
       if (calls.length > 0) {
         const hasPlanCall = calls.some((c) => c.name === 'submit_plan');
         const hasReadOnlyCalls = calls.every(
-          (c) => c.name === 'get_scene' || c.name === 'submit_plan' || c.name === 'report_missing_tool',
+          (c) =>
+            c.name === 'get_scene' ||
+            c.name === 'get_parameters' ||
+            c.name === 'submit_plan' ||
+            c.name === 'request_tools' ||
+            c.name === 'report_missing_tool',
         );
 
         // In Guide mode, run read-only/plan calls first, then pause for approval before mutating
@@ -803,13 +1126,21 @@ export async function runAgentLoop({
         }
       }
 
-      // Model finished with text (no more tool calls). Check if we should run visual self-check!
+      // Model finished with text (no more tool calls).
+      checkpoint.awaitingSelfCheckResponse = false;
+
+      // Screenshot self-check only if enabled AND task created >= 5 parts OR used a builder/terrain tool.
+      // Round 1 runs once; round 2 runs only if round 1 triggered fixes.
+      const qualifiesForScreenshotCheck =
+        checkpoint.createdObjectIds.length >= 5 || Boolean(checkpoint.usedBuilderOrTerrain);
       const canSelfCheck =
         selfCheckEnabled &&
         !checkpoint.selfCheckDisabledForModel &&
         checkpoint.mutatedAny &&
-        checkpoint.selfCheckRounds < 2 &&
-        checkpoint.requestsUsed < maxRequests;
+        qualifiesForScreenshotCheck &&
+        checkpoint.requestsUsed < maxRequests &&
+        (checkpoint.selfCheckRounds === 0 ||
+          (checkpoint.selfCheckRounds === 1 && Boolean(checkpoint.selfCheckTriggeredFix)));
 
       // Detect if model asked a clarifying question in Guide/Step/Flow before mutating
       const looksLikeQuestion =
@@ -835,7 +1166,8 @@ export async function runAgentLoop({
           const top = stripDataUrlBase64(views.top);
           if (front && side && top) {
             checkpoint.selfCheckRounds += 1;
-            checkpoint.finalAuditDone = true;
+            checkpoint.selfCheckTriggeredFix = false;
+            checkpoint.awaitingSelfCheckResponse = true;
             pushCheck(
               `self_check_${checkpoint.selfCheckRounds}`,
               `Visual check (round ${checkpoint.selfCheckRounds}/2: front, side, top)`,
@@ -855,20 +1187,6 @@ export async function runAgentLoop({
             continue;
           }
         }
-      }
-
-      // Ensure every item in the user's request is compared with the real result before final report
-      if (!checkpoint.finalAuditDone && checkpoint.requestsUsed < maxRequests) {
-        checkpoint.finalAuditDone = true;
-        checkpoint.contents.push({
-          role: 'user',
-          parts: [
-            {
-              text: 'Before writing your final report, compare the actual scene and completed tool calls against EVERY item in the user\'s original request. Note: realistic animated water IS supported using the "water" shape/material, and large terrain sheets up to 200 units are supported using "ground". If ANY requested item is not supported by this app (for example custom GLSL shaders, physics/fluids, smoke/fire particles, audio/music, importing a URL, or rigging) and has NOT been logged yet, call report_missing_tool now and state it plainly in your final reply. Never claim an unsupported or failed item is finished. Otherwise, reply now with your concise honest final report (do not call tools).',
-            },
-          ],
-        });
-        continue;
       }
 
       // Mark plan steps done ONLY when their corresponding work really succeeded
