@@ -1,6 +1,13 @@
 import * as THREE from 'three';
 import { EnvironmentPresetConfig } from '@/lib/environment-presets';
-import { EnvironmentPresetId, MaterialOverride, QualityLevel } from '@/types/scene';
+import {
+  EnvironmentPresetId,
+  MaterialOverride,
+  QualityLevel,
+  SceneObject,
+  WaterParams,
+  WaterPresetId,
+} from '@/types/scene';
 
 export interface WaterEnvVisuals {
   skyZenith: THREE.Color;
@@ -32,6 +39,214 @@ export interface WaterSharedUniforms {
   uCameraFar: { value: number };
   uEnvMap: { value: THREE.Texture | null };
   uUseEnvMap: { value: number };
+  uReflectTex: { value: THREE.Texture | null };
+  uUseReflectTex: { value: number };
+  uReflectMatrix: { value: THREE.Matrix4 };
+  uReflectPlaneY: { value: number };
+}
+
+export interface ResolvedWaterParams {
+  preset: WaterPresetId;
+  color: string;
+  opacity: number;
+  clarity: number;
+  waveHeight: number;
+  waveSize: number;
+  waveSpeed: number;
+  flowDirection: number;
+  reflection: number;
+  foam: number;
+}
+
+export interface WaterPresetSpec extends Omit<ResolvedWaterParams, 'preset'> {
+  id: Exclude<WaterPresetId, 'custom'>;
+  label: string;
+  shortLabel: string;
+}
+
+export const WATER_PRESETS: readonly WaterPresetSpec[] = [
+  {
+    id: 'villagePond',
+    label: 'Village Pond',
+    shortLabel: 'Pond',
+    color: '#3B7A62',
+    opacity: 0.92,
+    clarity: 0.62,
+    waveHeight: 0.38,
+    waveSize: 1.15,
+    waveSpeed: 0.55,
+    flowDirection: 25,
+    reflection: 1.0,
+    foam: 0.42,
+  },
+  {
+    id: 'river',
+    label: 'River',
+    shortLabel: 'River',
+    color: '#2D7FA3',
+    opacity: 0.92,
+    clarity: 0.68,
+    waveHeight: 0.68,
+    waveSize: 1.35,
+    waveSpeed: 1.45,
+    flowDirection: 0,
+    reflection: 0.92,
+    foam: 0.78,
+  },
+  {
+    id: 'sea',
+    label: 'Sea',
+    shortLabel: 'Sea',
+    color: '#0C4F82',
+    opacity: 0.98,
+    clarity: 0.5,
+    waveHeight: 1.15,
+    waveSize: 0.62,
+    waveSpeed: 1.25,
+    flowDirection: 35,
+    reflection: 1.05,
+    foam: 1.15,
+  },
+  {
+    id: 'muddyWater',
+    label: 'Muddy Water',
+    shortLabel: 'Muddy',
+    color: '#6B5B3B',
+    opacity: 0.98,
+    clarity: 0.14,
+    waveHeight: 0.45,
+    waveSize: 1.25,
+    waveSpeed: 0.65,
+    flowDirection: 15,
+    reflection: 0.55,
+    foam: 0.3,
+  },
+  {
+    id: 'pool',
+    label: 'Pool',
+    shortLabel: 'Pool',
+    color: '#26B9E8',
+    opacity: 0.84,
+    clarity: 0.94,
+    waveHeight: 0.28,
+    waveSize: 1.75,
+    waveSpeed: 0.5,
+    flowDirection: 0,
+    reflection: 0.85,
+    foam: 0.18,
+  },
+] as const;
+
+export const DEFAULT_WATER_PARAMS: Required<Omit<WaterParams, 'preset'>> = {
+  clarity: 0.68,
+  waveHeight: 0.55,
+  waveSize: 1.0,
+  waveSpeed: 0.9,
+  flowDirection: 0,
+  reflection: 0.95,
+  foam: 0.55,
+};
+
+export function getWaterPresetSpec(id: string | undefined | null): WaterPresetSpec | undefined {
+  if (!id) return undefined;
+  const norm = id.toLowerCase().replace(/[\s_-]+/g, '');
+  return WATER_PRESETS.find(
+    (p) =>
+      p.id.toLowerCase() === norm ||
+      p.label.toLowerCase().replace(/[\s_-]+/g, '') === norm ||
+      p.shortLabel.toLowerCase() === norm,
+  );
+}
+
+export function clampWaterParams(input?: Partial<WaterParams>): WaterParams {
+  const out: WaterParams = {};
+  if (input?.preset) {
+    out.preset = input.preset;
+  }
+  if (typeof input?.clarity === 'number' && Number.isFinite(input.clarity)) {
+    out.clarity = Math.round(Math.max(0, Math.min(1, input.clarity)) * 100) / 100;
+  }
+  if (typeof input?.waveHeight === 'number' && Number.isFinite(input.waveHeight)) {
+    out.waveHeight = Math.round(Math.max(0, Math.min(2, input.waveHeight)) * 100) / 100;
+  }
+  if (typeof input?.waveSize === 'number' && Number.isFinite(input.waveSize)) {
+    out.waveSize = Math.round(Math.max(0.2, Math.min(5, input.waveSize)) * 100) / 100;
+  }
+  if (typeof input?.waveSpeed === 'number' && Number.isFinite(input.waveSpeed)) {
+    out.waveSpeed = Math.round(Math.max(0, Math.min(3, input.waveSpeed)) * 100) / 100;
+  }
+  if (typeof input?.flowDirection === 'number' && Number.isFinite(input.flowDirection)) {
+    const wrapped = ((input.flowDirection % 360) + 360) % 360;
+    out.flowDirection = Math.round(wrapped);
+  }
+  if (typeof input?.reflection === 'number' && Number.isFinite(input.reflection)) {
+    out.reflection = Math.round(Math.max(0, Math.min(1.5, input.reflection)) * 100) / 100;
+  }
+  if (typeof input?.foam === 'number' && Number.isFinite(input.foam)) {
+    out.foam = Math.round(Math.max(0, Math.min(1.5, input.foam)) * 100) / 100;
+  }
+  return out;
+}
+
+/**
+ * Resolves effective water settings for any water object, keeping full backward
+ * compatibility with old projects that only stored color & materialOverride.
+ */
+export function resolveWaterParams(
+  obj: Pick<SceneObject, 'color' | 'materialOverride' | 'waterParams'>,
+): ResolvedWaterParams {
+  const wp = obj.waterParams;
+  const presetSpec = getWaterPresetSpec(wp?.preset);
+  const legacyScale =
+    typeof obj.materialOverride?.textureScale === 'number' && obj.materialOverride.textureScale > 0
+      ? 1 / Math.max(0.2, Math.min(5, obj.materialOverride.textureScale))
+      : undefined;
+  const legacyFlow =
+    typeof obj.materialOverride?.textureRotation === 'number'
+      ? ((obj.materialOverride.textureRotation % 360) + 360) % 360
+      : undefined;
+  const legacyOpacity =
+    typeof obj.materialOverride?.opacity === 'number'
+      ? Math.max(0.1, Math.min(1, obj.materialOverride.opacity))
+      : undefined;
+
+  return {
+    preset: wp?.preset ?? (presetSpec ? presetSpec.id : 'custom'),
+    color: obj.color || presetSpec?.color || '#0EA5E9',
+    opacity: legacyOpacity ?? presetSpec?.opacity ?? 0.94,
+    clarity: Math.max(
+      0,
+      Math.min(1, wp?.clarity ?? presetSpec?.clarity ?? DEFAULT_WATER_PARAMS.clarity),
+    ),
+    waveHeight: Math.max(
+      0,
+      Math.min(2, wp?.waveHeight ?? presetSpec?.waveHeight ?? DEFAULT_WATER_PARAMS.waveHeight),
+    ),
+    waveSize: Math.max(
+      0.2,
+      Math.min(
+        5,
+        wp?.waveSize ?? presetSpec?.waveSize ?? legacyScale ?? DEFAULT_WATER_PARAMS.waveSize,
+      ),
+    ),
+    waveSpeed: Math.max(
+      0,
+      Math.min(3, wp?.waveSpeed ?? presetSpec?.waveSpeed ?? DEFAULT_WATER_PARAMS.waveSpeed),
+    ),
+    flowDirection:
+      (((wp?.flowDirection ??
+        presetSpec?.flowDirection ??
+        legacyFlow ??
+        DEFAULT_WATER_PARAMS.flowDirection) %
+        360) +
+        360) %
+      360,
+    reflection: Math.max(
+      0,
+      Math.min(1.5, wp?.reflection ?? presetSpec?.reflection ?? DEFAULT_WATER_PARAMS.reflection),
+    ),
+    foam: Math.max(0, Math.min(1.5, wp?.foam ?? presetSpec?.foam ?? DEFAULT_WATER_PARAMS.foam)),
+  };
 }
 
 export interface WaterMaterialHandle {
@@ -40,6 +255,11 @@ export interface WaterMaterialHandle {
   setColor: (hex: string) => void;
   setOpacity: (opacity: number) => void;
   setRippleTransform: (scale: number, rotDeg: number) => void;
+  setWaterParams: (
+    colorHex: string,
+    override?: MaterialOverride,
+    waterParams?: WaterParams,
+  ) => void;
   dispose: () => void;
 }
 
@@ -80,7 +300,6 @@ function generatePeriodicNormalMap(
       for (let i = 0; i < waves.length; i++) {
         const w = waves[i];
         const arg = (u * w.kx + v * w.ky) * twoPi + w.phase;
-        // Slightly sharpened wave profile creates realistic wind-driven troughs and crests
         h += Math.sin(arg) * w.amp + Math.sin(arg * 2.0 + 0.7) * w.amp * 0.16;
       }
       height[y * size + x] = h;
@@ -104,7 +323,6 @@ function generatePeriodicNormalMap(
       data[idx] = Math.max(0, Math.min(255, Math.round((nx * 0.5 + 0.5) * 255)));
       data[idx + 1] = Math.max(0, Math.min(255, Math.round((ny * 0.5 + 0.5) * 255)));
       data[idx + 2] = Math.max(0, Math.min(255, Math.round((nz * 0.5 + 0.5) * 255)));
-      // Store normalized height in alpha channel for organic foam breakup & wave crests
       const normH = Math.max(0, Math.min(255, Math.round((height[y * size + x] * 0.35 + 0.5) * 255)));
       data[idx + 3] = normH;
     }
@@ -125,7 +343,7 @@ function generatePeriodicNormalMap(
 export function createWaterNormalSet(quality: QualityLevel, anisotropy: number): WaterNormalSet {
   const size = quality === 'low' ? 128 : 256;
 
-  // Primary medium swell wave spectrum (all integer periods => guaranteed seamless tiling)
+  // Primary medium swell spectrum (prime/coprime integer periods reduce visual repetition)
   const wavesA = [
     { kx: 1, ky: 2, amp: 0.42, phase: 0.4 },
     { kx: 2, ky: -1, amp: 0.34, phase: 1.7 },
@@ -139,7 +357,7 @@ export function createWaterNormalSet(quality: QualityLevel, anisotropy: number):
 
   // Secondary finer capillary cross-ripples moving across the swell
   const wavesB = [
-    { kx: -2, ky: 3, amp: 0.30, phase: 1.1 },
+    { kx: -2, ky: 3, amp: 0.3, phase: 1.1 },
     { kx: 3, ky: 2, amp: 0.26, phase: 3.4 },
     { kx: 5, ky: -2, amp: 0.19, phase: 0.5 },
     { kx: -4, ky: -5, amp: 0.15, phase: 2.7 },
@@ -176,7 +394,10 @@ export function getWaterSkyColorsForEnv(preset: EnvironmentPresetConfig): {
   };
 }
 
-export function deriveWaterDepthPalette(baseHex: string): {
+export function deriveWaterDepthPalette(
+  baseHex: string,
+  clarity = DEFAULT_WATER_PARAMS.clarity,
+): {
   shallow: THREE.Color;
   deep: THREE.Color;
 } {
@@ -184,40 +405,51 @@ export function deriveWaterDepthPalette(baseHex: string): {
   const hsl = { h: 0, s: 0, l: 0 };
   base.getHSL(hsl);
 
-  // If user chose default pure white/gray, still render realistic coastal water hues
+  // Neutral white/gray still renders realistic coastal blue-teal hues
   const isNeutral = hsl.s < 0.06;
   const hue = isNeutral ? 0.54 : hsl.h;
+  const c = Math.max(0, Math.min(1, clarity));
+
+  // Clearer water reveals brighter slightly cyan-shifted shallows; muddy water stays muted
+  const shallowSat = isNeutral
+    ? 0.42 + c * 0.25
+    : Math.min(0.88, Math.max(0.18, hsl.s * (0.72 + c * 0.36)));
+  const shallowLight = Math.min(0.78, Math.max(0.28, hsl.l + 0.08 + c * 0.16));
+
+  const deepSat = isNeutral
+    ? 0.55
+    : Math.min(0.95, Math.max(0.22, hsl.s * (0.85 + c * 0.25)));
+  const deepLight = Math.max(0.06, Math.min(0.32, hsl.l * (0.34 + (1 - c) * 0.22)));
 
   const shallow = new THREE.Color().setHSL(
-    (hue - 0.02 + 1) % 1,
-    Math.min(0.88, Math.max(0.35, hsl.s * 0.92)),
-    Math.min(0.76, Math.max(0.46, hsl.l + 0.16)),
+    (hue - 0.018 * c + 1) % 1,
+    shallowSat,
+    shallowLight,
   );
   const deep = new THREE.Color().setHSL(
-    (hue + 0.025) % 1,
-    Math.min(0.95, Math.max(0.5, hsl.s * 1.05)),
-    Math.max(0.09, Math.min(0.34, hsl.l * 0.42)),
+    (hue + 0.022 * c) % 1,
+    deepSat,
+    deepLight,
   );
   return { shallow, deep };
 }
 
 const WATER_VERTEX_SHADER = /* glsl */ `
-  uniform float uTime;
-  uniform float uLightMode;
-  uniform float uRippleScale;
-  uniform float uFlowAngle;
+  uniform mat4 uReflectMatrix;
 
   varying vec3 vWorldPos;
   varying vec2 vUv;
   varying float vViewZ;
+  varying vec4 vReflectUv;
 
   void main() {
     vUv = uv;
-    // Keep water surface strictly level at all times so shorelines stay calm and never clip banks
+    // Keep water surface strictly level so shorelines stay calm and never clip terrain banks
     vec4 worldPos = modelMatrix * vec4(position, 1.0);
     vec4 mvPosition = viewMatrix * worldPos;
     vWorldPos = worldPos.xyz;
     vViewZ = -mvPosition.z;
+    vReflectUv = uReflectMatrix * worldPos;
     gl_Position = projectionMatrix * mvPosition;
   }
 `;
@@ -234,6 +466,13 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
   uniform float uBaseOpacity;
   uniform float uRippleScale;
   uniform float uFlowAngle;
+
+  // Customizable per-water parameters
+  uniform float uClarity;
+  uniform float uWaveHeight;
+  uniform float uWaveSpeed;
+  uniform float uReflection;
+  uniform float uFoam;
 
   uniform vec3 uSkyZenith;
   uniform vec3 uSkyHorizon;
@@ -254,9 +493,14 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
   uniform sampler2D uEnvMap;
   uniform float uUseEnvMap;
 
+  uniform sampler2D uReflectTex;
+  uniform float uUseReflectTex;
+  uniform float uReflectPlaneY;
+
   varying vec3 vWorldPos;
   varying vec2 vUv;
   varying float vViewZ;
+  varying vec4 vReflectUv;
 
   const float PI = 3.14159265359;
 
@@ -292,52 +536,63 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
     float s = sin(uFlowAngle);
     mat2 flowRot = mat2(c, -s, s, c);
 
+    // Deterministic flow time derived directly from uTime so MP4 scrubbing matches editor
+    float t = uTime * max(0.0, uWaveSpeed);
     vec2 wp = flowRot * vWorldPos.xz;
 
-    // Gentle dual scrolling normal maps for realistic calm ripples without tiling
-    vec2 uvA = wp * (0.12 * uRippleScale) + vec2(uTime * 0.028, uTime * 0.016);
-    vec2 uvB = (mat2(0.84, -0.54, 0.54, 0.84) * wp) * (0.20 * uRippleScale) + vec2(-uTime * 0.036, uTime * 0.025);
+    // Layer 1 & 2: rotated, incommensurate scrolling scales eliminate visible grid tiling
+    vec2 uvA = wp * (0.115 * uRippleScale) + vec2(t * 0.034, t * 0.015);
+    vec2 uvB = (mat2(0.7986, -0.6018, 0.6018, 0.7986) * wp) * (0.193 * uRippleScale) + vec2(-t * 0.029, t * 0.031);
 
     vec4 sA = texture2D(uNormalMapA, uvA);
-    vec4 sB = texture2D(uNormalMapB, uvB);
+    // Subtle domain warp on B breaks long-range periodic patterns completely
+    vec2 warp = (sA.xy - 0.5) * (0.045 * clamp(uWaveHeight, 0.2, 1.6));
+    vec4 sB = texture2D(uNormalMapB, uvB + warp);
 
     vec3 nA = sA.xyz * 2.0 - 1.0;
     vec3 nB = sB.xyz * 2.0 - 1.0;
 
-    float normalStrength = uLightMode > 0.5 ? 0.34 : 0.46;
+    float waveScale = max(0.0, uWaveHeight);
+    float baseStrength = (uLightMode > 0.5 ? 0.34 : 0.42) * waveScale;
     vec3 blendedN = vec3(
-      (nA.x + nB.x) * normalStrength,
-      (nA.y + nB.y) * normalStrength,
-      nA.z * nB.z
+      (nA.x + nB.x) * baseStrength,
+      (nA.y + nB.y) * baseStrength,
+      max(0.2, nA.z * nB.z)
     );
-
     float foamWave = (sA.a + sB.a) * 0.5;
+    float crestHeight = (sA.a * 0.55 + sB.a * 0.45);
 
+    // Layers 3 & 4 (medium/high quality): broad non-repeating swell + fine capillary ripples
     if (uLightMode < 0.5) {
-      vec2 uvC = (mat2(0.60, 0.80, -0.80, 0.60) * wp) * (0.044 * uRippleScale) + vec2(uTime * 0.011, -uTime * 0.008);
+      vec2 uvC = (mat2(0.5736, 0.8192, -0.8192, 0.5736) * wp) * (0.031 * uRippleScale) + vec2(t * 0.013, -t * 0.009);
       vec4 sC = texture2D(uNormalMapA, uvC);
       vec3 nC = sC.xyz * 2.0 - 1.0;
-      blendedN.xy += nC.xy * 0.18;
-      foamWave = foamWave * 0.72 + sC.a * 0.28;
+
+      vec2 uvD = (mat2(0.2924, -0.9563, 0.9563, 0.2924) * wp) * (0.371 * uRippleScale) + vec2(t * 0.041, -t * 0.037) + (nC.xy * 0.025);
+      vec4 sD = texture2D(uNormalMapB, uvD);
+      vec3 nD = sD.xyz * 2.0 - 1.0;
+
+      blendedN.xy += nC.xy * (0.28 * waveScale) + nD.xy * (0.16 * waveScale);
+      foamWave = foamWave * 0.58 + sC.a * 0.26 + sD.a * 0.16;
+      crestHeight = crestHeight * 0.62 + sC.a * 0.38;
     }
 
     vec3 toCam = cameraPosition - vWorldPos;
     float distToCam = length(toCam);
     vec3 V = toCam / max(distToCam, 0.0001);
-    float rippleFade = 1.0 - smoothstep(28.0, 150.0, distToCam);
-    blendedN.xy *= mix(0.24, 1.0, rippleFade);
+    float rippleFade = 1.0 - smoothstep(32.0, 175.0, distToCam);
+    blendedN.xy *= mix(0.26, 1.0, rippleFade);
 
-    vec3 N = normalize(vec3(blendedN.x, max(0.55, blendedN.z), blendedN.y));
+    vec3 N = normalize(vec3(blendedN.x, max(0.45, blendedN.z), blendedN.y));
     float NdotV = max(dot(N, V), 0.0);
 
-    // Schlick Fresnel sky reflection
-    float fresnel = 0.028 + (1.0 - 0.028) * pow(1.0 - NdotV, 4.0);
-    fresnel = clamp(fresnel * 1.12, 0.03, 0.92);
+    // Physical Schlick Fresnel scaled by user reflection slider
+    float fresnelRaw = 0.025 + (1.0 - 0.025) * pow(1.0 - NdotV, 4.2);
+    float fresnel = clamp(fresnelRaw * 1.18 * uReflection, 0.0, 0.94);
 
     vec2 edgeD = min(vUv, 1.0 - vUv);
     float uvEdgeMin = min(edgeD.x, edgeD.y);
 
-    // Soft organic radial mask fallback for edges when depth buffer is unavailable
     vec2 centeredUv = (vUv - 0.5) * 2.0;
     float radialMask = 1.0 - smoothstep(0.84, 1.02, length(centeredUv));
 
@@ -348,69 +603,101 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
       float sceneRawDepth = texture2D(uDepthTex, screenUv).r;
       float sceneZ = linearizeDepth(sceneRawDepth, uCameraNear, uCameraFar);
       float rawThickness = max(0.0, sceneZ - vViewZ);
-      waterDepth = sceneRawDepth > 0.9999 ? 2.6 : rawThickness;
-      // Feather softly at zero-depth bank contact so shores never look hard or boxy
+      waterDepth = sceneRawDepth > 0.9999 ? 2.8 : rawThickness;
       shoreSoftMask = sceneRawDepth > 0.9999
-        ? smoothstep(0.0, 0.04, uvEdgeMin)
-        : smoothstep(0.0, 0.16, waterDepth) * smoothstep(0.0, 0.02, uvEdgeMin);
+        ? smoothstep(0.0, 0.035, uvEdgeMin)
+        : smoothstep(0.0, 0.14, waterDepth) * smoothstep(0.0, 0.018, uvEdgeMin);
     } else {
       float edgeShallow = smoothstep(0.0, 0.18, uvEdgeMin);
       float bedNoise = 0.58 + 0.42 * sin(wp.x * 0.28 + wp.y * 0.19) * cos(wp.y * 0.24 - wp.x * 0.13);
-      waterDepth = mix(0.04, 2.2, edgeShallow * bedNoise);
+      waterDepth = mix(0.04, 2.3, edgeShallow * bedNoise);
       shoreSoftMask = smoothstep(0.0, 0.075, uvEdgeMin) * mix(0.65, 1.0, radialMask);
     }
 
-    // Smooth Beer-Lambert shallow-to-deep color gradient
-    float depthFactor = 1.0 - exp(-waterDepth * 0.85);
+    // Clarity controls Beer-Lambert absorption rate (muddy = fast opaque decay, clear = bright deep shallows)
+    float clarity = clamp(uClarity, 0.0, 1.0);
+    float absorbRate = mix(2.6, 0.42, clarity);
+    float depthFactor = 1.0 - exp(-waterDepth * absorbRate);
     vec3 waterBodyColor = mix(uShallowColor, uDeepColor, clamp(depthFactor, 0.0, 1.0));
 
-    // Gentle sunlit underwater caustics in shallow clearings
-    if (uLightMode < 0.5) {
-      float shallowMask = (1.0 - smoothstep(0.06, 1.7, waterDepth)) * smoothstep(0.03, 0.22, waterDepth);
-      float causticA = abs(sin((wp.x * 1.05 + nA.x * 1.1 + uTime * 0.45)));
-      float causticB = abs(cos((wp.y * 1.12 + nB.y * 1.1 - uTime * 0.38)));
+    // Gentle sunlit underwater caustics in clear shallow water
+    if (uLightMode < 0.5 && clarity > 0.15) {
+      float shallowMask = (1.0 - smoothstep(0.08, mix(0.6, 2.4, clarity), waterDepth))
+        * smoothstep(0.02, 0.20, waterDepth);
+      float causticA = abs(sin(wp.x * 1.05 + nA.x * 1.1 + t * 0.42));
+      float causticB = abs(cos(wp.y * 1.12 + nB.y * 1.1 - t * 0.36));
       float caustic = pow(1.0 - min(causticA, causticB), 3.0);
-      waterBodyColor += uSunColor * caustic * shallowMask * 0.075 * min(uSunIntensity, 1.4);
+      waterBodyColor += uSunColor * caustic * shallowMask * (0.09 * clarity) * min(uSunIntensity, 1.4);
     }
 
+    // Analytic + HDRI sky reflection baseline
     vec3 R = reflect(-V, N);
     R.y = max(R.y, 0.02);
-    vec3 skyRefl = sampleAnalyticSky(R);
+    vec3 reflColor = sampleAnalyticSky(R);
     if (uUseEnvMap > 0.5) {
       vec3 hdriRefl = sampleEquirectEnv(R);
-      skyRefl = mix(skyRefl, hdriRefl, 0.65);
+      reflColor = mix(reflColor, hdriRefl, 0.58);
     }
 
-    vec3 color = mix(waterBodyColor, skyRefl, fresnel);
+    // Real planar reflection of surrounding sky and 3D objects when coplanar with active mirror plane
+    if (uUseReflectTex > 0.5 && uLightMode < 0.5 && abs(vWorldPos.y - uReflectPlaneY) < 0.35 && vReflectUv.w > 0.001) {
+      vec2 baseProjUv = vReflectUv.xy / vReflectUv.w;
+      float distortAmt = mix(0.012, 0.055, clamp(waveScale * 0.65, 0.0, 1.0)) * rippleFade;
+      // Attenuate distortion slightly at very shallow shore contact so edges stay crisp
+      distortAmt *= smoothstep(0.0, 0.35, waterDepth);
+      vec2 reflUv = clamp(baseProjUv + N.xz * distortAmt, vec2(0.002), vec2(0.998));
+      vec3 planarRgb = texture2D(uReflectTex, reflUv).rgb;
+      float uvValid = smoothstep(0.0, 0.06, baseProjUv.x)
+        * smoothstep(1.0, 0.94, baseProjUv.x)
+        * smoothstep(0.0, 0.06, baseProjUv.y)
+        * smoothstep(1.0, 0.94, baseProjUv.y);
+      // Avoid dark underside artifacts when looking steeply down near UV borders
+      reflColor = mix(reflColor, planarRgb, 0.88 * uvValid);
+    }
 
+    vec3 color = mix(waterBodyColor, reflColor, fresnel);
+
+    // Sun specular sparkle (sharper on calmer clear water, broader on choppy waves)
     vec3 L = normalize(uSunDir);
     vec3 H = normalize(L + V);
     float NdotH = max(dot(N, H), 0.0);
-    float specSharp = pow(NdotH, uLightMode > 0.5 ? 96.0 : 210.0);
+    float shininess = mix(uLightMode > 0.5 ? 96.0 : 240.0, 120.0, clamp(waveScale * 0.45, 0.0, 1.0));
+    float specSharp = pow(NdotH, shininess);
     float specBroad = pow(NdotH, 22.0);
     float sunAmt = max(0.0, uSunIntensity);
-    color += uSunColor * (specSharp * 1.15 + specBroad * 0.12) * sunAmt;
+    color += uSunColor * (specSharp * 1.15 + specBroad * 0.13) * sunAmt * clamp(uReflection, 0.2, 1.4);
 
-    // Natural gentle shoreline foam strictly along shallow water-terrain contact (never harsh square borders)
+    // Soft shoreline foam + optional gentle crest whitecaps when waveHeight & foam are high
     float foamContact = 0.0;
-    if (uUseDepthTex > 0.5 && uLightMode < 0.5) {
-      float foamBand = (1.0 - smoothstep(0.04, 0.42, waterDepth)) * smoothstep(0.015, 0.1, waterDepth);
-      float rippleLapping = sin(waterDepth * 14.0 - uTime * 1.7 + foamWave * 4.5) * 0.5 + 0.5;
-      foamContact = foamBand * rippleLapping * smoothstep(0.36, 0.78, foamWave) * 0.62;
-    } else {
-      float edgeBand = (1.0 - smoothstep(0.02, 0.09, uvEdgeMin)) * smoothstep(0.005, 0.035, uvEdgeMin);
-      float edgeLap = sin(uvEdgeMin * 95.0 - uTime * 1.7 + foamWave * 4.0) * 0.5 + 0.5;
-      foamContact = edgeBand * mix(0.35, 1.0, edgeLap) * smoothstep(0.35, 0.78, foamWave + 0.2) * 0.48;
+    float foamStrength = max(0.0, uFoam);
+    if (foamStrength > 0.001) {
+      if (uUseDepthTex > 0.5 && uLightMode < 0.5) {
+        float foamWidth = mix(0.28, 0.62, clamp(waveScale * 0.5, 0.0, 1.0));
+        float foamBand = (1.0 - smoothstep(0.03, foamWidth, waterDepth)) * smoothstep(0.01, 0.09, waterDepth);
+        float rippleLapping = sin(waterDepth * 13.0 - t * 1.65 + foamWave * 4.6) * 0.5 + 0.5;
+        foamContact = foamBand * mix(0.28, 1.0, rippleLapping) * smoothstep(0.32, 0.78, foamWave) * 0.72;
+      } else {
+        float edgeBand = (1.0 - smoothstep(0.02, 0.09, uvEdgeMin)) * smoothstep(0.005, 0.035, uvEdgeMin);
+        float edgeLap = sin(uvEdgeMin * 92.0 - t * 1.65 + foamWave * 4.0) * 0.5 + 0.5;
+        foamContact = edgeBand * mix(0.35, 1.0, edgeLap) * smoothstep(0.35, 0.78, foamWave + 0.2) * 0.52;
+      }
+
+      // Open-water subtle crest foam for lively seas and rapids
+      float crestGate = smoothstep(0.65, 1.35, waveScale) * smoothstep(0.25, 0.85, waterDepth);
+      float crestFoam = crestGate * smoothstep(0.64, 0.86, crestHeight) * 0.42;
+      foamContact = clamp((foamContact + crestFoam) * foamStrength, 0.0, 1.0);
     }
 
-    float foam = clamp(foamContact, 0.0, 1.0);
     vec3 foamColor = mix(vec3(0.86, 0.93, 0.98), vec3(1.0, 0.98, 0.95), clamp(sunAmt * 0.45, 0.0, 0.7));
-    color = mix(color, foamColor * mix(0.45, 1.02, min(sunAmt * 0.6 + 0.35, 1.0)), foam * 0.72);
+    color = mix(color, foamColor * mix(0.45, 1.02, min(sunAmt * 0.6 + 0.35, 1.0)), foamContact * 0.78);
 
+    // Clear shallows stay transparent so the carved basin bed peeks through; muddy water turns opaque fast
+    float minShallowAlpha = mix(0.68, 0.14, clarity);
+    float maxDeepAlpha = mix(0.98, 0.84, clarity);
     float depthAlpha = uUseDepthTex > 0.5 && uLightMode < 0.5
-      ? mix(0.24, 0.92, clamp(1.0 - exp(-waterDepth * 1.65), 0.0, 1.0))
-      : mix(0.42, 0.90, smoothstep(0.0, 0.12, uvEdgeMin));
-    float alpha = clamp(max(max(depthAlpha, fresnel * 0.9), foam * 0.75) * shoreSoftMask * uBaseOpacity, 0.0, 0.96);
+      ? mix(minShallowAlpha, maxDeepAlpha, clamp(1.0 - exp(-waterDepth * mix(2.8, 0.95, clarity)), 0.0, 1.0))
+      : mix(mix(0.72, 0.36, clarity), maxDeepAlpha, smoothstep(0.0, 0.14, uvEdgeMin));
+    float alpha = clamp(max(max(depthAlpha, fresnel * 0.92), foamContact * 0.78) * shoreSoftMask * uBaseOpacity, 0.0, 0.98);
     if (alpha < 0.005) discard;
 
     float fogFactor = smoothstep(uFogNear, uFogFar, vViewZ);
@@ -427,18 +714,14 @@ export function createRealisticWaterMaterial(
   quality: QualityLevel,
   shared: WaterSharedUniforms,
   override?: MaterialOverride,
+  waterParams?: WaterParams,
 ): WaterMaterialHandle {
-  const { shallow, deep } = deriveWaterDepthPalette(colorHex);
-  const initialOpacity =
-    typeof override?.opacity === 'number'
-      ? Math.max(0.08, Math.min(1, override.opacity))
-      : 1.0;
-  const initialScale =
-    typeof override?.textureScale === 'number' && override.textureScale > 0
-      ? override.textureScale
-      : 1.0;
-  const initialRotDeg =
-    typeof override?.textureRotation === 'number' ? override.textureRotation : 0;
+  const resolved = resolveWaterParams({
+    color: colorHex,
+    materialOverride: override,
+    waterParams,
+  });
+  const { shallow, deep } = deriveWaterDepthPalette(resolved.color, resolved.clarity);
 
   const uniforms: Record<string, THREE.IUniform> = {
     uTime: shared.uTime,
@@ -447,9 +730,14 @@ export function createRealisticWaterMaterial(
     uNormalMapB: shared.uNormalMapB,
     uShallowColor: { value: shallow },
     uDeepColor: { value: deep },
-    uBaseOpacity: { value: initialOpacity },
-    uRippleScale: { value: initialScale },
-    uFlowAngle: { value: THREE.MathUtils.degToRad(initialRotDeg) },
+    uBaseOpacity: { value: resolved.opacity },
+    uRippleScale: { value: 1 / Math.max(0.2, Math.min(5, resolved.waveSize)) },
+    uFlowAngle: { value: THREE.MathUtils.degToRad(resolved.flowDirection) },
+    uClarity: { value: resolved.clarity },
+    uWaveHeight: { value: resolved.waveHeight },
+    uWaveSpeed: { value: resolved.waveSpeed },
+    uReflection: { value: resolved.reflection },
+    uFoam: { value: resolved.foam },
     uSkyZenith: shared.uSkyZenith,
     uSkyHorizon: shared.uSkyHorizon,
     uSunDir: shared.uSunDir,
@@ -465,6 +753,10 @@ export function createRealisticWaterMaterial(
     uCameraFar: shared.uCameraFar,
     uEnvMap: shared.uEnvMap,
     uUseEnvMap: shared.uUseEnvMap,
+    uReflectTex: shared.uReflectTex,
+    uUseReflectTex: shared.uUseReflectTex,
+    uReflectMatrix: shared.uReflectMatrix,
+    uReflectPlaneY: shared.uReflectPlaneY,
   };
 
   const material = new THREE.ShaderMaterial({
@@ -474,21 +766,21 @@ export function createRealisticWaterMaterial(
     transparent: true,
     depthWrite: false,
     side: THREE.DoubleSide,
-    fog: false, // Handled cleanly inside shader so fog matches ACES tone mapping
+    fog: false,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
   });
 
   material.userData.isWaterShader = true;
-  material.userData.waterColorHex = colorHex;
-  material.userData.waterOpacity = initialOpacity;
+  material.userData.waterColorHex = resolved.color;
+  material.userData.waterOpacity = resolved.opacity;
 
   return {
     material,
     uniforms: shared,
     setColor(hex: string) {
-      const next = deriveWaterDepthPalette(hex);
+      const next = deriveWaterDepthPalette(hex, uniforms.uClarity.value as number);
       (uniforms.uShallowColor.value as THREE.Color).copy(next.shallow);
       (uniforms.uDeepColor.value as THREE.Color).copy(next.deep);
       material.userData.waterColorHex = hex;
@@ -501,6 +793,30 @@ export function createRealisticWaterMaterial(
     setRippleTransform(scale: number, rotDeg: number) {
       uniforms.uRippleScale.value = Math.max(0.15, Math.min(8, scale));
       uniforms.uFlowAngle.value = THREE.MathUtils.degToRad(rotDeg);
+    },
+    setWaterParams(
+      nextColorHex: string,
+      nextOverride?: MaterialOverride,
+      nextWaterParams?: WaterParams,
+    ) {
+      const r = resolveWaterParams({
+        color: nextColorHex,
+        materialOverride: nextOverride,
+        waterParams: nextWaterParams,
+      });
+      const pal = deriveWaterDepthPalette(r.color, r.clarity);
+      (uniforms.uShallowColor.value as THREE.Color).copy(pal.shallow);
+      (uniforms.uDeepColor.value as THREE.Color).copy(pal.deep);
+      uniforms.uBaseOpacity.value = r.opacity;
+      uniforms.uRippleScale.value = 1 / Math.max(0.2, Math.min(5, r.waveSize));
+      uniforms.uFlowAngle.value = THREE.MathUtils.degToRad(r.flowDirection);
+      uniforms.uClarity.value = r.clarity;
+      uniforms.uWaveHeight.value = r.waveHeight;
+      uniforms.uWaveSpeed.value = r.waveSpeed;
+      uniforms.uReflection.value = r.reflection;
+      uniforms.uFoam.value = r.foam;
+      material.userData.waterColorHex = r.color;
+      material.userData.waterOpacity = r.opacity;
     },
     dispose() {
       material.dispose();

@@ -766,11 +766,28 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       scene.environment = envTarget.texture;
       scene.environmentIntensity = initialEnv.envIntensity;
 
-      // Realistic dual-normal water shader shared state & optional depth pre-pass target
+      // Realistic multi-layer water shader shared state, depth pre-pass & planar reflection target
       let waterNormalSet: WaterNormalSet = createWaterNormalSet(activeQuality, maxAnisotropy);
       const waterHandles = new Map<string, WaterMaterialHandle>();
       let activeWaterEnvTex: THREE.Texture | null = null;
       let waterDepthTarget: THREE.WebGLRenderTarget | null = null;
+      let waterReflectTarget: THREE.WebGLRenderTarget | null = null;
+      const mirrorCamera = new THREE.PerspectiveCamera();
+      const _mirrorWorldPos = new THREE.Vector3();
+      const _mirrorNormal = new THREE.Vector3(0, 1, 0);
+      const _mirrorCamWorldPos = new THREE.Vector3();
+      const _mirrorRotation = new THREE.Matrix4();
+      const _mirrorLookAt = new THREE.Vector3();
+      const _mirrorView = new THREE.Vector3();
+      const _mirrorTarget = new THREE.Vector3();
+      const _mirrorPlane = new THREE.Plane();
+      const _mirrorClipPlane = new THREE.Vector4();
+      const _mirrorQ = new THREE.Vector4();
+      const _mirrorTextureMatrix = new THREE.Matrix4();
+      const _waterWorldPosTmp = new THREE.Vector3();
+      const _waterBoxTmp = new THREE.Box3();
+      const _waterSizeTmp = new THREE.Vector3();
+
       const initWaterSky = getWaterSkyColorsForEnv(initialEnv);
       const waterSharedUniforms: WaterSharedUniforms = {
         uTime: { value: 0 },
@@ -791,6 +808,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         uCameraFar: { value: camera.far },
         uEnvMap: { value: null },
         uUseEnvMap: { value: 0 },
+        uReflectTex: { value: null },
+        uUseReflectTex: { value: 0 },
+        uReflectMatrix: { value: new THREE.Matrix4() },
+        uReflectPlaneY: { value: 0 },
       };
 
       const ensureWaterDepthTarget = (w: number, h: number): THREE.WebGLRenderTarget | null => {
@@ -825,6 +846,35 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
         waterSharedUniforms.uDepthTex.value = null;
         waterSharedUniforms.uUseDepthTex.value = 0;
+      };
+
+      const ensureWaterReflectTarget = (w: number, h: number): THREE.WebGLRenderTarget | null => {
+        if (isSoftwareGl || activeQuality === 'low') return null;
+        const scale = activeQuality === 'high' ? 0.5 : 0.35;
+        const maxDim = activeQuality === 'high' ? 1024 : 640;
+        const rw = Math.max(128, Math.min(maxDim, Math.round(w * scale)));
+        const rh = Math.max(128, Math.min(maxDim, Math.round(h * scale)));
+        if (!waterReflectTarget || waterReflectTarget.width !== rw || waterReflectTarget.height !== rh) {
+          waterReflectTarget?.dispose();
+          waterReflectTarget = new THREE.WebGLRenderTarget(rw, rh, {
+            minFilter: THREE.LinearFilter,
+            magFilter: THREE.LinearFilter,
+            format: THREE.RGBAFormat,
+            type: renderer.capabilities.isWebGL2 ? THREE.HalfFloatType : THREE.UnsignedByteType,
+            depthBuffer: true,
+            stencilBuffer: false,
+          });
+        }
+        return waterReflectTarget;
+      };
+
+      const disposeWaterReflectTarget = () => {
+        if (waterReflectTarget) {
+          waterReflectTarget.dispose();
+          waterReflectTarget = null;
+        }
+        waterSharedUniforms.uReflectTex.value = null;
+        waterSharedUniforms.uUseReflectTex.value = 0;
       };
 
       const syncWaterEnvUniforms = () => {
@@ -876,15 +926,41 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       const activeDofState = {
         enabled: false,
         focus: 8,
-        aperture: 0.008,
-        maxblur: 0.006,
+        aperture: 0.004,
+        maxblur: 0.0028,
+      };
+      const isDofAllowedNow = (): boolean => {
+        if (!activeDofState.enabled) return false;
+        if (isExportingPng || Boolean(videoExportBackup)) return true;
+        if (editModeRef.current?.active || terrainBrushRef.current?.active) return false;
+        if (cameraNavModeRef.current !== 'orbit') return false;
+        if (isGizmoDragging) return false;
+        if (animateModeRef.current && isPlayingRef.current) return true;
+        return activeCameraIdRef.current !== null;
+      };
+      const syncBokehUniforms = () => {
+        if (!bokehPass) return;
+        const allowed = isDofAllowedNow();
+        bokehPass.enabled = allowed;
+        if (!allowed) return;
+        const u = bokehPass.uniforms as Record<string, { value: number }>;
+        const targetDist = Math.max(
+          0.5,
+          Math.min(250, camera.position.distanceTo(orbitControls.target)),
+        );
+        if (u.focus) u.focus.value = targetDist;
+        if (u.aperture) u.aperture.value = Math.min(0.015, Math.max(0, activeDofState.aperture)) * 0.008;
+        if (u.maxblur) u.maxblur.value = Math.min(0.008, Math.max(0, activeDofState.maxblur));
+        if (u.aspect) u.aspect.value = camera.aspect;
+        if (u.nearClip) u.nearClip.value = camera.near;
+        if (u.farClip) u.farClip.value = camera.far;
       };
       const depthOverrideMat = new THREE.MeshDepthMaterial({
         depthPacking: THREE.RGBADepthPacking,
       });
 
       const ensureAoPipeline = (w: number, h: number) => {
-        if (isSoftwareGl || (activeQuality !== 'high' && !activeDofState.enabled)) return;
+        if (isSoftwareGl || (activeQuality !== 'high' && !isDofAllowedNow())) return;
         const safeW = Math.max(1, Math.round(w));
         const safeH = Math.max(1, Math.round(h));
         const dw = Math.max(1, Math.round(safeW * 0.5));
@@ -906,11 +982,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           const renderPass = new RenderPass(scene, camera);
           aoPass = new ShaderPass(AO_COMPOSITE_SHADER);
           bokehPass = new BokehPass(scene, camera, {
-            focus: activeDofState.focus,
-            aperture: activeDofState.aperture * 0.015,
+            focus: Math.max(0.5, camera.position.distanceTo(orbitControls.target)),
+            aperture: activeDofState.aperture * 0.008,
             maxblur: activeDofState.maxblur,
           });
-          bokehPass.enabled = activeDofState.enabled;
+          bokehPass.enabled = isDofAllowedNow();
           const outputPass = new OutputPass();
           composer.addPass(renderPass);
           composer.addPass(aoPass);
@@ -932,13 +1008,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           aoPass.uniforms.tDepth.value = depthTarget.texture;
           aoPass.uniforms.resolution.value.set(dw, dh);
         }
-        if (bokehPass) {
-          bokehPass.enabled = activeDofState.enabled;
-          const u = bokehPass.uniforms as Record<string, { value: number }>;
-          if (u.focus) u.focus.value = activeDofState.focus;
-          if (u.aperture) u.aperture.value = activeDofState.aperture * 0.015;
-          if (u.maxblur) u.maxblur.value = activeDofState.maxblur;
-        }
+        syncBokehUniforms();
       };
 
       const disposeAoPipeline = () => {
@@ -1466,6 +1536,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         waterSharedUniforms.uNormalMapA.value = waterNormalSet.normalA;
         waterSharedUniforms.uNormalMapB.value = waterNormalSet.normalB;
         disposeWaterDepthTarget();
+        disposeWaterReflectTarget();
         matLib = createMaterialLibrary(maxAnisotropy, activeQuality, externalTextureCache);
         for (const [assetId, img] of customTextureCache.entries()) {
           matLib.setCustomTextureImage(assetId, img);
@@ -1485,7 +1556,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         if (activeQuality === 'high' && !isSoftwareGl) {
           ensureAoPipeline(w, h);
-        } else if (activeDofState.enabled && !isSoftwareGl) {
+        } else if (isDofAllowedNow() && !isSoftwareGl) {
           ensureAoPipeline(w, h);
         } else {
           disposeAoPipeline();
@@ -1578,6 +1649,167 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         waterSharedUniforms.uCameraFar.value = camera.far;
       }
 
+      function renderWaterReflectionPass() {
+        if (!hasWaterObjects || isSoftwareGl || activeQuality === 'low') {
+          waterSharedUniforms.uUseReflectTex.value = 0;
+          return;
+        }
+
+        // Choose dominant visible water body height (largest horizontal footprint)
+        let bestArea = -1;
+        let waterPlaneY = 0;
+        let found = false;
+        for (const item of objectsRef.current) {
+          if (item.type !== 'water' || item.hidden) continue;
+          const node = objectMap.get(item.id);
+          if (!node || !node.visible) continue;
+          node.updateMatrixWorld(true);
+          _waterBoxTmp.setFromObject(node);
+          if (_waterBoxTmp.isEmpty()) continue;
+          _waterBoxTmp.getSize(_waterSizeTmp);
+          const area = _waterSizeTmp.x * _waterSizeTmp.z;
+          if (area > bestArea) {
+            bestArea = area;
+            _waterBoxTmp.getCenter(_waterWorldPosTmp);
+            waterPlaneY = _waterWorldPosTmp.y;
+            found = true;
+          }
+        }
+        if (!found) {
+          waterSharedUniforms.uUseReflectTex.value = 0;
+          return;
+        }
+
+        camera.updateMatrixWorld();
+        _mirrorCamWorldPos.setFromMatrixPosition(camera.matrixWorld);
+        if (_mirrorCamWorldPos.y <= waterPlaneY + 0.06) {
+          waterSharedUniforms.uUseReflectTex.value = 0;
+          return;
+        }
+
+        const drawBufSize = new THREE.Vector2();
+        renderer.getDrawingBufferSize(drawBufSize);
+        const bufW = Math.max(1, Math.round(drawBufSize.x));
+        const bufH = Math.max(1, Math.round(drawBufSize.y));
+        const target = ensureWaterReflectTarget(bufW, bufH);
+        if (!target) {
+          waterSharedUniforms.uUseReflectTex.value = 0;
+          return;
+        }
+
+        _mirrorWorldPos.set(_mirrorCamWorldPos.x, waterPlaneY, _mirrorCamWorldPos.z);
+        _mirrorNormal.set(0, 1, 0);
+        _mirrorView.subVectors(_mirrorWorldPos, _mirrorCamWorldPos);
+        if (_mirrorView.dot(_mirrorNormal) > 0) {
+          waterSharedUniforms.uUseReflectTex.value = 0;
+          return;
+        }
+        _mirrorView.reflect(_mirrorNormal).negate().add(_mirrorWorldPos);
+
+        _mirrorRotation.extractRotation(camera.matrixWorld);
+        _mirrorLookAt.set(0, 0, -1).applyMatrix4(_mirrorRotation).add(_mirrorCamWorldPos);
+        _mirrorTarget.subVectors(_mirrorWorldPos, _mirrorLookAt);
+        _mirrorTarget.reflect(_mirrorNormal).negate().add(_mirrorWorldPos);
+
+        mirrorCamera.position.copy(_mirrorView);
+        mirrorCamera.up.set(0, 1, 0).applyMatrix4(_mirrorRotation).reflect(_mirrorNormal);
+        mirrorCamera.lookAt(_mirrorTarget);
+        mirrorCamera.fov = camera.fov;
+        mirrorCamera.aspect = camera.aspect;
+        mirrorCamera.near = camera.near;
+        mirrorCamera.far = camera.far;
+        mirrorCamera.updateMatrixWorld();
+        mirrorCamera.projectionMatrix.copy(camera.projectionMatrix);
+
+        _mirrorTextureMatrix.set(
+          0.5, 0.0, 0.0, 0.5,
+          0.0, 0.5, 0.0, 0.5,
+          0.0, 0.0, 0.5, 0.5,
+          0.0, 0.0, 0.0, 1.0,
+        );
+        _mirrorTextureMatrix.multiply(mirrorCamera.projectionMatrix);
+        _mirrorTextureMatrix.multiply(mirrorCamera.matrixWorldInverse);
+
+        // Lengyel oblique near-clip plane prevents geometry below water from leaking into reflection
+        _mirrorPlane.setFromNormalAndCoplanarPoint(_mirrorNormal, _mirrorWorldPos);
+        _mirrorPlane.applyMatrix4(mirrorCamera.matrixWorldInverse);
+        _mirrorClipPlane.set(
+          _mirrorPlane.normal.x,
+          _mirrorPlane.normal.y,
+          _mirrorPlane.normal.z,
+          _mirrorPlane.constant,
+        );
+        const pm = mirrorCamera.projectionMatrix;
+        _mirrorQ.x = (Math.sign(_mirrorClipPlane.x) + pm.elements[8]) / pm.elements[0];
+        _mirrorQ.y = (Math.sign(_mirrorClipPlane.y) + pm.elements[9]) / pm.elements[5];
+        _mirrorQ.z = -1.0;
+        _mirrorQ.w = (1.0 + pm.elements[10]) / pm.elements[14];
+        const denom = _mirrorClipPlane.dot(_mirrorQ);
+        if (Math.abs(denom) > 1e-5) {
+          _mirrorClipPlane.multiplyScalar(2.0 / denom);
+          pm.elements[2] = _mirrorClipPlane.x;
+          pm.elements[6] = _mirrorClipPlane.y;
+          pm.elements[10] = _mirrorClipPlane.z + 1.0 - 0.003;
+          pm.elements[14] = _mirrorClipPlane.w;
+        }
+
+        const prevGrid = gridHelper.visible;
+        const prevOrigin = originGroup.visible;
+        const prevBox = selectionBox.visible;
+        const prevGizmo = transformHelper.visible;
+        const prevContacts = contactShadowGroup.visible;
+        const prevLightHelpers = lightHelpersGroup.visible;
+        const prevCamHelpers = cameraHelpersGroup.visible;
+        const prevEditOverlay = editOverlayGroup.visible;
+        const prevBrush = brushCursorGroup.visible;
+        const hiddenWater: THREE.Object3D[] = [];
+
+        gridHelper.visible = false;
+        originGroup.visible = false;
+        selectionBox.visible = false;
+        transformHelper.visible = false;
+        contactShadowGroup.visible = false;
+        lightHelpersGroup.visible = false;
+        cameraHelpersGroup.visible = false;
+        editOverlayGroup.visible = false;
+        brushCursorGroup.visible = false;
+
+        for (const root of objectMap.values()) {
+          root.traverse((node) => {
+            if (node.visible && node.userData?.isWaterShader === true) {
+              node.visible = false;
+              hiddenWater.push(node);
+            }
+          });
+        }
+
+        const prevRenderTarget = renderer.getRenderTarget();
+        const prevShadowAuto = renderer.shadowMap.autoUpdate;
+        renderer.shadowMap.autoUpdate = false;
+        renderer.setRenderTarget(target);
+        renderer.state.buffers.depth.setMask(true);
+        renderer.clear();
+        renderer.render(scene, mirrorCamera);
+        renderer.setRenderTarget(prevRenderTarget);
+        renderer.shadowMap.autoUpdate = prevShadowAuto;
+
+        for (const node of hiddenWater) node.visible = true;
+        gridHelper.visible = prevGrid;
+        originGroup.visible = prevOrigin;
+        selectionBox.visible = prevBox;
+        transformHelper.visible = prevGizmo;
+        contactShadowGroup.visible = prevContacts;
+        lightHelpersGroup.visible = prevLightHelpers;
+        cameraHelpersGroup.visible = prevCamHelpers;
+        editOverlayGroup.visible = prevEditOverlay;
+        brushCursorGroup.visible = prevBrush;
+
+        waterSharedUniforms.uReflectTex.value = target.texture;
+        waterSharedUniforms.uUseReflectTex.value = 1;
+        waterSharedUniforms.uReflectMatrix.value.copy(_mirrorTextureMatrix);
+        waterSharedUniforms.uReflectPlaneY.value = waterPlaneY;
+      }
+
       function renderActiveFrame() {
         if (hasNatureObjects) {
           for (const obj of objectMap.values()) {
@@ -1588,9 +1820,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           waterSharedUniforms.uCameraNear.value = camera.near;
           waterSharedUniforms.uCameraFar.value = camera.far;
           renderWaterDepthPass();
+          renderWaterReflectionPass();
         }
+        const dofNow = isDofAllowedNow();
         const useComposer =
-          !isSoftwareGl && (activeQuality === 'high' || activeDofState.enabled);
+          !isSoftwareGl && (activeQuality === 'high' || dofNow);
         if (useComposer && !composer) {
           const cs = new THREE.Vector2();
           renderer.getSize(cs);
@@ -1600,13 +1834,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         if (useComposer && composer && depthTarget && aoPass) {
           const useAo = activeQuality === 'high';
           aoPass.enabled = useAo;
-          if (bokehPass) {
-            bokehPass.enabled = activeDofState.enabled;
-            const u = bokehPass.uniforms as Record<string, { value: number }>;
-            if (u.focus) u.focus.value = activeDofState.focus;
-            if (u.aperture) u.aperture.value = activeDofState.aperture * 0.015;
-            if (u.maxblur) u.maxblur.value = activeDofState.maxblur;
-          }
+          syncBokehUniforms();
 
           if (useAo) {
             const prevGrid = gridHelper.visible;
@@ -2095,8 +2323,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             if (camPose.dofEnabled !== undefined) {
               activeDofState.enabled = Boolean(camPose.dofEnabled);
               activeDofState.focus = camPose.dofFocus ?? 8;
-              activeDofState.aperture = camPose.dofAperture ?? 0.008;
-              activeDofState.maxblur = camPose.dofMaxBlur ?? 0.006;
+              activeDofState.aperture = Math.min(0.015, camPose.dofAperture ?? 0.004);
+              activeDofState.maxblur = Math.min(0.008, camPose.dofMaxBlur ?? 0.0028);
             }
             orbitControls.update();
           }
@@ -2547,6 +2775,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
                   activeQuality,
                   waterSharedUniforms,
                   waterItem.materialOverride,
+                  waterItem.waterParams,
                 );
                 waterHandles.set(waterItem.id, handle);
                 return handle;
@@ -2557,12 +2786,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             } else if (isWaterItem) {
               const handle = waterHandles.get(item.id);
               if (handle) {
-                handle.setColor(item.color);
-                handle.setOpacity(item.materialOverride?.opacity ?? 1.0);
-                handle.setRippleTransform(
-                  item.materialOverride?.textureScale ?? 1.0,
-                  item.materialOverride?.textureRotation ?? 0,
-                );
+                handle.setWaterParams(item.color, item.materialOverride, item.waterParams);
               }
             }
           } else {
@@ -2978,7 +3202,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         const sz = new THREE.Vector2();
         renderer.getSize(sz);
-        if (!isSoftwareGl && (activeQuality === 'high' || activeDofState.enabled)) {
+        if (!isSoftwareGl && (activeQuality === 'high' || isDofAllowedNow())) {
           ensureAoPipeline(sz.x || container?.clientWidth || 1, sz.y || container?.clientHeight || 1);
         } else if (activeQuality !== 'high') {
           disposeAoPipeline();
@@ -3456,7 +3680,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             longestEdge * targetBasePr > 3840 ? 3840 / longestEdge : targetBasePr;
           renderer.setPixelRatio(Math.max(1, clampedPr));
           renderer.setSize(viewW, viewH, false);
-          if (!isSoftwareGl && (activeQuality === 'high' || activeDofState.enabled)) {
+          if (!isSoftwareGl && (activeQuality === 'high' || isDofAllowedNow())) {
             ensureAoPipeline(viewW, viewH);
           }
 
@@ -3767,7 +3991,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         renderer.setSize(targetWidth, targetHeight, false);
         camera.aspect = targetWidth / targetHeight;
         camera.updateProjectionMatrix();
-        if ((activeQuality === 'high' || activeDofState.enabled) && !isSoftwareGl) {
+        if ((activeQuality === 'high' || isDofAllowedNow()) && !isSoftwareGl) {
           ensureAoPipeline(targetWidth, targetHeight);
         }
         fitShadowCameraNow();
@@ -3827,7 +4051,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         orbitControls.target.copy(b.camTarget);
         camera.updateProjectionMatrix();
         orbitControls.update();
-        if ((activeQuality === 'high' || activeDofState.enabled) && !isSoftwareGl) {
+        if ((activeQuality === 'high' || isDofAllowedNow()) && !isSoftwareGl) {
           ensureAoPipeline(b.width, b.height);
         }
 
@@ -4514,7 +4738,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         camera.aspect = nextW / nextH;
         camera.updateProjectionMatrix();
         renderer.setSize(nextW, nextH);
-        if ((activeQuality === 'high' || activeDofState.enabled) && !isSoftwareGl) {
+        if ((activeQuality === 'high' || isDofAllowedNow()) && !isSoftwareGl) {
           ensureAoPipeline(nextW, nextH);
         }
         requestRender();
@@ -4593,6 +4817,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         currentSkyTex?.dispose();
         disposeAoPipeline();
         disposeWaterDepthTarget();
+        disposeWaterReflectTarget();
         for (const handle of waterHandles.values()) {
           handle.dispose();
         }

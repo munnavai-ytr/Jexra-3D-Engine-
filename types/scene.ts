@@ -203,6 +203,25 @@ export interface ShapeParams {
   openEnded?: boolean; // cylinder / cone open ends
 }
 
+export type WaterPresetId =
+  | 'villagePond'
+  | 'river'
+  | 'sea'
+  | 'muddyWater'
+  | 'pool'
+  | 'custom';
+
+export interface WaterParams {
+  preset?: WaterPresetId;
+  clarity?: number; // 0..1 (0 = muddy opaque, 1 = crystal clear shallows)
+  waveHeight?: number; // 0..2 (ripple slope/normal strength)
+  waveSize?: number; // 0.2..5 (wave scale multiplier)
+  waveSpeed?: number; // 0..3 (animation speed multiplier)
+  flowDirection?: number; // 0..360 degrees
+  reflection?: number; // 0..1.5 (planar + sky Fresnel reflection multiplier)
+  foam?: number; // 0..1.5 (shore foam & gentle crest foam strength)
+}
+
 /**
  * Clean, AI-ready JSON representation of a 3D object.
  * Old projects containing only primitive fields continue to load cleanly.
@@ -219,6 +238,7 @@ export interface SceneObject {
   modifiers?: ModifierItem[];
   editableMesh?: EditableMeshData;
   shapeParams?: ShapeParams;
+  waterParams?: WaterParams;
   name?: string;
   groupId?: string;
   hidden?: boolean;

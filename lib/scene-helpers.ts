@@ -209,6 +209,9 @@ export function cloneSceneObject(obj: SceneObject): SceneObject {
     ...(obj.shapeParams !== undefined
       ? { shapeParams: { ...obj.shapeParams } }
       : {}),
+    ...(obj.waterParams !== undefined
+      ? { waterParams: { ...obj.waterParams } }
+      : {}),
     ...(obj.name !== undefined ? { name: obj.name } : {}),
     ...(obj.groupId !== undefined ? { groupId: obj.groupId } : {}),
     ...(obj.hidden !== undefined ? { hidden: obj.hidden } : {}),
@@ -313,6 +316,7 @@ export function serializeForAi(objects: SceneObject[]) {
     ...(obj.modifiers && obj.modifiers.length > 0 ? { modifiers: obj.modifiers } : {}),
     ...(obj.editableMesh ? { editableMesh: summarizeEditableMesh(obj.editableMesh) } : {}),
     ...(obj.shapeParams && Object.keys(obj.shapeParams).length > 0 ? { shapeParams: obj.shapeParams } : {}),
+    ...(obj.waterParams && Object.keys(obj.waterParams).length > 0 ? { waterParams: obj.waterParams } : {}),
     ...(obj.name ? { name: obj.name } : {}),
     ...(obj.groupId ? { groupId: obj.groupId } : {}),
     ...(obj.hidden ? { hidden: true } : {}),

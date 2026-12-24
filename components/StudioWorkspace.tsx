@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
+  Aperture,
   ArrowLeft,
   Check,
   Download,
@@ -13,6 +14,7 @@ import {
   Redo2,
   Save,
   Undo2,
+  X,
 } from 'lucide-react';
 import {
   CameraNavMode,
@@ -2557,6 +2559,61 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     [],
   );
 
+  const isDofActiveInView = useMemo(() => {
+    if (editMode.active || terrainBrush.active || cameraNavMode !== 'orbit') return false;
+    const activeCam = activeCameraId
+      ? cameras.find((c) => c.id === activeCameraId)
+      : undefined;
+    if (activeCam?.dofEnabled) return true;
+    if (animateMode && isPlaying && animation.cameraKeyframes.some((k) => k.dofEnabled)) {
+      return true;
+    }
+    return false;
+  }, [
+    activeCameraId,
+    animateMode,
+    animation.cameraKeyframes,
+    cameraNavMode,
+    cameras,
+    editMode.active,
+    isPlaying,
+    terrainBrush.active,
+  ]);
+
+  const handleTurnOffDof = useCallback(() => {
+    const activeId = activeCameraIdRef.current;
+    const hasCamDof = activeId
+      ? Boolean(camerasRef.current.find((c) => c.id === activeId)?.dofEnabled)
+      : false;
+    const hasKfDof = animationRef.current.cameraKeyframes.some((k) => k.dofEnabled);
+    if (!hasCamDof && !hasKfDof) return;
+
+    const nextCameras = hasCamDof
+      ? camerasRef.current.map((c) =>
+          c.id === activeId ? { ...c, dofEnabled: false } : c,
+        )
+      : camerasRef.current;
+    const nextAnim = hasKfDof
+      ? {
+          ...animationRef.current,
+          cameraKeyframes: animationRef.current.cameraKeyframes.map((k) =>
+            k.dofEnabled ? { ...k, dofEnabled: false } : k,
+          ),
+        }
+      : animationRef.current;
+
+    commitSceneState(
+      objectsRef.current,
+      nextAnim,
+      environmentRef.current,
+      groupModifiersRef.current,
+      lightsRef.current,
+      nextCameras,
+      activeId,
+    );
+    showNotice('info', 'Depth of field turned off.');
+  }, [commitSceneState, showNotice]);
+
   const handleSwitchCameraAtPlayhead = useCallback(
     (cam: SceneCamera, cut = true) => {
       const nextAnim = upsertCameraKeyframe(
@@ -3712,6 +3769,29 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           onFocusSelected={() => canvasRef.current?.focusSelected()}
           onStopBrush={() => handleChangeTerrainBrush({ active: false })}
         />
+
+        {/* Visible "DoF on" chip whenever Depth of Field is active so users can disable it in one tap */}
+        {isDofActiveInView && (
+          <div
+            className={`pointer-events-auto fixed z-25 ${
+              isDesktopLayout ? 'top-16 right-[332px]' : 'top-16 right-3'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={handleTurnOffDof}
+              title="Turn off depth of field blur"
+              aria-label="DoF on. Click to turn off depth of field blur"
+              className={`inline-flex items-center gap-1.5 rounded-full border border-blue-200 bg-white px-3.5 text-xs font-semibold text-blue-700 shadow-sm shadow-slate-900/10 transition-colors hover:border-blue-300 hover:bg-blue-50 cursor-pointer ${
+                isDesktopLayout ? 'h-9' : 'min-h-[44px]'
+              }`}
+            >
+              <Aperture className="h-3.5 w-3.5 text-blue-600" />
+              <span>DoF on</span>
+              <X className="h-3.5 w-3.5 text-blue-500" />
+            </button>
+          </div>
+        )}
 
         {/* Subtle inline hint when scene is empty in Orbit mode */}
         {objects.length === 0 &&

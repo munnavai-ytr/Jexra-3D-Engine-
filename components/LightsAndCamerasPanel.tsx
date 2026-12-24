@@ -624,45 +624,27 @@ export function CamerasPanelSection({
 
             {selected.dofEnabled && (
               <div className="space-y-2">
-                <label className="block space-y-1">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="font-medium text-slate-600">Focus distance</span>
-                    <span className="font-mono text-slate-500 tabular-nums">
-                      {selected.dofFocus.toFixed(1)} m
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0.5}
-                    max={250}
-                    step={0.5}
-                    value={selected.dofFocus}
-                    onChange={(e) =>
-                      (onPreviewCamera ?? onUpdateCamera)(selected.id, { dofFocus: Number(e.target.value) })
-                    }
-                    onPointerUp={() => onCommitCameraPreview?.()}
-                    onMouseUp={() => onCommitCameraPreview?.()}
-                    onTouchEnd={() => onCommitCameraPreview?.()}
-                    onBlur={() => onCommitCameraPreview?.()}
-                    className="h-2 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
-                  />
-                </label>
+                <p className="rounded-lg bg-slate-100 px-2.5 py-1.5 text-[11px] text-slate-600">
+                  Autofocuses on the camera target. Hidden while editing.
+                </p>
 
                 <label className="block space-y-1">
                   <div className="flex items-center justify-between text-[11px]">
                     <span className="font-medium text-slate-600">Blur strength</span>
                     <span className="font-mono text-slate-500 tabular-nums">
-                      {(selected.dofMaxBlur * 100).toFixed(1)}%
+                      {Math.round((Math.min(0.008, selected.dofMaxBlur) / 0.008) * 100)}%
                     </span>
                   </div>
                   <input
                     type="range"
-                    min={0.001}
-                    max={0.02}
-                    step={0.001}
-                    value={selected.dofMaxBlur}
+                    min={0.0005}
+                    max={0.008}
+                    step={0.0005}
+                    value={Math.min(0.008, Math.max(0.0005, selected.dofMaxBlur))}
                     onChange={(e) =>
-                      (onPreviewCamera ?? onUpdateCamera)(selected.id, { dofMaxBlur: Number(e.target.value) })
+                      (onPreviewCamera ?? onUpdateCamera)(selected.id, {
+                        dofMaxBlur: Number(e.target.value),
+                      })
                     }
                     onPointerUp={() => onCommitCameraPreview?.()}
                     onMouseUp={() => onCommitCameraPreview?.()}

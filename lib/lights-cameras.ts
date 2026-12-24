@@ -257,8 +257,8 @@ export function createDefaultCamera(
       ),
       1,
     ),
-    dofAperture: 0.008,
-    dofMaxBlur: 0.006,
+    dofAperture: 0.004,
+    dofMaxBlur: 0.0028,
   };
 }
 
@@ -300,10 +300,10 @@ export function sanitizeCameraPatch(
     next.dofFocus = roundNum(Math.max(0.5, Math.min(250, patch.dofFocus)), 2);
   }
   if (typeof patch.dofAperture === 'number' && Number.isFinite(patch.dofAperture)) {
-    next.dofAperture = roundNum(Math.max(0, Math.min(0.04, patch.dofAperture)), 4);
+    next.dofAperture = roundNum(Math.max(0, Math.min(0.015, patch.dofAperture)), 4);
   }
   if (typeof patch.dofMaxBlur === 'number' && Number.isFinite(patch.dofMaxBlur)) {
-    next.dofMaxBlur = roundNum(Math.max(0, Math.min(0.02, patch.dofMaxBlur)), 4);
+    next.dofMaxBlur = roundNum(Math.max(0, Math.min(0.008, patch.dofMaxBlur)), 4);
   }
   return next;
 }

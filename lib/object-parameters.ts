@@ -32,6 +32,11 @@ import { getTreeSpeciesMeta } from '@/lib/nature-assets';
 import { cloneLights, enforceShadowLightLimit, sanitizeLightPatch } from '@/lib/lights-cameras';
 import { cloneCameras, sanitizeCameraPatch } from '@/lib/lights-cameras';
 import { TERRAIN_PRESETS, createDefaultTerrain, sanitizeTerrainPatch } from '@/lib/terrain';
+import {
+  clampWaterParams,
+  getWaterPresetSpec,
+  resolveWaterParams,
+} from '@/lib/water-shader';
 
 export type ParameterEntityKind = 'object' | 'group' | 'terrain' | 'light' | 'camera';
 
@@ -743,6 +748,27 @@ export function readEntityParameters(params: {
       Object.assign(p, obj.materialOverride);
     }
   }
+  if (caps.isWater) {
+    const wp = resolveWaterParams(obj);
+    editable.push(
+      'waterPreset',
+      'clarity',
+      'waveHeight',
+      'waveSize',
+      'waveSpeed',
+      'flowDirection',
+      'reflection',
+      'foam',
+    );
+    p.waterPreset = wp.preset;
+    p.clarity = wp.clarity;
+    p.waveHeight = wp.waveHeight;
+    p.waveSize = wp.waveSize;
+    p.waveSpeed = wp.waveSpeed;
+    p.flowDirection = wp.flowDirection;
+    p.reflection = wp.reflection;
+    p.foam = wp.foam;
+  }
 
   return {
     ok: true,
@@ -1278,6 +1304,68 @@ export function applyEntityParameters(params: {
       applied.push(...Object.keys(ovPatch));
     } else {
       warnings.push(`${obj.type} does not support PBR finish overrides.`);
+    }
+  }
+
+  if (caps.isWater) {
+    const presetInput =
+      typeof values.waterPreset === 'string'
+        ? values.waterPreset
+        : typeof values.preset === 'string'
+          ? values.preset
+          : undefined;
+    const presetSpec = presetInput ? getWaterPresetSpec(presetInput) : undefined;
+    const nextWaterPatch: Record<string, unknown> = { ...(obj.waterParams ?? {}) };
+    let waterChanged = false;
+
+    if (presetSpec) {
+      obj.color = presetSpec.color;
+      obj.materialOverride = normalizeMaterialOverride({
+        ...(obj.materialOverride ?? {}),
+        opacity: presetSpec.opacity,
+      });
+      nextWaterPatch.preset = presetSpec.id;
+      nextWaterPatch.clarity = presetSpec.clarity;
+      nextWaterPatch.waveHeight = presetSpec.waveHeight;
+      nextWaterPatch.waveSize = presetSpec.waveSize;
+      nextWaterPatch.waveSpeed = presetSpec.waveSpeed;
+      nextWaterPatch.flowDirection = presetSpec.flowDirection;
+      nextWaterPatch.reflection = presetSpec.reflection;
+      nextWaterPatch.foam = presetSpec.foam;
+      applied.push('waterPreset', 'color');
+      waterChanged = true;
+    } else if (presetInput === 'custom') {
+      nextWaterPatch.preset = 'custom';
+      waterChanged = true;
+    } else if (presetInput) {
+      warnings.push(
+        `Unknown water preset "${presetInput}". Valid presets: villagePond, river, sea, muddyWater, pool.`,
+      );
+    }
+
+    const explicitNumericFields = [
+      'clarity',
+      'waveHeight',
+      'waveSize',
+      'waveSpeed',
+      'flowDirection',
+      'reflection',
+      'foam',
+    ] as const;
+    let touchedCustom = false;
+    for (const key of explicitNumericFields) {
+      if (typeof values[key] === 'number' && Number.isFinite(values[key])) {
+        nextWaterPatch[key] = values[key];
+        applied.push(key);
+        waterChanged = true;
+        touchedCustom = true;
+      }
+    }
+    if (waterChanged) {
+      if (!presetSpec && touchedCustom && !nextWaterPatch.preset) {
+        nextWaterPatch.preset = 'custom';
+      }
+      obj.waterParams = clampWaterParams(nextWaterPatch);
     }
   }
 

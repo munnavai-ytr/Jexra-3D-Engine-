@@ -34,6 +34,10 @@ import {
 } from '@/lib/terrain';
 import { auditAndFixScene } from '@/lib/scene-audit';
 import {
+  clampWaterParams,
+  getWaterPresetSpec,
+} from '@/lib/water-shader';
+import {
   canEditObjectMesh,
   convertObjectToEditableMesh,
   deleteMeshSelection,
@@ -270,6 +274,18 @@ export const AGENT_FUNCTION_DECLARATIONS = [
                 type: 'BOOLEAN',
                 description: 'Override per shape: if true, adds terrain surface height at [x,z] to position[1].',
               },
+              waterPreset: {
+                type: 'STRING',
+                enum: ['villagePond', 'river', 'sea', 'muddyWater', 'pool'],
+                description: 'For type="water": realistic preset (sets color, clarity, waves, flow, reflection, foam).',
+              },
+              clarity: { type: 'NUMBER', description: 'For type="water": 0 (muddy) to 1 (crystal clear).' },
+              waveHeight: { type: 'NUMBER', description: 'For type="water": 0 to 2.' },
+              waveSize: { type: 'NUMBER', description: 'For type="water": 0.2 to 5.' },
+              waveSpeed: { type: 'NUMBER', description: 'For type="water": 0 to 3.' },
+              flowDirection: { type: 'NUMBER', description: 'For type="water": 0 to 360 degrees.' },
+              reflection: { type: 'NUMBER', description: 'For type="water": 0 to 1.5.' },
+              foam: { type: 'NUMBER', description: 'For type="water": 0 to 1.5.' },
               name: { type: 'STRING' },
               groupId: { type: 'STRING' },
             },
@@ -1087,6 +1103,17 @@ export const AGENT_FUNCTION_DECLARATIONS = [
             dofFocus: { type: 'NUMBER' },
             dofAperture: { type: 'NUMBER' },
             dofMaxBlur: { type: 'NUMBER' },
+            waterPreset: {
+              type: 'STRING',
+              enum: ['villagePond', 'river', 'sea', 'muddyWater', 'pool', 'custom'],
+            },
+            clarity: { type: 'NUMBER' },
+            waveHeight: { type: 'NUMBER' },
+            waveSize: { type: 'NUMBER' },
+            waveSpeed: { type: 'NUMBER' },
+            flowDirection: { type: 'NUMBER' },
+            reflection: { type: 'NUMBER' },
+            foam: { type: 'NUMBER' },
           },
         },
       },
@@ -1129,6 +1156,13 @@ const USER_DELETE_INTENT_RE =
 
 export function userRequestedDeletion(prompt: string): boolean {
   return USER_DELETE_INTENT_RE.test(prompt);
+}
+
+const USER_DOF_INTENT_RE =
+  /\b(dof|depth[\s-]*of[\s-]*field|bokeh|blur|blurry|blurred|blurring|shallow\s+focus|defocus|background\s+blur|portrait\s+blur|tilt[\s-]*shift)\b|(ব্লার|ঝাপসা|ডেপথ\s*অফ\s*ফিল্ড|বোকেহ|ফোকাস\s*ব্লার)/i;
+
+export function userRequestedDof(prompt: string): boolean {
+  return USER_DOF_INTENT_RE.test(prompt);
 }
 
 function isFiniteVec3(value: unknown): value is Vec3Tuple {
@@ -1514,14 +1548,55 @@ export async function executeAgentTool(
                 )
               : rawVec;
 
+          let waterColor = color as string;
+          let waterOverride: MaterialOverride | undefined;
+          let waterParamsObj: SceneObject['waterParams'];
+          if (type === 'water') {
+            const presetSpec =
+              typeof item.waterPreset === 'string'
+                ? getWaterPresetSpec(item.waterPreset)
+                : undefined;
+            const rawWater: Record<string, unknown> = {};
+            if (presetSpec) {
+              waterColor = presetSpec.color;
+              waterOverride = { opacity: presetSpec.opacity };
+              rawWater.preset = presetSpec.id;
+              rawWater.clarity = presetSpec.clarity;
+              rawWater.waveHeight = presetSpec.waveHeight;
+              rawWater.waveSize = presetSpec.waveSize;
+              rawWater.waveSpeed = presetSpec.waveSpeed;
+              rawWater.flowDirection = presetSpec.flowDirection;
+              rawWater.reflection = presetSpec.reflection;
+              rawWater.foam = presetSpec.foam;
+            }
+            for (const wk of [
+              'clarity',
+              'waveHeight',
+              'waveSize',
+              'waveSpeed',
+              'flowDirection',
+              'reflection',
+              'foam',
+            ] as const) {
+              if (typeof item[wk] === 'number' && Number.isFinite(item[wk])) {
+                rawWater[wk] = item[wk];
+              }
+            }
+            if (Object.keys(rawWater).length > 0) {
+              waterParamsObj = clampWaterParams(rawWater);
+            }
+          }
+
           newObjs.push({
             id,
             type: type as PrimitiveShapeType,
             position: finalPos,
             rotation: rot as Vec3Tuple,
             scale: sc as Vec3Tuple,
-            color: color as string,
+            color: waterColor,
             ...(material ? { material } : {}),
+            ...(waterOverride ? { materialOverride: waterOverride } : {}),
+            ...(waterParamsObj ? { waterParams: waterParamsObj } : {}),
             name: objName,
             groupId,
           });
@@ -3318,9 +3393,15 @@ export async function executeAgentTool(
         const fov = typeof args.fov === 'number' ? args.fov : pose.fov ?? 45;
         const curr = ctx.getCameras();
         const base = createDefaultCamera(curr, pos, tgt, fov);
+        const allowDof = userRequestedDof(ctx.userPrompt);
+        const requestedDof = args.dofEnabled === true;
+        const dofBlockedNote =
+          requestedDof && !allowDof
+            ? 'Depth of field was kept OFF because the user did not ask for blur or depth of field.'
+            : undefined;
         const cam = sanitizeCameraPatch(base, {
           name: sanitizeText(args.name, 36),
-          dofEnabled: typeof args.dofEnabled === 'boolean' ? args.dofEnabled : undefined,
+          dofEnabled: requestedDof && allowDof ? true : false,
           dofFocus: typeof args.dofFocus === 'number' ? args.dofFocus : undefined,
           dofAperture: typeof args.dofAperture === 'number' ? args.dofAperture : undefined,
           dofMaxBlur: typeof args.dofMaxBlur === 'number' ? args.dofMaxBlur : undefined,
@@ -3330,7 +3411,13 @@ export async function executeAgentTool(
         if (args.setActive === true && ctx.setActiveCameraId) {
           ctx.setActiveCameraId(cam.id);
         }
-        return { ok: true, toolName: name, label, mutated: true, response: { camera: cam } };
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: { camera: cam, ...(dofBlockedNote ? { note: dofBlockedNote } : {}) },
+        };
       }
 
       case 'update_camera': {
@@ -3343,12 +3430,21 @@ export async function executeAgentTool(
         if (!existing) {
           return { ok: false, toolName: name, label, response: { error: `Camera "${ref ?? ''}" not found.` } };
         }
+        const allowDof = userRequestedDof(ctx.userPrompt);
+        const requestedDof = args.dofEnabled === true;
+        const dofBlockedNote =
+          requestedDof && !allowDof
+            ? 'Depth of field was kept OFF because the user did not ask for blur or depth of field.'
+            : undefined;
         const updated = sanitizeCameraPatch(existing, {
           name: sanitizeText(args.name, 36),
           position: isFiniteVec3(args.position) ? (args.position as Vec3Tuple) : undefined,
           target: isFiniteVec3(args.target) ? (args.target as Vec3Tuple) : undefined,
           fov: typeof args.fov === 'number' ? args.fov : undefined,
-          dofEnabled: typeof args.dofEnabled === 'boolean' ? args.dofEnabled : undefined,
+          dofEnabled:
+            typeof args.dofEnabled === 'boolean'
+              ? args.dofEnabled && allowDof
+              : undefined,
           dofFocus: typeof args.dofFocus === 'number' ? args.dofFocus : undefined,
           dofAperture: typeof args.dofAperture === 'number' ? args.dofAperture : undefined,
           dofMaxBlur: typeof args.dofMaxBlur === 'number' ? args.dofMaxBlur : undefined,
@@ -3358,7 +3454,13 @@ export async function executeAgentTool(
         if (ctx.getActiveCameraId?.() === existing.id && ctx.setActiveCameraId) {
           ctx.setActiveCameraId(existing.id);
         }
-        return { ok: true, toolName: name, label, mutated: true, response: { camera: updated } };
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: { camera: updated, ...(dofBlockedNote ? { note: dofBlockedNote } : {}) },
+        };
       }
 
       case 'remove_camera': {
@@ -3690,6 +3792,10 @@ export async function executeAgentTool(
             label,
             response: { error: 'parameters must contain at least one field to update.' },
           };
+        }
+
+        if (values.dofEnabled === true && !userRequestedDof(ctx.userPrompt)) {
+          values = { ...values, dofEnabled: false };
         }
 
         const writeRes = applyEntityParameters({

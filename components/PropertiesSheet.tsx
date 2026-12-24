@@ -67,6 +67,11 @@ import {
   TREE_SPECIES_LIST,
 } from '@/lib/nature-assets';
 import {
+  WATER_PRESETS,
+  clampWaterParams,
+  resolveWaterParams,
+} from '@/lib/water-shader';
+import {
   LIGHT_COLOR_PRESETS,
   LIGHT_TYPE_LABELS,
   MAX_SHADOW_LIGHTS,
@@ -1087,26 +1092,17 @@ export function CustomizeSheet({
             </button>
 
             {selectedCamera.dofEnabled && (
-              <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
-                <LiveSliderRow
-                  label="Focus Distance"
-                  value={selectedCamera.dofFocus}
-                  min={0.5}
-                  max={250}
-                  step={0.5}
-                  format={(v) => `${v.toFixed(1)} m`}
-                  onPreview={(v) =>
-                    (onPreviewCamera ?? onUpdateCamera)(selectedCamera.id, { dofFocus: v })
-                  }
-                  onCommit={() => onCommitCameraPreview?.()}
-                />
+              <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+                <p className="text-[11px] leading-snug text-slate-600">
+                  Autofocuses on the camera target. Stays off while editing.
+                </p>
                 <LiveSliderRow
                   label="Blur Strength"
-                  value={selectedCamera.dofMaxBlur}
-                  min={0.001}
-                  max={0.02}
-                  step={0.001}
-                  format={(v) => `${(v * 100).toFixed(1)}%`}
+                  value={Math.min(0.008, Math.max(0.0005, selectedCamera.dofMaxBlur))}
+                  min={0.0005}
+                  max={0.008}
+                  step={0.0005}
+                  format={(v) => `${Math.round((v / 0.008) * 100)}%`}
                   onPreview={(v) =>
                     (onPreviewCamera ?? onUpdateCamera)(selectedCamera.id, { dofMaxBlur: v })
                   }
@@ -2085,30 +2081,165 @@ export function CustomizeSheet({
                       }
                       onCommit={onCommitObjectPreview}
                     />
-                    {caps.isWater && (
-                      <>
-                        <LiveSliderRow
-                          label="Wave Size"
-                          value={primary.materialOverride?.textureScale ?? 1}
-                          min={0.2}
-                          max={5}
-                          step={0.1}
-                          format={(v) => `${v.toFixed(1)}×`}
-                          onPreview={(v) => onPreviewMaterialOverride({ textureScale: v })}
-                          onCommit={onCommitMaterialOverridePreview}
-                        />
-                        <LiveSliderRow
-                          label="Opacity"
-                          value={primary.materialOverride?.opacity ?? 0.92}
-                          min={0.2}
-                          max={1}
-                          step={0.02}
-                          format={(v) => `${Math.round(v * 100)}%`}
-                          onPreview={(v) => onPreviewMaterialOverride({ opacity: v })}
-                          onCommit={onCommitMaterialOverridePreview}
-                        />
-                      </>
-                    )}
+                    {caps.isWater && (() => {
+                      const wp = resolveWaterParams(primary);
+                      const updateWaterParam = (patch: Record<string, number>) => {
+                        onPreviewObjectPatch(primary.id, {
+                          waterParams: clampWaterParams({
+                            ...(primary.waterParams ?? {}),
+                            preset: 'custom',
+                            clarity: wp.clarity,
+                            waveHeight: wp.waveHeight,
+                            waveSize: wp.waveSize,
+                            waveSpeed: wp.waveSpeed,
+                            flowDirection: wp.flowDirection,
+                            reflection: wp.reflection,
+                            foam: wp.foam,
+                            ...patch,
+                          }),
+                        });
+                      };
+                      return (
+                        <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+                          <div className="space-y-1.5">
+                            <span className="text-xs font-semibold text-slate-700">
+                              Water Preset
+                            </span>
+                            <div className="flex flex-wrap gap-1.5">
+                              {WATER_PRESETS.map((preset) => {
+                                const active = wp.preset === preset.id;
+                                return (
+                                  <button
+                                    key={preset.id}
+                                    type="button"
+                                    disabled={isLocked}
+                                    onClick={() =>
+                                      onCommitObjectPatch(primary.id, {
+                                        color: preset.color,
+                                        materialOverride: {
+                                          ...(primary.materialOverride ?? {}),
+                                          opacity: preset.opacity,
+                                        },
+                                        waterParams: {
+                                          preset: preset.id,
+                                          clarity: preset.clarity,
+                                          waveHeight: preset.waveHeight,
+                                          waveSize: preset.waveSize,
+                                          waveSpeed: preset.waveSpeed,
+                                          flowDirection: preset.flowDirection,
+                                          reflection: preset.reflection,
+                                          foam: preset.foam,
+                                        },
+                                      })
+                                    }
+                                    className={`inline-flex ${isEmbedded ? 'h-8 px-2.5 text-[11px]' : 'min-h-[38px] px-3 text-xs'} items-center gap-1.5 rounded-lg border font-semibold transition-colors cursor-pointer disabled:opacity-45 ${
+                                      active
+                                        ? 'border-blue-600 bg-blue-50 text-blue-700'
+                                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    <span
+                                      className="h-2.5 w-2.5 rounded-full border border-black/15"
+                                      style={{ backgroundColor: preset.color }}
+                                    />
+                                    <span>{preset.label}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <LiveSliderRow
+                            label="Clarity"
+                            value={wp.clarity}
+                            min={0}
+                            max={1}
+                            step={0.02}
+                            disabled={isLocked}
+                            format={(v) => `${Math.round(v * 100)}%`}
+                            onPreview={(v) => updateWaterParam({ clarity: v })}
+                            onCommit={onCommitObjectPreview}
+                          />
+                          <LiveSliderRow
+                            label="Wave Height"
+                            value={wp.waveHeight}
+                            min={0}
+                            max={2}
+                            step={0.02}
+                            disabled={isLocked}
+                            format={(v) => `${Math.round(v * 100)}%`}
+                            onPreview={(v) => updateWaterParam({ waveHeight: v })}
+                            onCommit={onCommitObjectPreview}
+                          />
+                          <LiveSliderRow
+                            label="Wave Size"
+                            value={wp.waveSize}
+                            min={0.2}
+                            max={5}
+                            step={0.05}
+                            disabled={isLocked}
+                            format={(v) => `${v.toFixed(2)}×`}
+                            onPreview={(v) => updateWaterParam({ waveSize: v })}
+                            onCommit={onCommitObjectPreview}
+                          />
+                          <LiveSliderRow
+                            label="Wave Speed"
+                            value={wp.waveSpeed}
+                            min={0}
+                            max={3}
+                            step={0.05}
+                            disabled={isLocked}
+                            format={(v) => `${v.toFixed(2)}×`}
+                            onPreview={(v) => updateWaterParam({ waveSpeed: v })}
+                            onCommit={onCommitObjectPreview}
+                          />
+                          <LiveSliderRow
+                            label="Flow Direction"
+                            value={wp.flowDirection}
+                            min={0}
+                            max={360}
+                            step={5}
+                            disabled={isLocked}
+                            format={(v) => `${Math.round(v)}°`}
+                            onPreview={(v) => updateWaterParam({ flowDirection: v })}
+                            onCommit={onCommitObjectPreview}
+                          />
+                          <LiveSliderRow
+                            label="Reflection"
+                            value={wp.reflection}
+                            min={0}
+                            max={1.5}
+                            step={0.02}
+                            disabled={isLocked}
+                            format={(v) => `${Math.round(v * 100)}%`}
+                            onPreview={(v) => updateWaterParam({ reflection: v })}
+                            onCommit={onCommitObjectPreview}
+                          />
+                          <LiveSliderRow
+                            label="Foam"
+                            value={wp.foam}
+                            min={0}
+                            max={1.5}
+                            step={0.02}
+                            disabled={isLocked}
+                            format={(v) => `${Math.round(v * 100)}%`}
+                            onPreview={(v) => updateWaterParam({ foam: v })}
+                            onCommit={onCommitObjectPreview}
+                          />
+                          <LiveSliderRow
+                            label="Opacity"
+                            value={wp.opacity}
+                            min={0.2}
+                            max={1}
+                            step={0.02}
+                            disabled={isLocked}
+                            format={(v) => `${Math.round(v * 100)}%`}
+                            onPreview={(v) => onPreviewMaterialOverride({ opacity: v })}
+                            onCommit={onCommitMaterialOverridePreview}
+                          />
+                        </div>
+                      );
+                    })()}
                   </>
                 ) : caps.isPlane ? (
                   <>
