@@ -38,6 +38,9 @@ import {
   DEFAULT_TERRAIN_BRUSH,
   TerrainChunkManager,
   applyTerrainBrushStroke,
+  computeWaterCarveSignature,
+  extractBuildingFootprints,
+  extractWaterFootprints,
   sampleTerrainHeightAt,
 } from '@/lib/terrain';
 import { SceneAnimation } from '@/types/animation';
@@ -404,6 +407,7 @@ function getBuildSignature(
   quality: QualityLevel,
   groupModifiers?: GroupModifiersMap,
   customTexLoaded?: boolean,
+  terrainWaterSig?: string,
 ): string {
   if (isPrimitiveType(item.type)) {
     const matPreset: MaterialPresetId = item.material ?? 'matte';
@@ -442,7 +446,7 @@ function getBuildSignature(
     return `tree:${item.treeSpecies ?? 'oak'}:${item.treeSeed ?? 42}:${item.treeSize ?? 3.4}:${item.treeTrunkThickness ?? 1}:${item.treeBranchCount ?? 5}:${item.treeLeafSize ?? 1}:${item.treeLeafDensity ?? 1}:${item.treeBark ?? 'auto'}:${item.treeWind ?? 0.35}:${item.color.trim().toLowerCase()}:${quality}`;
   }
   if (item.type === 'nature') {
-    return `nature:${item.natureKind ?? 'grassTuft'}:${item.natureCount ?? 24}:${item.natureSpread ?? 3.0}:${item.natureSeed ?? 7}:${item.treeWind ?? 0.35}:${item.color.trim().toLowerCase()}:${quality}`;
+    return `nature:${item.natureKind ?? 'grassTuft'}:${item.natureCount ?? 24}:${item.natureSpread ?? 3.0}:${item.natureSeed ?? 7}:${item.treeWind ?? 0.35}:${item.color.trim().toLowerCase()}:${quality}:${terrainWaterSig ?? ''}`;
   }
   return `glb:${item.assetId ?? ''}:${item.autoGrounded ? 'g' : 'c'}`;
 }
@@ -1191,6 +1195,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       const objectMap = new Map<string, THREE.Object3D>();
       const signatureMap = new Map<string, string>();
       const loadingSignatureMap = new Map<string, string>();
+      let lastSyncedWaterCarveSig = '';
+      let lastSyncedScatterBlockSig = '';
       const raycaster = new THREE.Raycaster();
       const pointerNDC = new THREE.Vector2();
 
@@ -1404,7 +1410,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
           _tmpBox.getSize(_tmpSize);
           _tmpBox.getCenter(_tmpCenter);
-          const surfaceY = sampleTerrainHeightAt(activeTerrain, _tmpCenter.x, _tmpCenter.z);
+          const surfaceY = sampleTerrainHeightAt(
+            activeTerrain,
+            _tmpCenter.x,
+            _tmpCenter.z,
+            objectsRef.current,
+          );
 
           // Add contact shadows for objects close to flat ground or sculpted terrain surface
           const heightAbove = Math.max(0, _tmpBox.min.y - surfaceY);
@@ -1771,7 +1782,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             camera.position.x = THREE.MathUtils.clamp(camera.position.x, -WORLD_HALF + 3, WORLD_HALF - 3);
             camera.position.z = THREE.MathUtils.clamp(camera.position.z, -WORLD_HALF + 3, WORLD_HALF - 3);
 
-            const groundY = sampleTerrainHeightAt(terrainRef.current, camera.position.x, camera.position.z);
+            const groundY = sampleTerrainHeightAt(
+              terrainRef.current,
+              camera.position.x,
+              camera.position.z,
+              objectsRef.current,
+            );
             if (navModeNow === 'walk') {
               const targetEyeY = Math.max(WORLD_MIN_Y + 2, groundY + 1.75);
               if (Math.abs(camera.position.y - targetEyeY) > 0.02) {
@@ -1812,7 +1828,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             orbitControls.update();
           }
           if (terrainRef.current?.enabled) {
-            terrainManager.updateLodAndScatter(terrainRef.current, activeQuality, camera.position);
+            terrainManager.updateLodAndScatter(
+              terrainRef.current,
+              activeQuality,
+              camera.position,
+              objectsRef.current,
+            );
           }
           if (selectionBox.visible) {
             updateSelectionBounds();
@@ -1882,7 +1903,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           } else if (item.type === 'tree') {
             built = await buildRealisticTreeGroup(item, activeQuality);
           } else if (item.type === 'nature') {
-            built = buildNatureClusterGroup(item, activeQuality);
+            built = buildNatureClusterGroup(item, activeQuality, {
+              terrain: terrainRef.current,
+              waterBodies: extractWaterFootprints(objectsRef.current),
+              blockers: extractBuildingFootprints(objectsRef.current),
+            });
           }
 
           if (disposed || !built) return;
@@ -2471,6 +2496,20 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           appliedOffsets.clear();
         }
 
+        const activeTerrainForNature = terrainRef.current;
+        const natureContextSig = (() => {
+          if (!list.some((o) => o.type === 'nature')) return '';
+          const tPart = activeTerrainForNature?.enabled
+            ? `${activeTerrainForNature.preset}:${activeTerrainForNature.seed}:${activeTerrainForNature.heightsB64?.length ?? 0}:${activeTerrainForNature.heightsB64?.slice(0, 16) ?? ''}`
+            : 'noterr';
+          const wPart = computeWaterCarveSignature(extractWaterFootprints(list));
+          const bPart = extractBuildingFootprints(list)
+            .slice(0, 16)
+            .map((b) => `${Math.round(b.x * 2)}_${Math.round(b.z * 2)}_${Math.round(b.halfW * 2)}`)
+            .join(',');
+          return `${tPart}|${wPart}|${bPart}`;
+        })();
+
         for (const item of list) {
           aliveIds.add(item.id);
           const isWaterItem = item.type === 'water' || item.material === 'water';
@@ -2488,6 +2527,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             activeQuality,
             gMods,
             customTexId ? matLib.hasCustomTexture(customTexId) : false,
+            item.type === 'nature' ? natureContextSig : undefined,
           );
           const existing = objectMap.get(item.id);
           const currentSig = signatureMap.get(item.id);
@@ -2594,6 +2634,24 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           }
           updateContactShadows();
           fitShadowCameraNow();
+        }
+
+        if (terrainRef.current?.enabled) {
+          const nextWaterSig = computeWaterCarveSignature(extractWaterFootprints(list));
+          const nextScatterBlockSig = extractBuildingFootprints(list)
+            .slice(0, 20)
+            .map((b) => `${Math.round(b.x)}_${Math.round(b.z)}_${Math.round(b.halfW)}_${Math.round(b.halfD)}`)
+            .join(';');
+          if (nextWaterSig !== lastSyncedWaterCarveSig) {
+            lastSyncedWaterCarveSig = nextWaterSig;
+            lastSyncedScatterBlockSig = nextScatterBlockSig;
+            terrainManager.update(terrainRef.current, activeQuality, camera.position, undefined, list);
+            updateContactShadows();
+            fitShadowCameraNow();
+          } else if (nextScatterBlockSig !== lastSyncedScatterBlockSig) {
+            lastSyncedScatterBlockSig = nextScatterBlockSig;
+            terrainManager.updateLodAndScatter(terrainRef.current, activeQuality, camera.position, list);
+          }
         }
 
         syncSelection();
@@ -2772,50 +2830,52 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             markerColor = '#a78bfa';
           }
 
-          // Clean clickable marker sphere + direction ray
+          // Clean clickable marker sphere; show ring & direction lines ONLY when selected
           const isSel = l.id === selId;
           const markerGroup = new THREE.Group();
           markerGroup.position.set(l.position[0], l.position[1], l.position[2]);
           const sphere = new THREE.Mesh(
-            new THREE.SphereGeometry(isSel ? 0.24 : 0.17, 12, 10),
+            new THREE.SphereGeometry(isSel ? 0.24 : 0.14, 12, 10),
             new THREE.MeshBasicMaterial({
               color: isSel ? '#2563eb' : l.color || markerColor,
               depthTest: false,
               transparent: true,
-              opacity: isSel ? 0.95 : 0.8,
+              opacity: isSel ? 0.95 : 0.65,
             }),
           );
           sphere.renderOrder = 950;
           sphere.userData.lightId = l.id;
           markerGroup.add(sphere);
 
-          const ring = new THREE.Mesh(
-            new THREE.TorusGeometry(isSel ? 0.34 : 0.24, 0.025, 8, 20),
-            new THREE.MeshBasicMaterial({
-              color: isSel ? '#2563eb' : markerColor,
-              depthTest: false,
-              transparent: true,
-              opacity: isSel ? 0.95 : 0.55,
-            }),
-          );
-          ring.renderOrder = 950;
-          ring.userData.lightId = l.id;
-          markerGroup.add(ring);
-
-          if (l.type === 'sun' || l.type === 'spot' || l.type === 'area') {
-            const rayGeo = new THREE.BufferGeometry().setFromPoints([
-              new THREE.Vector3(l.position[0], l.position[1], l.position[2]),
-              new THREE.Vector3(l.target[0], l.target[1], l.target[2]),
-            ]);
-            const rayLine = new THREE.Line(
-              rayGeo,
-              new THREE.LineBasicMaterial({
-                color: isSel ? '#2563eb' : markerColor,
+          if (isSel) {
+            const ring = new THREE.Mesh(
+              new THREE.TorusGeometry(0.34, 0.025, 8, 20),
+              new THREE.MeshBasicMaterial({
+                color: '#2563eb',
+                depthTest: false,
                 transparent: true,
-                opacity: isSel ? 0.75 : 0.3,
+                opacity: 0.95,
               }),
             );
-            lightHelpersGroup.add(rayLine);
+            ring.renderOrder = 950;
+            ring.userData.lightId = l.id;
+            markerGroup.add(ring);
+
+            if (l.type === 'sun' || l.type === 'spot' || l.type === 'area') {
+              const rayGeo = new THREE.BufferGeometry().setFromPoints([
+                new THREE.Vector3(l.position[0], l.position[1], l.position[2]),
+                new THREE.Vector3(l.target[0], l.target[1], l.target[2]),
+              ]);
+              const rayLine = new THREE.Line(
+                rayGeo,
+                new THREE.LineBasicMaterial({
+                  color: '#2563eb',
+                  transparent: true,
+                  opacity: 0.8,
+                }),
+              );
+              lightHelpersGroup.add(rayLine);
+            }
           }
 
           lightHelpersGroup.add(markerGroup);
@@ -2830,7 +2890,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const activeId = activeCameraIdRef.current;
         const selId = selectedCameraIdRef.current;
 
-        // Draw minimal wireframe frustum markers for non-active saved cameras
+        // Show compact clickable camera markers; show wireframe frustum lines ONLY when selected
         for (const camItem of list) {
           if (camItem.id === activeId) continue;
           const isSel = camItem.id === selId;
@@ -2839,28 +2899,44 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           holder.lookAt(camItem.target[0], camItem.target[1], camItem.target[2]);
 
           const body = new THREE.Mesh(
-            new THREE.BoxGeometry(0.32, 0.24, 0.42),
+            new THREE.BoxGeometry(isSel ? 0.34 : 0.26, isSel ? 0.25 : 0.2, isSel ? 0.44 : 0.34),
             new THREE.MeshBasicMaterial({
               color: isSel ? '#2563eb' : '#0f172a',
               transparent: true,
-              opacity: isSel ? 0.9 : 0.72,
+              opacity: isSel ? 0.92 : 0.65,
             }),
           );
           body.userData.cameraId = camItem.id;
           holder.add(body);
 
-          const lens = new THREE.Mesh(
-            new THREE.ConeGeometry(0.24, 0.42, 4),
-            new THREE.MeshBasicMaterial({
-              color: isSel ? '#2563eb' : '#475569',
-              wireframe: true,
-            }),
-          );
-          lens.rotation.x = -Math.PI / 2;
-          lens.rotation.y = Math.PI / 4;
-          lens.position.z = 0.36;
-          lens.userData.cameraId = camItem.id;
-          holder.add(lens);
+          if (isSel) {
+            const lens = new THREE.Mesh(
+              new THREE.ConeGeometry(0.24, 0.42, 4),
+              new THREE.MeshBasicMaterial({
+                color: '#2563eb',
+                wireframe: true,
+              }),
+            );
+            lens.rotation.x = -Math.PI / 2;
+            lens.rotation.y = Math.PI / 4;
+            lens.position.z = 0.36;
+            lens.userData.cameraId = camItem.id;
+            holder.add(lens);
+
+            const aimGeo = new THREE.BufferGeometry().setFromPoints([
+              new THREE.Vector3(camItem.position[0], camItem.position[1], camItem.position[2]),
+              new THREE.Vector3(camItem.target[0], camItem.target[1], camItem.target[2]),
+            ]);
+            const aimLine = new THREE.Line(
+              aimGeo,
+              new THREE.LineBasicMaterial({
+                color: '#2563eb',
+                transparent: true,
+                opacity: 0.72,
+              }),
+            );
+            cameraHelpersGroup.add(aimLine);
+          }
 
           cameraHelpersGroup.add(holder);
         }
@@ -3181,9 +3257,18 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const t = terrainRef.current;
         const enabled = Boolean(t?.enabled);
         groundMesh.visible = !enabled;
-        terrainManager.update(t, activeQuality, camera.position);
+        const list = objectsRef.current;
+        lastSyncedWaterCarveSig = computeWaterCarveSignature(extractWaterFootprints(list));
+        lastSyncedScatterBlockSig = extractBuildingFootprints(list)
+          .slice(0, 20)
+          .map((b) => `${Math.round(b.x)}_${Math.round(b.z)}_${Math.round(b.halfW)}_${Math.round(b.halfD)}`)
+          .join(';');
+        terrainManager.update(t, activeQuality, camera.position, undefined, list);
         if (!enabled || !terrainBrushRef.current?.active) {
           brushCursorGroup.visible = false;
+        }
+        if (list.some((o) => o.type === 'nature')) {
+          syncObjects();
         }
         updateContactShadows();
         fitShadowCameraNow();
@@ -3201,7 +3286,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             }
             if (nextMode === 'walk') {
               navPitch = THREE.MathUtils.clamp(navPitch, -0.75, 0.75);
-              const gy = sampleTerrainHeightAt(terrainRef.current, camera.position.x, camera.position.z);
+              const gy = sampleTerrainHeightAt(
+                terrainRef.current,
+                camera.position.x,
+                camera.position.z,
+                objectsRef.current,
+              );
               camera.position.y = Math.max(WORLD_MIN_Y + 2, gy + 1.75);
             }
             orbitControls.enabled = false;
@@ -3212,7 +3302,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             orbitControls.target.copy(camera.position).addScaledVector(_navForward, 10);
             camera.updateMatrixWorld(true);
             if (terrainRef.current?.enabled) {
-              terrainManager.updateLodAndScatter(terrainRef.current, activeQuality, camera.position);
+              terrainManager.updateLodAndScatter(
+                terrainRef.current,
+                activeQuality,
+                camera.position,
+                objectsRef.current,
+              );
             }
             fitShadowCameraNow();
           } else if (nextMode === 'orbit') {
@@ -3257,7 +3352,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
 
         if (_tmpUnion.isEmpty()) {
-          const gy = sampleTerrainHeightAt(terrainRef.current, 0, 0);
+          const gy = sampleTerrainHeightAt(terrainRef.current, 0, 0, objectsRef.current);
           _tmpCenter.set(0, gy + 0.8, 0);
           _tmpSize.set(4, 3, 4);
         } else {
@@ -3275,7 +3370,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           dir.normalize();
         }
         const destPos = _tmpCenter.clone().addScaledVector(dir, fitDist);
-        const groundAtDest = sampleTerrainHeightAt(terrainRef.current, destPos.x, destPos.z);
+        const groundAtDest = sampleTerrainHeightAt(
+          terrainRef.current,
+          destPos.x,
+          destPos.z,
+          objectsRef.current,
+        );
         destPos.y = Math.max(destPos.y, groundAtDest + 1.2);
 
         resettingCamera = false;
@@ -3293,11 +3393,17 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           const prevGizmoVis = transformHelper.visible;
           const prevGridVis = gridHelper.visible;
           const prevOriginVis = originGroup.visible;
+          const prevLightHelpers = lightHelpersGroup.visible;
+          const prevCamHelpers = cameraHelpersGroup.visible;
+          const prevEditOverlay = editOverlayGroup.visible;
           const prevBrushVis = brushCursorGroup.visible;
           selectionBox.visible = false;
           transformHelper.visible = false;
           gridHelper.visible = false;
           originGroup.visible = false;
+          lightHelpersGroup.visible = false;
+          cameraHelpersGroup.visible = false;
+          editOverlayGroup.visible = false;
           brushCursorGroup.visible = false;
 
           renderActiveFrame();
@@ -3307,6 +3413,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           transformHelper.visible = prevGizmoVis;
           gridHelper.visible = prevGridVis;
           originGroup.visible = prevOriginVis;
+          lightHelpersGroup.visible = prevLightHelpers;
+          cameraHelpersGroup.visible = prevCamHelpers;
+          editOverlayGroup.visible = prevEditOverlay;
           brushCursorGroup.visible = prevBrushVis;
           requestRender();
           return dataUrl;
@@ -3474,7 +3583,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             exportRoot.add(repClone);
           }
           // Include sculpted open-world terrain mesh when enabled
-          const terrainClone = terrainManager.createExportClone(terrainRef.current);
+          const terrainClone = terrainManager.createExportClone(terrainRef.current, objectsRef.current);
           if (terrainClone) {
             exportRoot.add(terrainClone);
           }
@@ -3754,9 +3863,17 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           const prevGizmoVis = transformHelper.visible;
           const prevGridVis = gridHelper.visible;
           const prevOriginVis = originGroup.visible;
+          const prevLightHelpers = lightHelpersGroup.visible;
+          const prevCamHelpers = cameraHelpersGroup.visible;
+          const prevEditOverlay = editOverlayGroup.visible;
+          const prevBrushVis = brushCursorGroup.visible;
 
           selectionBox.visible = false;
           transformHelper.visible = false;
+          lightHelpersGroup.visible = false;
+          cameraHelpersGroup.visible = false;
+          editOverlayGroup.visible = false;
+          brushCursorGroup.visible = false;
           const showGridInShot = shouldShowGrid();
           gridHelper.visible = showGridInShot;
           originGroup.visible = showGridInShot;
@@ -3801,6 +3918,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           transformHelper.visible = prevGizmoVis;
           gridHelper.visible = prevGridVis;
           originGroup.visible = prevOriginVis;
+          lightHelpersGroup.visible = prevLightHelpers;
+          cameraHelpersGroup.visible = prevCamHelpers;
+          editOverlayGroup.visible = prevEditOverlay;
+          brushCursorGroup.visible = prevBrushVis;
           renderer.setPixelRatio(prevPR);
           renderer.setSize(curSize.x || 1, curSize.y || 1, false);
           camera.aspect = prevAspect;
@@ -4110,10 +4231,21 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
         terrainLatestWorking = strokeRes.terrain;
         terrainRef.current = strokeRes.terrain;
-        terrainManager.update(strokeRes.terrain, activeQuality, camera.position, strokeRes.dirtyChunkCoords);
+        terrainManager.update(
+          strokeRes.terrain,
+          activeQuality,
+          camera.position,
+          strokeRes.dirtyChunkCoords,
+          objectsRef.current,
+        );
         onTerrainPreviewRef.current?.(strokeRes.terrain);
 
-        const yAtPt = sampleTerrainHeightAt(strokeRes.terrain, pt.x, pt.z);
+        const yAtPt = sampleTerrainHeightAt(
+          strokeRes.terrain,
+          pt.x,
+          pt.z,
+          objectsRef.current,
+        );
         brushCursorGroup.visible = true;
         brushCursorGroup.position.set(pt.x, yAtPt + 0.14, pt.z);
         brushRingMesh.scale.setScalar(brush.size);

@@ -213,25 +213,8 @@ const WATER_VERTEX_SHADER = /* glsl */ `
 
   void main() {
     vUv = uv;
-    vec3 pos = position;
-    vec4 worldPos = modelMatrix * vec4(pos, 1.0);
-
-    // Subtle vertex ripples on Medium/High GPU (skipped on weak phones in light mode)
-    if (uLightMode < 0.5) {
-      vec2 wDir = worldPos.xz * (0.35 * uRippleScale);
-      float c = cos(uFlowAngle);
-      float s = sin(uFlowAngle);
-      vec2 p = vec2(c * wDir.x - s * wDir.y, s * wDir.x + c * wDir.y);
-      float wave =
-        sin(p.x * 1.6 + uTime * 1.25) * 0.014 +
-        cos(p.y * 2.1 - uTime * 0.95) * 0.011 +
-        sin((p.x + p.y) * 1.15 + uTime * 1.5) * 0.008;
-      // Keep outer borders calm so river/moat/pool seams stay tight against banks
-      vec2 edgeD = min(uv, 1.0 - uv);
-      float edgeMask = smoothstep(0.0, 0.08, min(edgeD.x, edgeD.y));
-      worldPos.y += wave * edgeMask;
-    }
-
+    // Keep water surface strictly level at all times so shorelines stay calm and never clip banks
+    vec4 worldPos = modelMatrix * vec4(position, 1.0);
     vec4 mvPosition = viewMatrix * worldPos;
     vWorldPos = worldPos.xyz;
     vViewZ = -mvPosition.z;
@@ -284,11 +267,9 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
 
   vec3 sampleAnalyticSky(vec3 reflDir) {
     float up = clamp(reflDir.y, 0.0, 1.0);
-    // Bright horizon band fading smoothly into deep zenith
     float grad = pow(up, 0.55);
     vec3 sky = mix(uSkyHorizon, uSkyZenith, grad);
 
-    // Subtle soft atmospheric cloud streaks so reflections read clearly as sky
     if (uLightMode < 0.5 && up > 0.04) {
       vec2 cloudUv = reflDir.xz / (up + 0.28);
       float c1 = sin(cloudUv.x * 1.15 + uTime * 0.025) * cos(cloudUv.y * 0.9 - uTime * 0.018);
@@ -313,9 +294,9 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
 
     vec2 wp = flowRot * vWorldPos.xz;
 
-    // Two distinct normal maps scrolling in diverging directions & scales (zero tiling pattern)
-    vec2 uvA = wp * (0.14 * uRippleScale) + vec2(uTime * 0.042, uTime * 0.024);
-    vec2 uvB = (mat2(0.84, -0.54, 0.54, 0.84) * wp) * (0.23 * uRippleScale) + vec2(-uTime * 0.056, uTime * 0.038);
+    // Gentle dual scrolling normal maps for realistic calm ripples without tiling
+    vec2 uvA = wp * (0.12 * uRippleScale) + vec2(uTime * 0.028, uTime * 0.016);
+    vec2 uvB = (mat2(0.84, -0.54, 0.54, 0.84) * wp) * (0.20 * uRippleScale) + vec2(-uTime * 0.036, uTime * 0.025);
 
     vec4 sA = texture2D(uNormalMapA, uvA);
     vec4 sB = texture2D(uNormalMapB, uvB);
@@ -323,7 +304,7 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
     vec3 nA = sA.xyz * 2.0 - 1.0;
     vec3 nB = sB.xyz * 2.0 - 1.0;
 
-    float normalStrength = uLightMode > 0.5 ? 0.52 : 0.72;
+    float normalStrength = uLightMode > 0.5 ? 0.34 : 0.46;
     vec3 blendedN = vec3(
       (nA.x + nB.x) * normalStrength,
       (nA.y + nB.y) * normalStrength,
@@ -332,119 +313,106 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
 
     float foamWave = (sA.a + sB.a) * 0.5;
 
-    // On Medium/High add a faint macro non-harmonic normal layer so 200×200 oceans never visibly tile
     if (uLightMode < 0.5) {
-      vec2 uvC = (mat2(0.60, 0.80, -0.80, 0.60) * wp) * (0.047 * uRippleScale) + vec2(uTime * 0.015, -uTime * 0.011);
+      vec2 uvC = (mat2(0.60, 0.80, -0.80, 0.60) * wp) * (0.044 * uRippleScale) + vec2(uTime * 0.011, -uTime * 0.008);
       vec4 sC = texture2D(uNormalMapA, uvC);
       vec3 nC = sC.xyz * 2.0 - 1.0;
-      blendedN.xy += nC.xy * 0.28;
+      blendedN.xy += nC.xy * 0.18;
       foamWave = foamWave * 0.72 + sC.a * 0.28;
     }
 
-    // Distance fade on high-frequency ripples avoids shimmer on the far horizon
     vec3 toCam = cameraPosition - vWorldPos;
     float distToCam = length(toCam);
     vec3 V = toCam / max(distToCam, 0.0001);
     float rippleFade = 1.0 - smoothstep(28.0, 150.0, distToCam);
-    blendedN.xy *= mix(0.28, 1.0, rippleFade);
+    blendedN.xy *= mix(0.24, 1.0, rippleFade);
 
-    // Map tangent-space normal onto Y-up water surface
-    vec3 N = normalize(vec3(blendedN.x, max(0.35, blendedN.z), blendedN.y));
+    vec3 N = normalize(vec3(blendedN.x, max(0.55, blendedN.z), blendedN.y));
     float NdotV = max(dot(N, V), 0.0);
 
-    // Schlick Fresnel (realistic low grazing reflectivity -> bright sky mirror at shallow angle)
+    // Schlick Fresnel sky reflection
     float fresnel = 0.028 + (1.0 - 0.028) * pow(1.0 - NdotV, 4.0);
-    fresnel = clamp(fresnel * 1.15, 0.03, 0.94);
+    fresnel = clamp(fresnel * 1.12, 0.03, 0.92);
 
-    // Depth color absorption (real depth texture on Medium/High + fallback shoreline tint on Low)
     vec2 edgeD = min(vUv, 1.0 - vUv);
     float uvEdgeMin = min(edgeD.x, edgeD.y);
 
+    // Soft organic radial mask fallback for edges when depth buffer is unavailable
+    vec2 centeredUv = (vUv - 0.5) * 2.0;
+    float radialMask = 1.0 - smoothstep(0.84, 1.02, length(centeredUv));
+
     float waterDepth = 1.4;
+    float shoreSoftMask = 1.0;
     if (uUseDepthTex > 0.5 && uLightMode < 0.5) {
       vec2 screenUv = gl_FragCoord.xy / max(uResolution, vec2(1.0));
       float sceneRawDepth = texture2D(uDepthTex, screenUv).r;
       float sceneZ = linearizeDepth(sceneRawDepth, uCameraNear, uCameraFar);
-      // Guard against far sky/empty depth behind water
       float rawThickness = max(0.0, sceneZ - vViewZ);
       waterDepth = sceneRawDepth > 0.9999 ? 2.6 : rawThickness;
+      // Feather softly at zero-depth bank contact so shores never look hard or boxy
+      shoreSoftMask = sceneRawDepth > 0.9999
+        ? smoothstep(0.0, 0.04, uvEdgeMin)
+        : smoothstep(0.0, 0.16, waterDepth) * smoothstep(0.0, 0.02, uvEdgeMin);
     } else {
-      // Lightweight fallback bathymetry for weak phones / Low quality / software WebGL
-      float edgeShallow = smoothstep(0.0, 0.14, uvEdgeMin);
-      float bedNoise = 0.55 + 0.45 * sin(wp.x * 0.28 + wp.y * 0.19) * cos(wp.y * 0.24 - wp.x * 0.13);
-      waterDepth = mix(0.06, 2.2, edgeShallow * bedNoise);
+      float edgeShallow = smoothstep(0.0, 0.18, uvEdgeMin);
+      float bedNoise = 0.58 + 0.42 * sin(wp.x * 0.28 + wp.y * 0.19) * cos(wp.y * 0.24 - wp.x * 0.13);
+      waterDepth = mix(0.04, 2.2, edgeShallow * bedNoise);
+      shoreSoftMask = smoothstep(0.0, 0.075, uvEdgeMin) * mix(0.65, 1.0, radialMask);
     }
 
-    // Beer-Lambert shallow turquoise -> rich deep water absorption
-    float depthFactor = 1.0 - exp(-waterDepth * 0.92);
+    // Smooth Beer-Lambert shallow-to-deep color gradient
+    float depthFactor = 1.0 - exp(-waterDepth * 0.85);
     vec3 waterBodyColor = mix(uShallowColor, uDeepColor, clamp(depthFactor, 0.0, 1.0));
 
-    // Subtle sunlit underwater caustic shimmer in shallow areas (Medium/High only)
+    // Gentle sunlit underwater caustics in shallow clearings
     if (uLightMode < 0.5) {
-      float shallowMask = 1.0 - smoothstep(0.05, 1.85, waterDepth);
-      float causticA = abs(sin((wp.x * 1.1 + nA.x * 1.4 + uTime * 0.55)));
-      float causticB = abs(cos((wp.y * 1.2 + nB.y * 1.4 - uTime * 0.48)));
+      float shallowMask = (1.0 - smoothstep(0.06, 1.7, waterDepth)) * smoothstep(0.03, 0.22, waterDepth);
+      float causticA = abs(sin((wp.x * 1.05 + nA.x * 1.1 + uTime * 0.45)));
+      float causticB = abs(cos((wp.y * 1.12 + nB.y * 1.1 - uTime * 0.38)));
       float caustic = pow(1.0 - min(causticA, causticB), 3.0);
-      waterBodyColor += uSunColor * caustic * shallowMask * 0.085 * min(uSunIntensity, 1.4);
+      waterBodyColor += uSunColor * caustic * shallowMask * 0.075 * min(uSunIntensity, 1.4);
     }
 
-    // Sky reflection (blends analytic environment sky with loaded HDRI when present)
     vec3 R = reflect(-V, N);
     R.y = max(R.y, 0.02);
     vec3 skyRefl = sampleAnalyticSky(R);
     if (uUseEnvMap > 0.5) {
       vec3 hdriRefl = sampleEquirectEnv(R);
-      // Blend gently so tone matches our active horizon and never turns black
       skyRefl = mix(skyRefl, hdriRefl, 0.65);
     }
 
-    // Combine subsurface water color with Fresnel sky reflection
     vec3 color = mix(waterBodyColor, skyRefl, fresnel);
 
-    // Crisp sun specular sparkle + soft sun sheen
     vec3 L = normalize(uSunDir);
     vec3 H = normalize(L + V);
     float NdotH = max(dot(N, H), 0.0);
-    float specSharp = pow(NdotH, uLightMode > 0.5 ? 96.0 : 220.0);
-    float specBroad = pow(NdotH, 24.0);
+    float specSharp = pow(NdotH, uLightMode > 0.5 ? 96.0 : 210.0);
+    float specBroad = pow(NdotH, 22.0);
     float sunAmt = max(0.0, uSunIntensity);
-    color += uSunColor * (specSharp * 1.35 + specBroad * 0.14) * sunAmt;
+    color += uSunColor * (specSharp * 1.15 + specBroad * 0.12) * sunAmt;
 
-    // Animated shoreline contact foam (depth-based against submerged objects + soft perimeter lap)
+    // Natural gentle shoreline foam strictly along shallow water-terrain contact (never harsh square borders)
     float foamContact = 0.0;
     if (uUseDepthTex > 0.5 && uLightMode < 0.5) {
-      float foamBand = 1.0 - smoothstep(0.0, 0.55, waterDepth);
-      float rippleLapping = sin(waterDepth * 16.0 - uTime * 2.1 + foamWave * 5.0) * 0.5 + 0.5;
-      float innerLine = 1.0 - smoothstep(0.0, 0.16, waterDepth);
-      foamContact = max(
-        innerLine * smoothstep(0.28, 0.72, foamWave + 0.2),
-        foamBand * rippleLapping * smoothstep(0.38, 0.78, foamWave) * 0.82
-      );
+      float foamBand = (1.0 - smoothstep(0.04, 0.42, waterDepth)) * smoothstep(0.015, 0.1, waterDepth);
+      float rippleLapping = sin(waterDepth * 14.0 - uTime * 1.7 + foamWave * 4.5) * 0.5 + 0.5;
+      foamContact = foamBand * rippleLapping * smoothstep(0.36, 0.78, foamWave) * 0.62;
+    } else {
+      float edgeBand = (1.0 - smoothstep(0.02, 0.09, uvEdgeMin)) * smoothstep(0.005, 0.035, uvEdgeMin);
+      float edgeLap = sin(uvEdgeMin * 95.0 - uTime * 1.7 + foamWave * 4.0) * 0.5 + 0.5;
+      foamContact = edgeBand * mix(0.35, 1.0, edgeLap) * smoothstep(0.35, 0.78, foamWave + 0.2) * 0.48;
     }
 
-    // Soft perimeter shoreline foam so standalone rivers/moats/pools always show lapping edge foam
-    float edgeBand = 1.0 - smoothstep(0.0, 0.055, uvEdgeMin);
-    float edgeLap = sin(uvEdgeMin * 110.0 - uTime * 2.2 + foamWave * 4.5) * 0.5 + 0.5;
-    float perimeterFoam = edgeBand * mix(0.45, 1.0, edgeLap) * smoothstep(0.28, 0.74, foamWave + 0.25) * 0.78;
-
-    float foam = clamp(max(foamContact, perimeterFoam), 0.0, 1.0);
-
-    // Subtle crest foam on choppy ripples (Medium/High only)
-    if (uLightMode < 0.5) {
-      float crest = smoothstep(0.76, 0.94, foamWave) * rippleFade * 0.22;
-      foam = clamp(foam + crest, 0.0, 1.0);
-    }
-
+    float foam = clamp(foamContact, 0.0, 1.0);
     vec3 foamColor = mix(vec3(0.86, 0.93, 0.98), vec3(1.0, 0.98, 0.95), clamp(sunAmt * 0.45, 0.0, 0.7));
-    color = mix(color, foamColor * mix(0.45, 1.05, min(sunAmt * 0.6 + 0.35, 1.0)), foam * 0.88);
+    color = mix(color, foamColor * mix(0.45, 1.02, min(sunAmt * 0.6 + 0.35, 1.0)), foam * 0.72);
 
-    // Physical opacity: translucent in very shallow water, fuller in deep water & Fresnel grazing angles
     float depthAlpha = uUseDepthTex > 0.5 && uLightMode < 0.5
-      ? mix(0.36, 0.94, clamp(1.0 - exp(-waterDepth * 1.9), 0.0, 1.0))
-      : mix(0.68, 0.92, smoothstep(0.0, 0.08, uvEdgeMin));
-    float alpha = clamp(max(max(depthAlpha, fresnel * 0.95), foam * 0.92) * uBaseOpacity, 0.08, 0.98);
+      ? mix(0.24, 0.92, clamp(1.0 - exp(-waterDepth * 1.65), 0.0, 1.0))
+      : mix(0.42, 0.90, smoothstep(0.0, 0.12, uvEdgeMin));
+    float alpha = clamp(max(max(depthAlpha, fresnel * 0.9), foam * 0.75) * shoreSoftMask * uBaseOpacity, 0.0, 0.96);
+    if (alpha < 0.005) discard;
 
-    // Smooth distance fog matching the active environment horizon (zero hard square edge)
     float fogFactor = smoothstep(uFogNear, uFogFar, vViewZ);
     color = mix(color, uFogColor, clamp(fogFactor, 0.0, 1.0));
 

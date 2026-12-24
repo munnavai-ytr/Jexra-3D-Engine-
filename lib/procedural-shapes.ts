@@ -234,8 +234,8 @@ export function createProceduralGeometry(
       return geo;
     }
     case 'water': {
-      // Sharp-cornered flat water surface lying in XZ plane (+Y normal); subdivided on Med/High for gentle vertex waves
-      const segs = quality === 'low' ? 1 : quality === 'medium' ? 24 : 40;
+      // Flat horizontal level water surface lying in XZ plane (+Y normal); per-pixel ripples run in fragment shader
+      const segs = quality === 'low' ? 1 : 8;
       const geo = new THREE.PlaneGeometry(1, 1, segs, segs);
       geo.rotateX(-Math.PI / 2);
       return geo;

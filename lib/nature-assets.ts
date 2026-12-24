@@ -3,10 +3,25 @@ import type {
   NatureClusterKind,
   QualityLevel,
   SceneObject,
+  SceneTerrain,
   TreeBarkId,
   TreeSpeciesId,
 } from '@/types/scene';
 import { tagObjectSubtree } from '@/lib/custom-objects';
+import {
+  BuildingFootprint,
+  isPointBlockedByBuilding,
+  isPointInWater,
+  sampleTerrainHeightAt,
+  sampleTerrainNormalAt,
+  WaterFootprint,
+} from '@/lib/terrain';
+
+export interface NaturePlacementContext {
+  terrain?: SceneTerrain;
+  waterBodies?: readonly WaterFootprint[];
+  blockers?: readonly BuildingFootprint[];
+}
 
 export interface TreeSpeciesMeta {
   id: TreeSpeciesId;
@@ -152,18 +167,18 @@ function configureTreeOptions(
   opts.bark.type = barkMeta.ezType;
   opts.bark.textured = true;
 
-  // Keep consistent topology (same levels & children!) at all camera distances
-  opts.branch.levels = Math.min(opts.branch.levels, 2);
+  // Keep full 3 branch/twig levels at BOTH LOD 0 & LOD 1 so outer crowns stay full green near and far
+  opts.branch.levels = Math.min(opts.branch.levels, 3);
 
   const baseSegs = quality === 'high' ? 7 : quality === 'low' ? 5 : 6;
-  const seg = Math.max(4, baseSegs - radialReduction);
+  const seg = Math.max(3, baseSegs - radialReduction);
   opts.branch.segments[0] = seg;
-  opts.branch.segments[1] = Math.max(4, seg - 1);
+  opts.branch.segments[1] = Math.max(3, seg - 1);
   opts.branch.segments[2] = 3;
   opts.branch.segments[3] = 3;
 
-  const baseSecs = quality === 'high' ? 7 : quality === 'low' ? 5 : 6;
-  const sec = Math.max(4, baseSecs - radialReduction);
+  const baseSecs = quality === 'high' ? 6 : quality === 'low' ? 4 : 5;
+  const sec = Math.max(3, baseSecs - radialReduction);
   opts.branch.sections[0] = sec;
   opts.branch.sections[1] = Math.max(3, sec - 1);
   opts.branch.sections[2] = 3;
@@ -171,29 +186,33 @@ function configureTreeOptions(
 
   // Branch count drives main limb count proportionally across preset
   opts.branch.children[0] = branchCount;
-  opts.branch.children[1] = Math.max(2, Math.round(branchCount * 0.72));
-  opts.branch.children[2] = Math.max(1, Math.round(branchCount * 0.45));
+  opts.branch.children[1] = Math.max(3, Math.round(branchCount * 0.78));
+  opts.branch.children[2] = Math.max(2, Math.round(branchCount * 0.55));
 
   // Trunk & branch thickness multiplier
   opts.branch.radius[0] *= trunkThickness;
   opts.branch.radius[1] *= Math.max(0.55, 0.35 + trunkThickness * 0.65);
   opts.branch.radius[2] *= Math.max(0.6, 0.45 + trunkThickness * 0.55);
 
-  // Leaf density & leaf card size tuned identically across all LOD distances
-  const qualityLeafBase = quality === 'high' ? 0.85 : quality === 'low' ? 0.62 : 0.74;
+  // Lush canopy leaf count & fuller cards at every LOD distance (prevents skeletal/bare look)
+  const qualityLeafBase = quality === 'high' ? 1.15 : quality === 'low' ? 0.92 : 1.05;
   opts.leaves.count = Math.max(
-    meta.id === 'bush' ? 6 : 8,
-    Math.min(60, Math.round(opts.leaves.count * qualityLeafBase * leafDensity)),
+    meta.id === 'bush' ? 12 : 16,
+    Math.min(96, Math.round(opts.leaves.count * qualityLeafBase * leafDensity)),
   );
-  opts.leaves.size = opts.leaves.size * 1.12 * leafSize;
-  opts.leaves.alphaTest = 0.45;
+  opts.leaves.size = opts.leaves.size * 1.32 * leafSize;
+  opts.leaves.start = Math.min(opts.leaves.start ?? 0.25, 0.24);
+  // Lower alphaTest prevents distant mipmaps from discarding outer green leaf pixels into a black skeleton
+  opts.leaves.alphaTest = 0.22;
   opts.leaves.billboard = 'double';
 
-  // Apply explicit leaf tint when user chooses a custom color (ignore default ShapeBox blue/white)
+  // Apply explicit leaf tint when user chooses a valid non-black color
   const hex = (item.color ?? '').trim().toLowerCase();
   if (hex && hex !== '#ffffff' && hex !== '#2563eb') {
     try {
-      opts.leaves.tint = new THREE.Color(hex).getHex();
+      const c = new THREE.Color(hex);
+      const lum = c.r * 0.299 + c.g * 0.587 + c.b * 0.114;
+      opts.leaves.tint = (lum < 0.08 ? new THREE.Color(meta.canopyTint) : c).getHex();
     } catch {
       // Keep preset natural leaf tint
     }
@@ -274,28 +293,38 @@ export async function buildRealisticTreeGroup(
 ): Promise<{ group: THREE.Group; height: number }> {
   const { Tree } = await loadEzTree();
   const meta = getTreeSpeciesMeta(item.treeSpecies);
-  const targetHeight = Math.max(0.7, Math.min(item.treeSize ?? meta.defaultSize, 12));
+  const targetHeight = Math.max(0.7, Math.min(item.treeSize ?? meta.defaultSize, 25));
   const windStrength = Math.max(0, Math.min(item.treeWind ?? 0.35, 1.5));
 
   const root = new THREE.Group();
   const lod = new THREE.LOD();
   const trees: Array<{ update: (t: number) => void; leavesMesh: THREE.Mesh }> = [];
 
-  // Level 0 (full detail) and Level 1 (far, exact same skeleton/seed/leaves with 1 fewer radial seg)
+  // Level 0 (full detail) and Level 1 (far, exact same full green canopy with 1 fewer radial seg)
   for (const lodLevel of [0, 1] as const) {
     const tree = new Tree();
     tree.loadPreset(meta.presetName);
     configureTreeOptions(tree.options, item, meta, quality, lodLevel === 0 ? 0 : 1);
     tree.generate();
-    tree.branchesMesh.castShadow = lodLevel === 0;
-    tree.branchesMesh.receiveShadow = true;
-    tree.leavesMesh.castShadow = lodLevel === 0;
-    tree.leavesMesh.receiveShadow = true;
+
+    // Tune leaf material to stay rich green near and far without dark self-shadow blotches or skeleton fade
+    const leafMat = tree.leavesMesh.material as THREE.MeshPhongMaterial;
+    if (leafMat) {
+      leafMat.alphaTest = 0.22;
+      leafMat.shininess = 6;
+      leafMat.specular.setHex(0x21361a);
+      const fillColor = new THREE.Color(meta.canopyTint);
+      if (leafMat.color) {
+        fillColor.multiply(leafMat.color);
+      }
+      leafMat.emissive.copy(fillColor).multiplyScalar(0.26);
+      leafMat.needsUpdate = true;
+    }
 
     const wrap = new THREE.Group();
     wrap.add(tree);
     normalizeAndGroundTreeObject(wrap, targetHeight);
-    lod.addLevel(wrap, lodLevel === 0 ? 0 : 32);
+    lod.addLevel(wrap, lodLevel === 0 ? 0 : 48);
     trees.push(tree);
   }
 
@@ -308,11 +337,23 @@ export async function buildRealisticTreeGroup(
   root.userData.lod = lod;
   tagObjectSubtree(root, item.id, true);
 
-  // Keep far LOD shadow flag off for mobile efficiency
-  lod.levels[1]?.object.traverse((node) => {
-    if ((node as THREE.Mesh).isMesh) {
-      node.castShadow = false;
-      node.receiveShadow = true;
+  // Set per-LOD shadow flags: leaves cast ground canopy shadows on LOD 0 without harsh self-shadowing
+  lod.levels.forEach((lvl, idx) => {
+    const treeNode = trees[idx] as unknown as { branchesMesh: THREE.Mesh; leavesMesh: THREE.Mesh };
+    if (treeNode?.branchesMesh) {
+      treeNode.branchesMesh.castShadow = idx === 0;
+      treeNode.branchesMesh.receiveShadow = true;
+    }
+    if (treeNode?.leavesMesh) {
+      treeNode.leavesMesh.castShadow = idx === 0;
+      treeNode.leavesMesh.receiveShadow = false;
+    }
+    if (idx > 0) {
+      lvl.object.traverse((node) => {
+        if ((node as THREE.Mesh).isMesh) {
+          node.castShadow = false;
+        }
+      });
     }
   });
 
@@ -364,30 +405,34 @@ function attachWindSwayShader(
 }
 
 /**
- * Creates a crossed curved grass tuft BufferGeometry grounded at y = 0.
+ * Creates a dense, thin, small arched grass blade clump grounded at y = 0 with root-to-tip shading.
  */
 function createGrassTuftGeometry(): THREE.BufferGeometry {
   const positions: number[] = [];
   const uvs: number[] = [];
+  const colors: number[] = [];
   const indices: number[] = [];
   let vOffset = 0;
 
-  const bladeCount = 5;
-  const bladeH = 0.42;
-  const bladeW = 0.055;
+  const bladeCount = 11;
+  const bladeH = 0.25;
+  const bladeW = 0.017;
+  const rootTint = new THREE.Color('#5A7F3A');
+  const tipTint = new THREE.Color('#B9E886');
+  const tmpTint = new THREE.Color();
 
   for (let i = 0; i < bladeCount; i++) {
-    const yaw = (i / bladeCount) * Math.PI * 2 + (i % 2) * 0.25;
-    const tilt = 0.16 + (i % 3) * 0.09;
-    const height = bladeH * (0.78 + ((i * 37) % 10) * 0.045);
+    const yaw = (i / bladeCount) * Math.PI * 2 + (i % 3) * 0.28;
+    const tilt = 0.055 + (i % 3) * 0.04;
+    const height = bladeH * (0.68 + ((i * 37) % 10) * 0.048);
     const cosY = Math.cos(yaw);
     const sinY = Math.sin(yaw);
-    const baseOffsetR = 0.025 + (i % 2) * 0.02;
+    const baseOffsetR = 0.01 + (i % 3) * 0.024;
 
     const segs = 3;
     for (let s = 0; s <= segs; s++) {
       const t = s / segs;
-      const w = bladeW * (1 - t * 0.92);
+      const w = bladeW * (1 - t * 0.94);
       const y = t * height;
       const bend = t * t * tilt;
       const cx = cosY * (baseOffsetR + bend);
@@ -397,6 +442,8 @@ function createGrassTuftGeometry(): THREE.BufferGeometry {
 
       positions.push(cx - px, y, cz - pz, cx + px, y, cz + pz);
       uvs.push(0, t, 1, t);
+      tmpTint.copy(rootTint).lerp(tipTint, t);
+      colors.push(tmpTint.r, tmpTint.g, tmpTint.b, tmpTint.r, tmpTint.g, tmpTint.b);
       if (s < segs) {
         const a = vOffset + s * 2;
         indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
@@ -408,33 +455,186 @@ function createGrassTuftGeometry(): THREE.BufferGeometry {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
   geo.setIndex(indices);
   geo.computeVertexNormals();
   return geo;
 }
 
 /**
+ * Builds curved arching flower stem + 2 narrow leaves, multi-petal cupped blossom, and center stamen.
+ */
+function createFlowerGeometries(): {
+  stemGeo: THREE.BufferGeometry;
+  petalGeo: THREE.BufferGeometry;
+  centerGeo: THREE.BufferGeometry;
+} {
+  const stemHeight = 0.30;
+  const stemArch = 0.07;
+
+  // Curved arching stem + 2 narrow leaves along lower-mid stalk
+  const sPos: number[] = [];
+  const sIdx: number[] = [];
+  let sv = 0;
+  const segs = 5;
+  for (let s = 0; s <= segs; s++) {
+    const t = s / segs;
+    const w = 0.009 * (1 - t * 0.45);
+    const x = t * t * stemArch;
+    const y = Math.sin(t * Math.PI * 0.52) * stemHeight;
+    sPos.push(x - w, y, -w, x + w, y, w);
+    if (s < segs) {
+      const a = sv + s * 2;
+      sIdx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
+  }
+  sv += (segs + 1) * 2;
+
+  // Leaf 1 (right-side curved blade)
+  sPos.push(0.005, 0.06, 0.0, 0.065, 0.13, 0.025, 0.048, 0.145, -0.02, 0.085, 0.145, 0.0);
+  sIdx.push(sv, sv + 1, sv + 3, sv, sv + 3, sv + 2);
+  sv += 4;
+  // Leaf 2 (left-side curved blade)
+  sPos.push(0.015, 0.11, 0.0, -0.045, 0.175, 0.022, -0.032, 0.185, -0.02, -0.072, 0.188, 0.0);
+  sIdx.push(sv, sv + 1, sv + 3, sv, sv + 3, sv + 2);
+
+  const stemGeo = new THREE.BufferGeometry();
+  stemGeo.setAttribute('position', new THREE.Float32BufferAttribute(sPos, 3));
+  stemGeo.setIndex(sIdx);
+  stemGeo.computeVertexNormals();
+
+  // Blossom tip position & gentle tilt aligned with curved stem tangent
+  const tipX = stemArch;
+  const tipY = Math.sin(Math.PI * 0.52) * stemHeight;
+
+  // 6 cupped teardrop petals arranged radially around flower head
+  const pPos: number[] = [];
+  const pIdx: number[] = [];
+  let pv = 0;
+  const petalCount = 6;
+  for (let i = 0; i < petalCount; i++) {
+    const a = (i / petalCount) * Math.PI * 2;
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    const px = -sa;
+    const pz = ca;
+    const tiltDrop = ca * 0.016; // follows curve arch
+
+    pPos.push(
+      tipX + ca * 0.01, tipY + 0.002 + tiltDrop * 0.2, sa * 0.01,
+      tipX + ca * 0.046 + px * 0.024, tipY + 0.018 + tiltDrop * 0.6, sa * 0.046 + pz * 0.024,
+      tipX + ca * 0.088, tipY + 0.026 + tiltDrop, sa * 0.088,
+      tipX + ca * 0.046 - px * 0.024, tipY + 0.018 + tiltDrop * 0.6, sa * 0.046 - pz * 0.024,
+    );
+    pIdx.push(pv, pv + 1, pv + 2, pv, pv + 2, pv + 3);
+    pv += 4;
+  }
+  const petalGeo = new THREE.BufferGeometry();
+  petalGeo.setAttribute('position', new THREE.Float32BufferAttribute(pPos, 3));
+  petalGeo.setIndex(pIdx);
+  petalGeo.computeVertexNormals();
+
+  // Golden stamen disc center
+  const centerGeo = new THREE.SphereGeometry(0.022, 7, 5);
+  centerGeo.scale(1.0, 0.55, 1.0);
+  centerGeo.translate(tipX, tipY + 0.01, 0);
+
+  return { stemGeo, petalGeo, centerGeo };
+}
+
+/**
  * Builds instanced grass tufts, bushes, flower patches, or rock clusters.
- * Every instance rests cleanly on y = 0 and uses GPU instancing for 30+ FPS on phones.
+ * Follows terrain height and slope when terrain is active and avoids water/buildings.
  */
 export function buildNatureClusterGroup(
   item: SceneObject,
   quality: QualityLevel,
+  placementCtx?: NaturePlacementContext,
 ): { group: THREE.Group; height: number } {
   const kind = item.natureKind ?? 'grassTuft';
   const meta = getNatureKindMeta(kind);
   const densityScale = quality === 'low' ? 0.65 : quality === 'high' ? 1.25 : 1.0;
-  const count = Math.max(
+  const requestedCount = Math.max(
     1,
     Math.min(180, Math.round((item.natureCount ?? meta.defaultCount) * densityScale)),
   );
-  const spread = Math.max(0.4, Math.min(item.natureSpread ?? meta.defaultSpread, 16));
+  const spread = Math.max(0.4, Math.min(item.natureSpread ?? meta.defaultSpread, 60));
   const seed = item.natureSeed ?? 7;
   const rng = createRng(seed);
+
+  const terrain = placementCtx?.terrain;
+  const waterBodies = placementCtx?.waterBodies ?? [];
+  const blockers = placementCtx?.blockers ?? [];
+  const hasTerrain = Boolean(terrain?.enabled);
+  const sySafe = Math.max(0.05, Math.abs(item.scale[1] || 1));
+  const sxSafe = item.scale[0] || 1;
+  const szSafe = item.scale[2] || 1;
+  const cosItemR = Math.cos(item.rotation[1] || 0);
+  const sinItemR = Math.sin(item.rotation[1] || 0);
+
+  const sampleInstancePlacement = (
+    lx: number,
+    lz: number,
+    preferDryWaterMargin: number,
+  ): { ok: boolean; localY: number; surfQuat: THREE.Quaternion } => {
+    const rx = (lx * sxSafe) * cosItemR + (lz * szSafe) * sinItemR;
+    const rz = -(lx * sxSafe) * sinItemR + (lz * szSafe) * cosItemR;
+    const wx = item.position[0] + rx;
+    const wz = item.position[2] + rz;
+
+    if (blockers.length > 0 && isPointBlockedByBuilding(wx, wz, blockers, 0.5)) {
+      return { ok: false, localY: 0, surfQuat: new THREE.Quaternion() };
+    }
+    if (waterBodies.length > 0 && isPointInWater(wx, wz, waterBodies, preferDryWaterMargin)) {
+      return { ok: false, localY: 0, surfQuat: new THREE.Quaternion() };
+    }
+
+    const wy = hasTerrain
+      ? sampleTerrainHeightAt(terrain, wx, wz, waterBodies)
+      : 0;
+    const localY = hasTerrain ? (wy - item.position[1]) / sySafe : 0;
+
+    const surfQuat = new THREE.Quaternion();
+    if (hasTerrain) {
+      const n = sampleTerrainNormalAt(terrain, wx, wz, waterBodies);
+      const surfNorm = new THREE.Vector3(n[0], n[1], n[2]).lerp(new THREE.Vector3(0, 1, 0), 0.52).normalize();
+      surfQuat.setFromUnitVectors(new THREE.Vector3(0, 1, 0), surfNorm);
+    }
+    return { ok: true, localY, surfQuat };
+  };
+
+  const pickValidSpot = (
+    isSingleCentered: boolean,
+    preferDryWaterMargin: number,
+  ): { lx: number; lz: number; localY: number; surfQuat: THREE.Quaternion } | null => {
+    const attempts = isSingleCentered ? 1 : 5;
+    for (let t = 0; t < attempts; t++) {
+      const a = rng() * Math.PI * 2;
+      const r = isSingleCentered && t === 0 ? 0 : Math.sqrt(rng()) * spread * 0.5;
+      const lx = Math.cos(a) * r;
+      const lz = Math.sin(a) * r;
+      const res = sampleInstancePlacement(lx, lz, preferDryWaterMargin);
+      if (res.ok) return { lx, lz, localY: res.localY, surfQuat: res.surfQuat };
+    }
+    // Fallback without strict rejection only when nothing valid exists inside cluster
+    if (waterBodies.length === 0 && blockers.length === 0) {
+      const a = rng() * Math.PI * 2;
+      const r = isSingleCentered ? 0 : Math.sqrt(rng()) * spread * 0.5;
+      const lx = Math.cos(a) * r;
+      const lz = Math.sin(a) * r;
+      const res = sampleInstancePlacement(lx, lz, -999);
+      return { lx, lz, localY: res.localY, surfQuat: res.surfQuat };
+    }
+    return null;
+  };
 
   const root = new THREE.Group();
   const swayHandles: Array<{ time: { value: number }; amp: { value: number } }> = [];
   const dummy = new THREE.Object3D();
+  const yawQuat = new THREE.Quaternion();
+  const tiltQuat = new THREE.Quaternion();
+  const tiltEuler = new THREE.Euler();
+  const upAxis = new THREE.Vector3(0, 1, 0);
   const tmpColor = new THREE.Color();
   const baseColor = new THREE.Color(
     item.color && item.color.toLowerCase() !== '#2563eb' ? item.color : meta.defaultColor,
@@ -445,61 +645,68 @@ export function buildNatureClusterGroup(
     const geo = createGrassTuftGeometry();
     const mat = new THREE.MeshStandardMaterial({
       color: new THREE.Color('#ffffff'),
-      roughness: 0.88,
+      vertexColors: true,
+      roughness: 0.86,
       metalness: 0.0,
       side: THREE.DoubleSide,
     });
-    attachWindSwayShader(mat, 'shapebox-grass-sway-v1', swayHandles, 0.48);
+    attachWindSwayShader(mat, 'shapebox-grass-sway-v2', swayHandles, 0.34);
 
-    const inst = new THREE.InstancedMesh(geo, mat, count);
-    for (let i = 0; i < count; i++) {
-      const a = rng() * Math.PI * 2;
-      const r = Math.sqrt(rng()) * spread * 0.5;
-      const s = 0.72 + rng() * 0.85;
-      dummy.position.set(Math.cos(a) * r, 0, Math.sin(a) * r);
-      dummy.rotation.set((rng() - 0.5) * 0.14, rng() * Math.PI * 2, (rng() - 0.5) * 0.14);
-      dummy.scale.set(s, s * (0.8 + rng() * 0.5), s);
+    const inst = new THREE.InstancedMesh(geo, mat, requestedCount);
+    let placed = 0;
+    for (let i = 0; i < requestedCount; i++) {
+      const spot = pickValidSpot(false, 0.55);
+      if (!spot) continue;
+      const s = 0.68 + rng() * 0.72;
+      dummy.position.set(spot.lx, spot.localY - 0.02, spot.lz);
+      yawQuat.setFromAxisAngle(upAxis, rng() * Math.PI * 2);
+      tiltEuler.set((rng() - 0.5) * 0.14, 0, (rng() - 0.5) * 0.14);
+      tiltQuat.setFromEuler(tiltEuler);
+      dummy.quaternion.copy(spot.surfQuat).multiply(yawQuat).multiply(tiltQuat);
+      dummy.scale.set(s, s * (0.78 + rng() * 0.45), s);
       dummy.updateMatrix();
-      inst.setMatrixAt(i, dummy.matrix);
+      inst.setMatrixAt(placed, dummy.matrix);
 
-      tmpColor.copy(baseColor).offsetHSL((rng() - 0.5) * 0.04, (rng() - 0.5) * 0.12, (rng() - 0.5) * 0.12);
-      inst.setColorAt(i, tmpColor);
+      tmpColor.copy(baseColor).offsetHSL((rng() - 0.5) * 0.04, (rng() - 0.5) * 0.1, (rng() - 0.5) * 0.1);
+      inst.setColorAt(placed, tmpColor);
+      placed++;
     }
+    inst.count = placed;
     inst.instanceMatrix.needsUpdate = true;
     if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
     inst.computeBoundingSphere();
     root.add(inst);
-    maxHeight = 0.55;
+    maxHeight = 0.38;
   } else if (kind === 'bush') {
-    // Crossed leafy cards per bush instance for lush, light-weight shrubs
     const cardTex = getBushLeafTexture();
     const mat = new THREE.MeshStandardMaterial({
       color: new THREE.Color('#ffffff'),
       map: cardTex,
-      alphaTest: 0.42,
+      alphaTest: 0.34,
       roughness: 0.86,
       metalness: 0.0,
       side: THREE.DoubleSide,
     });
     attachWindSwayShader(mat, 'shapebox-bush-sway-v1', swayHandles, 0.9);
 
-    const cardCount = count * 3;
+    const cardCount = requestedCount * 3;
     const geo = new THREE.PlaneGeometry(0.95, 0.82);
     geo.translate(0, 0.36, 0);
     const inst = new THREE.InstancedMesh(geo, mat, cardCount);
 
     let idx = 0;
-    for (let i = 0; i < count; i++) {
-      const a = rng() * Math.PI * 2;
-      const r = count === 1 ? 0 : Math.sqrt(rng()) * spread * 0.5;
-      const cx = Math.cos(a) * r;
-      const cz = Math.sin(a) * r;
+    for (let i = 0; i < requestedCount; i++) {
+      const spot = pickValidSpot(requestedCount === 1, 0.75);
+      if (!spot) continue;
       const s = 0.72 + rng() * 0.65;
       tmpColor.copy(baseColor).offsetHSL((rng() - 0.5) * 0.03, (rng() - 0.5) * 0.1, (rng() - 0.5) * 0.1);
 
       for (let c = 0; c < 3; c++) {
-        dummy.position.set(cx, -0.02, cz);
-        dummy.rotation.set(0.12 * (c - 1), (c * Math.PI) / 3 + rng() * 0.4, 0);
+        dummy.position.set(spot.lx, spot.localY - 0.03, spot.lz);
+        yawQuat.setFromAxisAngle(upAxis, (c * Math.PI) / 3 + rng() * 0.4);
+        tiltEuler.set(0.12 * (c - 1), 0, 0);
+        tiltQuat.setFromEuler(tiltEuler);
+        dummy.quaternion.copy(spot.surfQuat).multiply(yawQuat).multiply(tiltQuat);
         dummy.scale.set(s * (0.9 + rng() * 0.2), s * (0.85 + rng() * 0.25), s);
         dummy.updateMatrix();
         inst.setMatrixAt(idx, dummy.matrix);
@@ -507,44 +714,57 @@ export function buildNatureClusterGroup(
         idx++;
       }
     }
+    inst.count = idx;
     inst.instanceMatrix.needsUpdate = true;
     if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
     inst.computeBoundingSphere();
     root.add(inst);
     maxHeight = 1.05;
   } else if (kind === 'flowerPatch') {
-    const stemGeo = new THREE.CylinderGeometry(0.012, 0.018, 0.34, 4);
-    stemGeo.translate(0, 0.17, 0);
+    const { stemGeo, petalGeo, centerGeo } = createFlowerGeometries();
     const stemMat = new THREE.MeshStandardMaterial({
       color: new THREE.Color('#4a7c3a'),
-      roughness: 0.9,
+      roughness: 0.88,
       metalness: 0.0,
+      side: THREE.DoubleSide,
     });
-    attachWindSwayShader(stemMat, 'shapebox-flower-stem-sway-v1', swayHandles, 0.36);
+    attachWindSwayShader(stemMat, 'shapebox-flower-stem-sway-v2', swayHandles, 0.34);
 
-    const petalGeo = new THREE.CylinderGeometry(0.085, 0.02, 0.045, 6);
-    petalGeo.translate(0, 0.35, 0);
     const petalMat = new THREE.MeshStandardMaterial({
       color: new THREE.Color('#ffffff'),
-      roughness: 0.7,
+      roughness: 0.65,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
+    });
+    attachWindSwayShader(petalMat, 'shapebox-flower-petal-sway-v2', swayHandles, 0.34);
+
+    const centerMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color('#FACC15'),
+      roughness: 0.72,
       metalness: 0.0,
     });
-    attachWindSwayShader(petalMat, 'shapebox-flower-petal-sway-v1', swayHandles, 0.36);
+    attachWindSwayShader(centerMat, 'shapebox-flower-center-sway-v2', swayHandles, 0.34);
 
-    const stems = new THREE.InstancedMesh(stemGeo, stemMat, count);
-    const petals = new THREE.InstancedMesh(petalGeo, petalMat, count);
-    const flowerPalette = ['#f8fafc', '#facc15', '#fb7185', '#c084fc', '#38bdf8', '#fb923c'];
+    const stems = new THREE.InstancedMesh(stemGeo, stemMat, requestedCount);
+    const petals = new THREE.InstancedMesh(petalGeo, petalMat, requestedCount);
+    const centers = new THREE.InstancedMesh(centerGeo, centerMat, requestedCount);
+    const flowerPalette = ['#FFF7ED', '#FACC15', '#FB7185', '#C084FC', '#38BDF8', '#FB923C'];
 
-    for (let i = 0; i < count; i++) {
-      const a = rng() * Math.PI * 2;
-      const r = Math.sqrt(rng()) * spread * 0.5;
-      const s = 0.75 + rng() * 0.6;
-      dummy.position.set(Math.cos(a) * r, 0, Math.sin(a) * r);
-      dummy.rotation.set((rng() - 0.5) * 0.22, rng() * Math.PI * 2, (rng() - 0.5) * 0.22);
-      dummy.scale.set(s, s * (0.8 + rng() * 0.45), s);
+    let placed = 0;
+    for (let i = 0; i < requestedCount; i++) {
+      const spot = pickValidSpot(false, 0.65);
+      if (!spot) continue;
+      const s = 0.72 + rng() * 0.56;
+      dummy.position.set(spot.lx, spot.localY - 0.015, spot.lz);
+      yawQuat.setFromAxisAngle(upAxis, rng() * Math.PI * 2);
+      tiltEuler.set((rng() - 0.5) * 0.16, 0, (rng() - 0.5) * 0.16);
+      tiltQuat.setFromEuler(tiltEuler);
+      dummy.quaternion.copy(spot.surfQuat).multiply(yawQuat).multiply(tiltQuat);
+      dummy.scale.set(s, s * (0.82 + rng() * 0.38), s);
       dummy.updateMatrix();
-      stems.setMatrixAt(i, dummy.matrix);
-      petals.setMatrixAt(i, dummy.matrix);
+      stems.setMatrixAt(placed, dummy.matrix);
+      petals.setMatrixAt(placed, dummy.matrix);
+      centers.setMatrixAt(placed, dummy.matrix);
 
       const useAccent = rng() > 0.35 && item.color && item.color.toLowerCase() !== '#2563eb';
       if (useAccent) {
@@ -552,17 +772,23 @@ export function buildNatureClusterGroup(
       } else {
         tmpColor.set(flowerPalette[Math.floor(rng() * flowerPalette.length)]);
       }
-      petals.setColorAt(i, tmpColor);
+      petals.setColorAt(placed, tmpColor);
+      placed++;
     }
+    stems.count = placed;
+    petals.count = placed;
+    centers.count = placed;
     stems.instanceMatrix.needsUpdate = true;
     petals.instanceMatrix.needsUpdate = true;
+    centers.instanceMatrix.needsUpdate = true;
     if (petals.instanceColor) petals.instanceColor.needsUpdate = true;
     stems.computeBoundingSphere();
     petals.computeBoundingSphere();
-    root.add(stems, petals);
-    maxHeight = 0.5;
+    centers.computeBoundingSphere();
+    root.add(stems, petals, centers);
+    maxHeight = 0.45;
   } else {
-    // rockCluster: instanced faceted weathered boulders resting flush on y = 0
+    // rockCluster: weathered boulders resting firmly on terrain (and out of deep water)
     const geo = new THREE.DodecahedronGeometry(0.38, 1);
     const posAttr = geo.attributes.position as THREE.BufferAttribute;
     const rockRng = createRng(seed + 131);
@@ -586,21 +812,27 @@ export function buildNatureClusterGroup(
       flatShading: true,
     });
 
-    const inst = new THREE.InstancedMesh(geo, mat, count);
-    for (let i = 0; i < count; i++) {
-      const a = rng() * Math.PI * 2;
-      const r = count === 1 ? 0 : Math.sqrt(rng()) * spread * 0.5;
+    const inst = new THREE.InstancedMesh(geo, mat, requestedCount);
+    let placed = 0;
+    for (let i = 0; i < requestedCount; i++) {
+      const spot = pickValidSpot(requestedCount === 1, 0.08);
+      if (!spot) continue;
       const s = 0.55 + rng() * 1.05;
-      dummy.position.set(Math.cos(a) * r, -0.02, Math.sin(a) * r);
-      dummy.rotation.set(0, rng() * Math.PI * 2, (rng() - 0.5) * 0.12);
+      dummy.position.set(spot.lx, spot.localY - 0.05 * s, spot.lz);
+      yawQuat.setFromAxisAngle(upAxis, rng() * Math.PI * 2);
+      tiltEuler.set(0, 0, (rng() - 0.5) * 0.12);
+      tiltQuat.setFromEuler(tiltEuler);
+      dummy.quaternion.copy(spot.surfQuat).multiply(yawQuat).multiply(tiltQuat);
       dummy.scale.set(s * (0.85 + rng() * 0.35), s * (0.7 + rng() * 0.5), s * (0.85 + rng() * 0.35));
       dummy.updateMatrix();
-      inst.setMatrixAt(i, dummy.matrix);
+      inst.setMatrixAt(placed, dummy.matrix);
 
       const shade = 0.78 + rng() * 0.36;
       tmpColor.copy(baseColor).multiplyScalar(shade);
-      inst.setColorAt(i, tmpColor);
+      inst.setColorAt(placed, tmpColor);
+      placed++;
     }
+    inst.count = placed;
     inst.instanceMatrix.needsUpdate = true;
     if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
     inst.computeBoundingSphere();

@@ -91,6 +91,7 @@ export interface AgentRunCheckpoint {
   wishlistAdded: string[];
   planSteps: string[];
   finalAuditDone?: boolean;
+  postBuildChecked?: boolean;
   failedTools?: string[];
   succeededTools?: string[];
 }
@@ -149,9 +150,12 @@ Your workflow:
   * "day" (default sunlit pure sky HDRI + grass), "sunset" (golden hour HDRI), "night" (moonlit starry HDRI), "studio" (clean neutral product studio).
 - Assets & Realistic Nature FIRST:
   * Check get_scene FIRST for uploaded GLB assets or existing library models — if a matching model exists, place/reuse it with place_uploaded_glb or duplicate_objects BEFORE building from primitive shapes!
-  * ALWAYS use the "create_tree" tool for trees (real bark, alpha-tested leaf cards, smooth wind, no shape jump on zoom). You can customize: species (oak, pine, ash, aspen, bush), seed, height (0.8..25), trunkThickness, branchCount, leafSize, leafDensity, leafColor (#RRGGBB), bark (oak, pine, birch, willow), and wind.
+  * ALWAYS use the "create_tree" tool for trees (real bark, alpha-tested leaf cards, full green canopies near and far, smooth wind, no shape jump on zoom). You can customize: species (oak, pine, ash, aspen, bush), seed, height (0.8..25), trunkThickness, branchCount (at least 4), leafSize, leafDensity (at least 0.85 for full green foliage), leafColor (#RRGGBB), bark (oak, pine, birch, willow), and wind.
   * NEVER add sphere, cone, or blob shapes on top of a generated tree!
-  * Use "add_nature" for GPU-instanced ground cover: "grassTuft", "bush", "flowerPatch", and "rockCluster" (spread up to 60m).
+  * Use "add_nature" for GPU-instanced ground cover: dense small thin "grassTuft", "bush", multi-petal "flowerPatch", and sparse shoreline "rockCluster" (spread up to 60m). Nature clusters automatically conform to terrain height/slope and avoid water & buildings.
+  * Water bodies ("water" shape/material) automatically carve natural smooth basins into terrain and stay perfectly level with soft shores — place rocks ONLY sparsely along dry shorelines, never underwater.
+- Light & camera helper lines are hidden automatically unless selected and in exports.
+- Post-build quality check: call check_and_fix_scene after finishing a scene (or let the runner check automatically) to catch and fix any floating objects, rocks in water, or bare trees.
 - NEVER build a real-world object from a single cube. Use many well-proportioned shapes sharing one descriptive "groupId", each with clear "name", realistic "material", and exact "#RRGGBB" color:
   * Tree: call create_tree (NEVER use shapes/blobs for trees)
   * House: >= 6 parts (brick walls, roofTile wedge roof, wood door, glass windows, step/chimney)
@@ -159,12 +163,12 @@ Your workflow:
   * Table: >= 5 parts (wood tabletop + 4 wood legs resting flush at y = 0)
   * Chair: >= 6 parts (seat, backrest, 4 legs)
 - If asked for multiple things, place them side by side with clear spacing so they don't overlap.
-- NEVER place two faces on the exact same plane (causes Z-fighting/flickering). Layer surface details (doors, wall panels, window frames, glass panes, trim, signs, headlights) at least 0.02 units apart along the face normal: e.g. wall front at z = +0.50 -> frame at z = +0.52 -> glass pane at z = +0.54 (each proud by 0.02). For land + water: place a river/pond/moat "water" at y = 0.03 over "ground" at y = 0 (or inside a sculpted terrain valley below water Y).
+- NEVER place two faces on the exact same plane (causes Z-fighting/flickering). Layer surface details (doors, wall panels, window frames, glass panes, trim, signs, headlights) at least 0.02 units apart along the face normal: e.g. wall front at z = +0.50 -> frame at z = +0.52 -> glass pane at z = +0.54 (each proud by 0.02). For land + water: place a river/pond/moat "water" at y = 0.03 over "ground" at y = 0 (or inside a sculpted terrain valley — terrain automatically carves a basin underneath).
 
 Safety & honesty rules:
 - NEVER delete pre-existing objects unless the user explicitly asked to delete/remove/clear them.
 - NEVER pretend a tool exists or claim unfinished work is done.
-- Before writing your final report, compare the actual scene and tool results against EVERY item in the user's request. Note: realistic animated water IS supported using the "water" shape/material (two moving normal maps, sky reflection, Fresnel, depth color, edge foam), and large ground sheets up to 200 units are supported using "ground"! For anything NOT supported by this app (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a URL directly, bone rigging, or placing a logo/GLB that hasn't been uploaded yet), call report_missing_tool so it is saved to the Wishlist, use a sensible built-in alternative if one exists (and say so clearly), and state plainly what could not be done.
+- Before writing your final report, compare the actual scene and tool results against EVERY item in the user's request. Note: realistic animated water IS supported using the "water" shape/material (two moving normal maps, sky reflection, Fresnel, depth color, edge foam), and large ground sheets up to 500 units are supported using "ground"! For anything NOT supported by this app (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a URL directly, bone rigging, or placing a logo/GLB that hasn't been uploaded yet), call report_missing_tool so it is saved to the Wishlist, use a sensible built-in alternative if one exists (and say so clearly), and state plainly what could not be done.
 - If add_shapes partially fails and returns addedIds plus invalidItems, NEVER resend the shapes that were already added — call add_shapes again with ONLY the corrected invalid items.
 - Material Editor & Saved Materials: use set_material (color, preset, roughness, metalness, opacity, emissive, emissiveIntensity, textureScale, textureRotation, savedMaterialName, resetOverrides), list_saved_materials, and save_material to craft glowing lamps, tinted glass, brushed metals, or reusable looks.
 - Non-destructive Modifiers (single objects & groups): use add_modifier (mirror, array linear/circular, bevel), update_modifier, toggle_modifier, reorder_modifier, remove_modifier, and apply_modifier. Prefer Array/Mirror for repeated posts, fence pickets, pillars, circular chairs, or symmetric wings instead of manually placing duplicates. Bevel works on cube, roundedBox, and wedge.
@@ -563,7 +567,15 @@ export async function runAgentLoop({
       callbacks.onStatusText(label);
 
       const res = await executeAgentTool(fc.name, fc.args ?? {}, wrappedCtx);
-      if (res.mutated) checkpoint.mutatedAny = true;
+      if (res.mutated) {
+        checkpoint.mutatedAny = true;
+        if (fc.name !== 'check_and_fix_scene') {
+          checkpoint.postBuildChecked = false;
+        }
+      }
+      if (fc.name === 'check_and_fix_scene' && res.ok) {
+        checkpoint.postBuildChecked = true;
+      }
 
       const failed = new Set(checkpoint.failedTools ?? []);
       const succeeded = new Set(checkpoint.succeededTools ?? []);
@@ -751,6 +763,37 @@ export async function runAgentLoop({
         continue;
       }
 
+      // Automatic deterministic post-build scene audit & auto-fix (floating objects, water rocks, bare trees)
+      if (checkpoint.mutatedAny && !checkpoint.postBuildChecked) {
+        checkpoint.postBuildChecked = true;
+        callbacks.onStatusText('Checking floating objects, water rocks & trees…');
+        const auditRes = await executeAgentTool(
+          'check_and_fix_scene',
+          { autoFix: true },
+          wrappedCtx,
+        );
+        syncCtxBack();
+        const fixes = Array.isArray((auditRes.response as { fixes?: unknown }).fixes)
+          ? ((auditRes.response as { fixes: string[] }).fixes)
+          : [];
+        pushCheck(
+          `post_build_audit_${checkpoint.requestsUsed}`,
+          auditRes.label,
+          auditRes.ok ? 'done' : 'error',
+          'check_and_fix_scene',
+        );
+        if (fixes.length > 0 && checkpoint.requestsUsed < maxRequests) {
+          checkpoint.contents.push({
+            role: 'user',
+            parts: [
+              {
+                text: `Post-build check automatically fixed these issues before rendering: ${fixes.slice(0, 8).join('; ')}. Keep this accurate in your final summary.`,
+              },
+            ],
+          });
+        }
+      }
+
       // Model finished with text (no more tool calls). Check if we should run visual self-check!
       const canSelfCheck =
         selfCheckEnabled &&
@@ -835,6 +878,13 @@ export async function runAgentLoop({
         'place_uploaded_logo',
         'place_uploaded_glb',
         'set_environment',
+        'create_tree',
+        'add_nature',
+        'create_or_update_terrain',
+        'sculpt_terrain',
+        'set_material',
+        'set_parameters',
+        'check_and_fix_scene',
       ].some((t) => succeededSet.has(t));
       const hasAnimSuccess =
         succeededSet.has('animate_scene') || succeededSet.has('animate_camera');

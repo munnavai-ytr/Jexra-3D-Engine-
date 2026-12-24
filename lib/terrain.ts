@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   QualityLevel,
+  SceneObject,
   SceneTerrain,
   TerrainBrushState,
   TerrainBrushTool,
@@ -246,6 +247,7 @@ export function decodeUint8B64(b64: string | undefined, expectedLength: number):
 }
 
 const heightCache = new Map<string, Float32Array>();
+const carvedHeightCache = new Map<string, Float32Array>();
 const splatCache = new Map<string, Uint8Array>();
 
 function cacheSet<K, V>(map: Map<K, V>, key: K, val: V, limit = 16): void {
@@ -255,6 +257,198 @@ function cacheSet<K, V>(map: Map<K, V>, key: K, val: V, limit = 16): void {
     const first = map.keys().next().value;
     if (first !== undefined) map.delete(first);
   }
+}
+
+export interface WaterFootprint {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  halfW: number;
+  halfD: number;
+  rotY: number;
+  cosR: number;
+  sinR: number;
+  shorePower: number;
+  seed: number;
+}
+
+export interface BuildingFootprint {
+  id: string;
+  x: number;
+  z: number;
+  halfW: number;
+  halfD: number;
+  cosR: number;
+  sinR: number;
+}
+
+function hashIdToSeed(id: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) % 9999;
+}
+
+export function extractWaterFootprints(
+  objects?: readonly SceneObject[] | readonly WaterFootprint[],
+): WaterFootprint[] {
+  if (!objects || objects.length === 0) return [];
+  const first = objects[0] as WaterFootprint | SceneObject;
+  if ('halfW' in first && 'cosR' in first) {
+    return objects as WaterFootprint[];
+  }
+  const out: WaterFootprint[] = [];
+  for (const item of objects as readonly SceneObject[]) {
+    if (item.hidden) continue;
+    if (item.type !== 'water' && item.material !== 'water') continue;
+    const halfW = Math.max(0.6, Math.abs(item.scale[0]) * 0.5);
+    const halfD = Math.max(0.6, Math.abs(item.scale[2]) * 0.5);
+    const rotY = item.rotation[1] || 0;
+    const isFlatSurface = item.type === 'water' || item.type === 'ground' || item.type === 'plane';
+    const topY = isFlatSurface ? item.position[1] : item.position[1] + Math.abs(item.scale[1]) * 0.5;
+    const aspect = Math.max(halfW, halfD) / Math.min(halfW, halfD);
+    out.push({
+      id: item.id,
+      x: item.position[0],
+      y: topY,
+      z: item.position[2],
+      halfW,
+      halfD,
+      rotY,
+      cosR: Math.cos(rotY),
+      sinR: Math.sin(rotY),
+      shorePower: aspect >= 2.4 ? 3.4 : 2.15,
+      seed: hashIdToSeed(item.id),
+    });
+  }
+  return out;
+}
+
+export function extractBuildingFootprints(objects?: readonly SceneObject[]): BuildingFootprint[] {
+  if (!objects || objects.length === 0) return [];
+  const out: BuildingFootprint[] = [];
+  for (const item of objects) {
+    if (item.hidden) continue;
+    if (item.type === 'ground' || item.type === 'water' || item.type === 'nature') continue;
+    const rotY = item.rotation[1] || 0;
+    if (item.type === 'tree') {
+      const trunkR = Math.max(0.45, Math.min(1.2, (item.treeTrunkThickness ?? 1) * 0.55));
+      out.push({
+        id: item.id,
+        x: item.position[0],
+        z: item.position[2],
+        halfW: trunkR,
+        halfD: trunkR,
+        cosR: 1,
+        sinR: 0,
+      });
+      continue;
+    }
+    const sx = Math.max(0.35, Math.abs(item.scale[0]) * 0.5);
+    const sz = Math.max(0.35, Math.abs(item.scale[2]) * 0.5);
+    out.push({
+      id: item.id,
+      x: item.position[0],
+      z: item.position[2],
+      halfW: sx,
+      halfD: sz,
+      cosR: Math.cos(rotY),
+      sinR: Math.sin(rotY),
+    });
+  }
+  return out;
+}
+
+export function computeWaterCarveSignature(waterBodies: readonly WaterFootprint[]): string {
+  if (waterBodies.length === 0) return '';
+  return waterBodies
+    .map(
+      (w) =>
+        `${w.x.toFixed(2)},${w.y.toFixed(2)},${w.z.toFixed(2)},${w.halfW.toFixed(2)},${w.halfD.toFixed(2)},${w.rotY.toFixed(3)}`,
+    )
+    .join(';');
+}
+
+function evaluateWaterShapeAt(
+  wx: number,
+  wz: number,
+  w: WaterFootprint,
+): { dNorm: number; distMeters: number } {
+  const dx = wx - w.x;
+  const dz = wz - w.z;
+  const lx = dx * w.cosR - dz * w.sinR;
+  const lz = dx * w.sinR + dz * w.cosR;
+  const nx = lx / w.halfW;
+  const nz = lz / w.halfD;
+
+  const angle = Math.atan2(nz, nx);
+  const wobble =
+    0.055 * Math.sin(angle * 3 + w.seed * 0.13) +
+    0.035 * Math.cos(angle * 5 - w.seed * 0.27);
+
+  const rawSuper = Math.pow(
+    Math.pow(Math.abs(nx), w.shorePower) + Math.pow(Math.abs(nz), w.shorePower),
+    1 / w.shorePower,
+  );
+  const dNorm = rawSuper / (1 + wobble);
+  const minHalf = Math.min(w.halfW, w.halfD);
+  return {
+    dNorm,
+    distMeters: (dNorm - 1.0) * minHalf,
+  };
+}
+
+export function isPointInWater(
+  wx: number,
+  wz: number,
+  waterBodies: readonly WaterFootprint[],
+  marginMeters = 0,
+): boolean {
+  for (let i = 0; i < waterBodies.length; i++) {
+    const { distMeters } = evaluateWaterShapeAt(wx, wz, waterBodies[i]);
+    if (distMeters <= marginMeters) return true;
+  }
+  return false;
+}
+
+export function distanceToNearestWater(
+  wx: number,
+  wz: number,
+  waterBodies: readonly WaterFootprint[],
+): { distMeters: number; nearestWaterY: number } {
+  let bestDist = Infinity;
+  let bestY = -Infinity;
+  for (let i = 0; i < waterBodies.length; i++) {
+    const w = waterBodies[i];
+    const { distMeters } = evaluateWaterShapeAt(wx, wz, w);
+    if (distMeters < bestDist) {
+      bestDist = distMeters;
+      bestY = w.y;
+    }
+  }
+  return { distMeters: bestDist, nearestWaterY: bestY };
+}
+
+export function isPointBlockedByBuilding(
+  wx: number,
+  wz: number,
+  blockers: readonly BuildingFootprint[],
+  marginMeters = 0.65,
+): boolean {
+  for (let i = 0; i < blockers.length; i++) {
+    const b = blockers[i];
+    const dx = wx - b.x;
+    const dz = wz - b.z;
+    const lx = dx * b.cosR - dz * b.sinR;
+    const lz = dx * b.sinR + dz * b.cosR;
+    if (Math.abs(lx) <= b.halfW + marginMeters && Math.abs(lz) <= b.halfD + marginMeters) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function getTerrainHeightGrid(terrain: SceneTerrain): Float32Array {
@@ -269,6 +463,77 @@ export function getTerrainHeightGrid(terrain: SceneTerrain): Float32Array {
   }
   const generated = generateTerrainHeights(terrain);
   return generated;
+}
+
+/**
+ * Returns the active terrain height grid with smooth natural basins carved beneath any
+ * water bodies (lakes, ponds, rivers) so water stays level inside recessed earthen shores.
+ * Non-destructive: raw heightsB64 stays untouched.
+ */
+export function getEffectiveTerrainHeightGrid(
+  terrain: SceneTerrain,
+  waterOrObjects?: readonly SceneObject[] | readonly WaterFootprint[],
+): Float32Array {
+  const baseGrid = getTerrainHeightGrid(terrain);
+  const waterBodies = extractWaterFootprints(waterOrObjects);
+  if (waterBodies.length === 0) return baseGrid;
+
+  const baseKey = terrain.heightsB64
+    ? `${terrain.heightsB64.length}:${terrain.heightsB64.slice(0, 24)}:${terrain.heightsB64.slice(-24)}`
+    : `${terrain.preset}:${terrain.seed}:${terrain.hillsHeight}:${terrain.valleyDepth}`;
+  const waterSig = computeWaterCarveSignature(waterBodies);
+  const cacheKey = `${baseKey}||${waterSig}`;
+  const cached = carvedHeightCache.get(cacheKey);
+  if (cached) return cached;
+
+  const out = new Float32Array(baseGrid);
+
+  for (const w of waterBodies) {
+    const minHalf = Math.min(w.halfW, w.halfD);
+    const maxRadius = Math.hypot(w.halfW, w.halfD) + Math.max(9.0, minHalf * 0.85);
+    const shoreBandMeters = Math.max(6.5, Math.min(18, minHalf * 0.72));
+    const maxDepth = THREE.MathUtils.clamp(minHalf * 0.44, 1.2, 3.8);
+
+    const minGx = Math.max(0, Math.floor((w.x - maxRadius + TERRAIN_HALF) / TERRAIN_STEP));
+    const maxGx = Math.min(TERRAIN_GRID_RES - 1, Math.ceil((w.x + maxRadius + TERRAIN_HALF) / TERRAIN_STEP));
+    const minGz = Math.max(0, Math.floor((w.z - maxRadius + TERRAIN_HALF) / TERRAIN_STEP));
+    const maxGz = Math.min(TERRAIN_GRID_RES - 1, Math.ceil((w.z + maxRadius + TERRAIN_HALF) / TERRAIN_STEP));
+
+    for (let gz = minGz; gz <= maxGz; gz++) {
+      const wz = -TERRAIN_HALF + gz * TERRAIN_STEP;
+      for (let gx = minGx; gx <= maxGx; gx++) {
+        const wx = -TERRAIN_HALF + gx * TERRAIN_STEP;
+        const { dNorm, distMeters } = evaluateWaterShapeAt(wx, wz, w);
+        if (distMeters > shoreBandMeters) continue;
+
+        const idx = gz * TERRAIN_GRID_RES + gx;
+        const curH = out[idx];
+
+        if (dNorm < 0.96) {
+          // Smooth bowl inside the water shore
+          const depthT = THREE.MathUtils.smoothstep(0.96 - dNorm, 0, 0.68);
+          const bedY = w.y - 0.14 - maxDepth * depthT;
+          out[idx] = Math.max(WORLD_MIN_Y + 0.5, Math.min(curH, bedY));
+        } else {
+          // Soft natural shore embankment: ensure corners/edges never leak water while hills slope smoothly
+          const shoreT = THREE.MathUtils.clamp(distMeters / shoreBandMeters, 0, 1);
+          const lipRaise = w.y + THREE.MathUtils.lerp(0.06, 0.44, THREE.MathUtils.smoothstep(shoreT, 0, 0.45));
+          const shoreSlopeMax = w.y + 0.25 + shoreT * shoreT * 6.5;
+          const lifted = THREE.MathUtils.lerp(lipRaise, curH, THREE.MathUtils.smoothstep(shoreT, 0.18, 0.95));
+          const clampedSlope = Math.min(curH, shoreSlopeMax);
+          // Blend higher hills down smoothly toward the shore while lifting low spots up to contain water
+          let nextH = curH < lipRaise ? Math.max(curH, lifted) : THREE.MathUtils.lerp(clampedSlope, curH, THREE.MathUtils.smoothstep(shoreT, 0.05, 1.0));
+          if (shoreT < 0.28) {
+            nextH = Math.max(nextH, w.y + 0.12 + shoreT * 0.9);
+          }
+          out[idx] = THREE.MathUtils.clamp(nextH, WORLD_MIN_Y + 0.5, 180);
+        }
+      }
+    }
+  }
+
+  cacheSet(carvedHeightCache, cacheKey, out, 12);
+  return out;
 }
 
 export function getTerrainSplatGrid(terrain: SceneTerrain): Uint8Array {
@@ -462,9 +727,12 @@ export function sampleTerrainHeightAt(
   terrain: SceneTerrain | undefined,
   worldX: number,
   worldZ: number,
+  waterOrObjects?: readonly SceneObject[] | readonly WaterFootprint[],
 ): number {
   if (!terrain || !terrain.enabled) return 0;
-  const grid = getTerrainHeightGrid(terrain);
+  const grid = waterOrObjects
+    ? getEffectiveTerrainHeightGrid(terrain, waterOrObjects)
+    : getTerrainHeightGrid(terrain);
 
   const fx = THREE.MathUtils.clamp((worldX + TERRAIN_HALF) / TERRAIN_STEP, 0, TERRAIN_GRID_RES - 1);
   const fz = THREE.MathUtils.clamp((worldZ + TERRAIN_HALF) / TERRAIN_STEP, 0, TERRAIN_GRID_RES - 1);
@@ -490,13 +758,14 @@ export function sampleTerrainNormalAt(
   terrain: SceneTerrain | undefined,
   worldX: number,
   worldZ: number,
+  waterOrObjects?: readonly SceneObject[] | readonly WaterFootprint[],
 ): [number, number, number] {
   if (!terrain || !terrain.enabled) return [0, 1, 0];
   const eps = TERRAIN_STEP * 0.5;
-  const hL = sampleTerrainHeightAt(terrain, worldX - eps, worldZ);
-  const hR = sampleTerrainHeightAt(terrain, worldX + eps, worldZ);
-  const hD = sampleTerrainHeightAt(terrain, worldX, worldZ - eps);
-  const hU = sampleTerrainHeightAt(terrain, worldX, worldZ + eps);
+  const hL = sampleTerrainHeightAt(terrain, worldX - eps, worldZ, waterOrObjects);
+  const hR = sampleTerrainHeightAt(terrain, worldX + eps, worldZ, waterOrObjects);
+  const hD = sampleTerrainHeightAt(terrain, worldX, worldZ - eps, waterOrObjects);
+  const hU = sampleTerrainHeightAt(terrain, worldX, worldZ + eps, waterOrObjects);
   const nx = hL - hR;
   const ny = 2 * eps;
   const nz = hD - hU;
@@ -666,86 +935,140 @@ interface TerrainShaderUniforms {
 }
 
 function createGrassTuftScatterGeometry(): THREE.BufferGeometry {
-  const blades: THREE.BufferGeometry[] = [];
-  const angles = [0, 2.094, 4.188];
-  for (let i = 0; i < angles.length; i++) {
-    const a = angles[i];
-    const geo = new THREE.PlaneGeometry(0.16, 0.42, 1, 2);
-    geo.translate(0, 0.21, 0);
-    // Taper top vertices inward to a crisp leaf tip & lean outward slightly
-    const pos = geo.attributes.position as THREE.BufferAttribute;
-    for (let v = 0; v < pos.count; v++) {
-      const y = pos.getY(v);
-      const t = y / 0.42;
-      if (t > 0.85) {
-        pos.setX(v, pos.getX(v) * 0.14);
-      } else if (t > 0.4) {
-        pos.setX(v, pos.getX(v) * 0.68);
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const colors: number[] = [];
+  const indices: number[] = [];
+  let vOffset = 0;
+
+  const bladeCount = 9;
+  const rootCol = new THREE.Color('#4A752E');
+  const tipCol = new THREE.Color('#9ED46A');
+  const tmpCol = new THREE.Color();
+
+  for (let i = 0; i < bladeCount; i++) {
+    const yaw = (i / bladeCount) * Math.PI * 2 + (i % 3) * 0.24;
+    const hVar = 0.16 + ((i * 29) % 7) * 0.022;
+    const wVar = 0.014 + (i % 2) * 0.004;
+    const bend = 0.045 + (i % 3) * 0.03;
+    const baseR = 0.01 + (i % 3) * 0.028;
+    const cosY = Math.cos(yaw);
+    const sinY = Math.sin(yaw);
+
+    const segs = 3;
+    for (let s = 0; s <= segs; s++) {
+      const t = s / segs;
+      const w = wVar * (1 - t * 0.94);
+      const y = t * hVar;
+      const r = baseR + t * t * bend;
+      const cx = cosY * r;
+      const cz = sinY * r;
+      const px = -sinY * w;
+      const pz = cosY * w;
+
+      positions.push(cx - px, y, cz - pz, cx + px, y, cz + pz);
+      normals.push(cosY * 0.25, 0.94, sinY * 0.25, cosY * 0.25, 0.94, sinY * 0.25);
+      tmpCol.copy(rootCol).lerp(tipCol, t);
+      colors.push(tmpCol.r, tmpCol.g, tmpCol.b, tmpCol.r, tmpCol.g, tmpCol.b);
+      if (s < segs) {
+        const a = vOffset + s * 2;
+        indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
       }
-      pos.setZ(v, t * t * 0.08);
     }
-    geo.rotateY(a);
-    geo.translate(Math.cos(a) * 0.05, 0, Math.sin(a) * 0.05);
-    geo.computeVertexNormals();
-    blades.push(geo);
+    vOffset += (segs + 1) * 2;
   }
-  const merged = mergeSimpleGeometries(blades);
-  for (const b of blades) b.dispose();
-  return merged;
+
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  out.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  out.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  out.setIndex(indices);
+  out.computeBoundingSphere();
+  return out;
+}
+
+function createWildflowerScatterGeometries(): {
+  stemGeo: THREE.BufferGeometry;
+  bloomGeo: THREE.BufferGeometry;
+} {
+  // Curved arching stem + two tiny leaves grounded at y = 0
+  const stemPos: number[] = [];
+  const stemNorm: number[] = [];
+  const stemIdx: number[] = [];
+  let sv = 0;
+  const height = 0.23;
+  const archX = 0.045;
+  const segs = 4;
+  for (let s = 0; s <= segs; s++) {
+    const t = s / segs;
+    const w = 0.008 * (1 - t * 0.45);
+    const x = t * t * archX;
+    const y = Math.sin(t * Math.PI * 0.52) * height;
+    stemPos.push(x - w, y, -w, x + w, y, w);
+    stemNorm.push(0, 0.4, 0.9, 0, 0.4, 0.9);
+    if (s < segs) {
+      const a = sv + s * 2;
+      stemIdx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
+  }
+  sv += (segs + 1) * 2;
+  // Tiny leaf blade along stem
+  stemPos.push(0.008, 0.06, 0, 0.055, 0.11, -0.015, 0.055, 0.11, 0.015);
+  stemNorm.push(0, 1, 0, 0, 1, 0, 0, 1, 0);
+  stemIdx.push(sv, sv + 1, sv + 2);
+
+  const stemGeo = new THREE.BufferGeometry();
+  stemGeo.setAttribute('position', new THREE.Float32BufferAttribute(stemPos, 3));
+  stemGeo.setAttribute('normal', new THREE.Float32BufferAttribute(stemNorm, 3));
+  stemGeo.setIndex(stemIdx);
+  stemGeo.computeVertexNormals();
+
+  // Multi-petal cupped flower blossom sitting at the curved tip
+  const bloomPos: number[] = [];
+  const bloomIdx: number[] = [];
+  let bv = 0;
+  const tipX = archX;
+  const tipY = Math.sin(Math.PI * 0.52) * height;
+  const petals = 5;
+  for (let p = 0; p < petals; p++) {
+    const a = (p / petals) * Math.PI * 2;
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    const px = -sa;
+    const pz = ca;
+    const rOuter = 0.052;
+    const rMid = 0.026;
+    const wHalf = 0.018;
+    // Quad/diamond petal angled slightly upward
+    bloomPos.push(
+      tipX + ca * 0.006, tipY + 0.002, sa * 0.006,
+      tipX + ca * rMid + px * wHalf, tipY + 0.012, sa * rMid + pz * wHalf,
+      tipX + ca * rOuter, tipY + 0.02, sa * rOuter,
+      tipX + ca * rMid - px * wHalf, tipY + 0.012, sa * rMid - pz * wHalf,
+    );
+    bloomIdx.push(bv, bv + 1, bv + 2, bv, bv + 2, bv + 3);
+    bv += 4;
+  }
+  const bloomGeo = new THREE.BufferGeometry();
+  bloomGeo.setAttribute('position', new THREE.Float32BufferAttribute(bloomPos, 3));
+  bloomGeo.setIndex(bloomIdx);
+  bloomGeo.computeVertexNormals();
+  return { stemGeo, bloomGeo };
 }
 
 function createPebbleScatterGeometry(): THREE.BufferGeometry {
-  const geo = new THREE.DodecahedronGeometry(0.24, 0);
+  const geo = new THREE.DodecahedronGeometry(0.22, 0);
   const pos = geo.attributes.position as THREE.BufferAttribute;
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
     const y = pos.getY(i);
     const z = pos.getZ(i);
-    const wobble = 0.82 + 0.3 * hash2(Math.round(x * 100), Math.round(z * 100), 91);
-    pos.setXYZ(i, x * wobble, y * 0.62, z * wobble);
+    const wobble = 0.82 + 0.28 * hash2(Math.round(x * 100), Math.round(z * 100), 91);
+    pos.setXYZ(i, x * wobble * 1.1, y * 0.56, z * wobble);
   }
-  geo.translate(0, 0.1, 0);
+  geo.translate(0, 0.08, 0);
   geo.computeVertexNormals();
   return geo;
-}
-
-function mergeSimpleGeometries(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
-  let totalVerts = 0;
-  let totalIndices = 0;
-  for (const g of parts) {
-    totalVerts += g.attributes.position.count;
-    totalIndices += g.index ? g.index.count : g.attributes.position.count;
-  }
-  const positions = new Float32Array(totalVerts * 3);
-  const normals = new Float32Array(totalVerts * 3);
-  const indices = new Uint32Array(totalIndices);
-
-  let vOffset = 0;
-  let iOffset = 0;
-  for (const g of parts) {
-    const p = g.attributes.position as THREE.BufferAttribute;
-    const n = g.attributes.normal as THREE.BufferAttribute;
-    positions.set(p.array as Float32Array, vOffset * 3);
-    normals.set(n.array as Float32Array, vOffset * 3);
-    if (g.index) {
-      for (let i = 0; i < g.index.count; i++) {
-        indices[iOffset + i] = g.index.getX(i) + vOffset;
-      }
-      iOffset += g.index.count;
-    } else {
-      for (let i = 0; i < p.count; i++) {
-        indices[iOffset + i] = i + vOffset;
-      }
-      iOffset += p.count;
-    }
-    vOffset += p.count;
-  }
-
-  const out = new THREE.BufferGeometry();
-  out.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  out.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
-  out.setIndex(new THREE.BufferAttribute(indices, 1));
-  return out;
 }
 
 export class TerrainChunkManager {
@@ -756,8 +1079,12 @@ export class TerrainChunkManager {
   private readonly slots: ChunkSlot[] = [];
 
   private readonly grassScatter: THREE.InstancedMesh;
+  private readonly flowerStemScatter: THREE.InstancedMesh;
+  private readonly flowerBloomScatter: THREE.InstancedMesh;
   private readonly rockScatter: THREE.InstancedMesh;
   private readonly grassMat: THREE.MeshStandardMaterial;
+  private readonly flowerStemMat: THREE.MeshStandardMaterial;
+  private readonly flowerBloomMat: THREE.MeshStandardMaterial;
   private readonly rockMat: THREE.MeshStandardMaterial;
 
   private lastSignature = '';
@@ -898,15 +1225,16 @@ export class TerrainChunkManager {
       }
     }
 
-    // Near-camera GPU instanced grass tufts & field pebbles (2 draw calls total)
+    // Near-camera GPU instanced dense thin grass, wildflowers & sparse shoreline rocks
     const grassGeo = createGrassTuftScatterGeometry();
     this.grassMat = new THREE.MeshStandardMaterial({
-      color: '#6B9949',
-      roughness: 0.85,
+      color: '#ffffff',
+      vertexColors: true,
+      roughness: 0.86,
       metalness: 0.0,
       side: THREE.DoubleSide,
     });
-    this.grassScatter = new THREE.InstancedMesh(grassGeo, this.grassMat, 2400);
+    this.grassScatter = new THREE.InstancedMesh(grassGeo, this.grassMat, 2800);
     this.grassScatter.name = '__terrain_scatter_grass';
     this.grassScatter.count = 0;
     this.grassScatter.castShadow = false;
@@ -915,6 +1243,41 @@ export class TerrainChunkManager {
     this.grassScatter.userData = { isTerrainScatter: true };
     this.group.add(this.grassScatter);
 
+    const { stemGeo, bloomGeo } = createWildflowerScatterGeometries();
+    this.flowerStemMat = new THREE.MeshStandardMaterial({
+      color: '#4B7D35',
+      roughness: 0.88,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
+    });
+    this.flowerStemScatter = new THREE.InstancedMesh(stemGeo, this.flowerStemMat, 260);
+    this.flowerStemScatter.name = '__terrain_scatter_flower_stems';
+    this.flowerStemScatter.count = 0;
+    this.flowerStemScatter.castShadow = false;
+    this.flowerStemScatter.receiveShadow = true;
+    this.flowerStemScatter.frustumCulled = false;
+    this.flowerStemScatter.userData = { isTerrainScatter: true };
+    this.group.add(this.flowerStemScatter);
+
+    this.flowerBloomMat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      roughness: 0.65,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
+    });
+    this.flowerBloomScatter = new THREE.InstancedMesh(bloomGeo, this.flowerBloomMat, 260);
+    this.flowerBloomScatter.name = '__terrain_scatter_flower_blooms';
+    this.flowerBloomScatter.count = 0;
+    this.flowerBloomScatter.castShadow = false;
+    this.flowerBloomScatter.receiveShadow = true;
+    this.flowerBloomScatter.frustumCulled = false;
+    this.flowerBloomScatter.userData = { isTerrainScatter: true };
+    this.flowerBloomScatter.setColorAt(0, new THREE.Color('#ffffff'));
+    if (this.flowerBloomScatter.instanceColor) {
+      this.flowerBloomScatter.instanceColor.needsUpdate = true;
+    }
+    this.group.add(this.flowerBloomScatter);
+
     const rockGeo = createPebbleScatterGeometry();
     this.rockMat = new THREE.MeshStandardMaterial({
       color: '#737B84',
@@ -922,7 +1285,7 @@ export class TerrainChunkManager {
       metalness: 0.04,
       flatShading: true,
     });
-    this.rockScatter = new THREE.InstancedMesh(rockGeo, this.rockMat, 500);
+    this.rockScatter = new THREE.InstancedMesh(rockGeo, this.rockMat, 64);
     this.rockScatter.name = '__terrain_scatter_rocks';
     this.rockScatter.count = 0;
     this.rockScatter.castShadow = false;
@@ -1077,6 +1440,7 @@ export class TerrainChunkManager {
     quality: QualityLevel,
     cameraPos: THREE.Vector3,
     dirtyChunkCoords?: [number, number][],
+    objects?: readonly SceneObject[],
   ): void {
     if (!terrain || !terrain.enabled) {
       this.group.visible = false;
@@ -1091,16 +1455,22 @@ export class TerrainChunkManager {
     this.uniforms.uSnowColor.value.set(terrain.snowColor);
     this.uniforms.uCliffCos.value = Math.cos(THREE.MathUtils.degToRad(terrain.cliffAngle));
     this.uniforms.uSnowHeight.value = terrain.snowHeight;
-    this.grassMat.color.set(terrain.grassColor).multiplyScalar(1.06);
+    this.grassMat.color.set(terrain.grassColor).lerp(new THREE.Color('#ffffff'), 0.25);
     this.rockMat.color.set(terrain.rockColor);
 
-    const dataSignature = `${terrain.heightsB64?.length ?? 0}_${terrain.heightsB64?.slice(0, 32) ?? ''}_${terrain.heightsB64?.slice(-32) ?? ''}_${terrain.splatB64?.slice(0, 24) ?? ''}_${terrain.splatB64?.slice(-24) ?? ''}`;
+    const waterBodies = extractWaterFootprints(objects);
+    const blockers = extractBuildingFootprints(objects);
+    const waterSig = computeWaterCarveSignature(waterBodies);
+    const blockerSig = blockers.map((b) => `${b.x.toFixed(1)},${b.z.toFixed(1)},${b.halfW.toFixed(1)}`).join(';');
+
+    const baseSig = `${terrain.heightsB64?.length ?? 0}_${terrain.heightsB64?.slice(0, 32) ?? ''}_${terrain.heightsB64?.slice(-32) ?? ''}_${terrain.splatB64?.slice(0, 24) ?? ''}_${terrain.splatB64?.slice(-24) ?? ''}`;
+    const dataSignature = `${baseSig}||${waterSig}`;
     const fullDataChanged = dataSignature !== this.lastSignature;
     const dirtySet = dirtyChunkCoords
       ? new Set(dirtyChunkCoords.map(([cx, cz]) => `${cx},${cz}`))
       : null;
 
-    const heights = getTerrainHeightGrid(terrain);
+    const heights = getEffectiveTerrainHeightGrid(terrain, waterBodies);
     const splat = getTerrainSplatGrid(terrain);
 
     let rebuiltAny = false;
@@ -1111,7 +1481,7 @@ export class TerrainChunkManager {
         !slot.mesh.geometry ||
         slot.mesh.geometry.attributes.position === undefined ||
         targetLod !== slot.lod ||
-        (dirtySet ? dirtySet.has(`${slot.cx},${slot.cz}`) : fullDataChanged);
+        (dirtySet && !fullDataChanged ? dirtySet.has(`${slot.cx},${slot.cz}`) : fullDataChanged);
 
       if (needsBuild) {
         slot.lod = targetLod;
@@ -1126,14 +1496,13 @@ export class TerrainChunkManager {
       this.lastSignature = dataSignature;
     }
 
-    // Update near-camera GPU instanced scatter when camera shifts > 12m or terrain/quality changes
     const camMovedFar = Math.hypot(
       cameraPos.x - this.lastScatterPos.x,
       cameraPos.z - this.lastScatterPos.z,
     ) > 12;
-    const scatterSig = `${dataSignature}_${quality}_${terrain.scatterDensity}_${terrain.cliffAngle}_${terrain.snowHeight}`;
+    const scatterSig = `${dataSignature}_${blockerSig}_${quality}_${terrain.scatterDensity}_${terrain.cliffAngle}_${terrain.snowHeight}`;
     if (rebuiltAny || camMovedFar || scatterSig !== this.lastScatterSignature) {
-      this.updateScatterInstances(terrain, quality, cameraPos);
+      this.updateScatterInstances(terrain, quality, cameraPos, waterBodies, blockers);
       this.lastScatterPos.copy(cameraPos);
       this.lastScatterSignature = scatterSig;
     }
@@ -1143,6 +1512,7 @@ export class TerrainChunkManager {
     terrain: SceneTerrain | undefined,
     quality: QualityLevel,
     cameraPos: THREE.Vector3,
+    objects?: readonly SceneObject[],
   ): void {
     if (!terrain || !terrain.enabled) return;
     const camMovedFar = Math.hypot(
@@ -1161,7 +1531,7 @@ export class TerrainChunkManager {
     }
 
     if (lodChanged || camMovedFar) {
-      this.update(terrain, quality, cameraPos);
+      this.update(terrain, quality, cameraPos, undefined, objects);
     }
   }
 
@@ -1169,21 +1539,28 @@ export class TerrainChunkManager {
     terrain: SceneTerrain,
     quality: QualityLevel,
     cameraPos: THREE.Vector3,
+    waterBodies: readonly WaterFootprint[],
+    blockers: readonly BuildingFootprint[],
   ): void {
     const density = THREE.MathUtils.clamp(terrain.scatterDensity, 0, 1);
     if (density <= 0.02) {
       this.grassScatter.count = 0;
+      this.flowerStemScatter.count = 0;
+      this.flowerBloomScatter.count = 0;
       this.rockScatter.count = 0;
       this.grassScatter.instanceMatrix.needsUpdate = true;
+      this.flowerStemScatter.instanceMatrix.needsUpdate = true;
+      this.flowerBloomScatter.instanceMatrix.needsUpdate = true;
       this.rockScatter.instanceMatrix.needsUpdate = true;
       return;
     }
 
-    const scatterRadius = quality === 'low' ? 42 : quality === 'medium' ? 68 : 92;
-    const maxGrass = Math.floor((quality === 'low' ? 650 : quality === 'medium' ? 1400 : 2200) * density);
-    const maxRocks = Math.floor((quality === 'low' ? 120 : quality === 'medium' ? 240 : 400) * density);
+    const scatterRadius = quality === 'low' ? 38 : quality === 'medium' ? 58 : 78;
+    const maxGrass = Math.floor((quality === 'low' ? 850 : quality === 'medium' ? 1850 : 2800) * density);
+    const maxFlowers = Math.floor((quality === 'low' ? 75 : quality === 'medium' ? 160 : 260) * density);
+    const maxRocks = Math.floor((quality === 'low' ? 20 : quality === 'medium' ? 36 : 52) * Math.max(0.45, density));
 
-    const cellSpacing = quality === 'low' ? 4.4 : quality === 'medium' ? 3.5 : 2.9;
+    const cellSpacing = quality === 'low' ? 3.2 : quality === 'medium' ? 2.4 : 1.95;
     const minX = Math.max(-TERRAIN_HALF + 2, Math.floor((cameraPos.x - scatterRadius) / cellSpacing) * cellSpacing);
     const maxX = Math.min(TERRAIN_HALF - 2, Math.ceil((cameraPos.x + scatterRadius) / cellSpacing) * cellSpacing);
     const minZ = Math.max(-TERRAIN_HALF + 2, Math.floor((cameraPos.z - scatterRadius) / cellSpacing) * cellSpacing);
@@ -1191,7 +1568,17 @@ export class TerrainChunkManager {
 
     const cliffCos = Math.cos(THREE.MathUtils.degToRad(terrain.cliffAngle));
     const dummy = new THREE.Object3D();
+    const slopeQuat = new THREE.Quaternion();
+    const yawQuat = new THREE.Quaternion();
+    const upVec = new THREE.Vector3(0, 1, 0);
+    const surfNorm = new THREE.Vector3();
+    const flowerPalette = ['#FFF7ED', '#FACC15', '#FB7185', '#C084FC', '#38BDF8', '#FB923C'].map(
+      (hex) => new THREE.Color(hex),
+    );
+    const tmpTint = new THREE.Color();
+
     let gCount = 0;
+    let fCount = 0;
     let rCount = 0;
 
     for (let z = minZ; z <= maxZ; z += cellSpacing) {
@@ -1205,38 +1592,88 @@ export class TerrainChunkManager {
         const h2 = hash2(ix, iz, terrain.seed + 202);
         const h3 = hash2(ix, iz, terrain.seed + 303);
 
-        const wx = x + (h1 - 0.5) * cellSpacing * 0.85;
-        const wz = z + (h2 - 0.5) * cellSpacing * 0.85;
+        const wx = x + (h1 - 0.5) * cellSpacing * 0.88;
+        const wz = z + (h2 - 0.5) * cellSpacing * 0.88;
         if (Math.abs(wx) > TERRAIN_HALF - 1 || Math.abs(wz) > TERRAIN_HALF - 1) continue;
 
-        const wy = sampleTerrainHeightAt(terrain, wx, wz);
-        const normal = sampleTerrainNormalAt(terrain, wx, wz);
-        const slopeNy = normal[1];
-        const fadeEdge = 1 - THREE.MathUtils.smoothstep(dist, scatterRadius * 0.72, scatterRadius);
+        // Strictly avoid buildings, roads & structures
+        if (isPointBlockedByBuilding(wx, wz, blockers, 0.72)) continue;
 
-        // Place field pebbles on rocky/sloped or dirt-rich spots
-        if (rCount < maxRocks && h3 > 0.84 && wy > -4 && wy < terrain.snowHeight + 8) {
-          const s = (0.7 + h1 * 1.1) * Math.max(0.2, fadeEdge);
-          dummy.position.set(wx, wy - 0.04, wz);
-          dummy.rotation.set(h2 * 0.4, h3 * Math.PI * 2, h1 * 0.4);
-          dummy.scale.set(s, s * (0.7 + h2 * 0.5), s);
-          dummy.updateMatrix();
-          this.rockScatter.setMatrixAt(rCount++, dummy.matrix);
+        const waterInfo = waterBodies.length > 0 ? distanceToNearestWater(wx, wz, waterBodies) : null;
+        // Strictly avoid water interior & submerged beds
+        if (waterInfo && waterInfo.distMeters < 0.05) continue;
+
+        const wy = sampleTerrainHeightAt(terrain, wx, wz, waterBodies);
+        if (waterInfo && waterInfo.distMeters < 6 && wy <= waterInfo.nearestWaterY + 0.03) {
           continue;
         }
 
-        // Place grass tufts only on grassy non-cliff terrain above shoreline and below snow
-        if (
-          gCount < maxGrass &&
-          wy > 0.2 &&
-          wy < terrain.snowHeight - 1.5 &&
-          slopeNy > cliffCos + 0.06 &&
-          h3 < 0.78
-        ) {
-          const s = (0.85 + h1 * 0.9) * Math.max(0.25, fadeEdge);
-          dummy.position.set(wx, wy - 0.03, wz);
-          dummy.rotation.set(0, h2 * Math.PI * 2, 0);
-          dummy.scale.set(s, s * (0.75 + h3 * 0.65), s);
+        const normal = sampleTerrainNormalAt(terrain, wx, wz, waterBodies);
+        const slopeNy = normal[1];
+        const fadeEdge = 1 - THREE.MathUtils.smoothstep(dist, scatterRadius * 0.72, scatterRadius);
+
+        // 1. Only a few small rocks along shorelines (or sparse steep rocky hillsides if no water)
+        if (rCount < maxRocks) {
+          const isShoreRockZone =
+            waterInfo !== null &&
+            waterInfo.distMeters >= 0.08 &&
+            waterInfo.distMeters <= 3.1 &&
+            wy >= waterInfo.nearestWaterY + 0.02 &&
+            wy <= waterInfo.nearestWaterY + 1.35 &&
+            h3 > 0.84;
+          const isCliffAccent =
+            waterInfo === null &&
+            slopeNy < Math.max(0.55, cliffCos + 0.05) &&
+            wy > -2 &&
+            wy < terrain.snowHeight + 6 &&
+            h3 > 0.94;
+
+          if (isShoreRockZone || isCliffAccent) {
+            const s = (0.55 + h1 * 0.85) * Math.max(0.35, fadeEdge);
+            dummy.position.set(wx, wy - 0.05 * s, wz);
+            dummy.rotation.set((h2 - 0.5) * 0.3, h3 * Math.PI * 2, (h1 - 0.5) * 0.3);
+            dummy.scale.set(s, s * (0.65 + h2 * 0.45), s);
+            dummy.updateMatrix();
+            this.rockScatter.setMatrixAt(rCount++, dummy.matrix);
+            continue;
+          }
+        }
+
+        // Skip vegetation on cliffs, snowline, or submerged below shore edge
+        const minDryY = waterInfo ? -Infinity : terrain.preset === 'island' || terrain.preset === 'valley' ? 0.2 : -1.5;
+        if (wy <= minDryY || wy >= terrain.snowHeight - 1.5 || slopeNy <= cliffCos + 0.08) {
+          continue;
+        }
+        if (waterInfo && waterInfo.distMeters < 0.75) {
+          continue;
+        }
+
+        // Smooth partial slope alignment so grass & flowers follow hillside terrain naturally without floating
+        surfNorm.set(normal[0], normal[1], normal[2]).lerp(upVec, 0.55).normalize();
+        slopeQuat.setFromUnitVectors(upVec, surfNorm);
+        yawQuat.setFromAxisAngle(upVec, h2 * Math.PI * 2);
+
+        // 2. Scattered curved wildflowers in sunny grassy meadows
+        if (fCount < maxFlowers && h3 > 0.74 && h3 < 0.86) {
+          const fs = (0.78 + h1 * 0.52) * Math.max(0.35, fadeEdge);
+          dummy.position.set(wx, wy - 0.015, wz);
+          dummy.quaternion.copy(slopeQuat).multiply(yawQuat);
+          dummy.scale.set(fs, fs * (0.85 + h2 * 0.35), fs);
+          dummy.updateMatrix();
+          this.flowerStemScatter.setMatrixAt(fCount, dummy.matrix);
+          this.flowerBloomScatter.setMatrixAt(fCount, dummy.matrix);
+          tmpTint.copy(flowerPalette[Math.floor(h1 * flowerPalette.length) % flowerPalette.length]);
+          this.flowerBloomScatter.setColorAt(fCount, tmpTint);
+          fCount++;
+          continue;
+        }
+
+        // 3. Dense, thin, small grass blade clumps
+        if (gCount < maxGrass && h3 <= 0.78) {
+          const gs = (0.72 + h1 * 0.65) * Math.max(0.35, fadeEdge);
+          dummy.position.set(wx, wy - 0.02, wz);
+          dummy.quaternion.copy(slopeQuat).multiply(yawQuat);
+          dummy.scale.set(gs, gs * (0.72 + h3 * 0.58), gs);
           dummy.updateMatrix();
           this.grassScatter.setMatrixAt(gCount++, dummy.matrix);
         }
@@ -1244,17 +1681,27 @@ export class TerrainChunkManager {
     }
 
     this.grassScatter.count = gCount;
+    this.flowerStemScatter.count = fCount;
+    this.flowerBloomScatter.count = fCount;
     this.rockScatter.count = rCount;
     this.grassScatter.instanceMatrix.needsUpdate = true;
+    this.flowerStemScatter.instanceMatrix.needsUpdate = true;
+    this.flowerBloomScatter.instanceMatrix.needsUpdate = true;
+    if (this.flowerBloomScatter.instanceColor) {
+      this.flowerBloomScatter.instanceColor.needsUpdate = true;
+    }
     this.rockScatter.instanceMatrix.needsUpdate = true;
   }
 
   /**
    * Builds a clean standard-material export Group with baked vertex colors for GLB export.
    */
-  public createExportClone(terrain: SceneTerrain | undefined): THREE.Group | null {
+  public createExportClone(
+    terrain: SceneTerrain | undefined,
+    objects?: readonly SceneObject[],
+  ): THREE.Group | null {
     if (!terrain || !terrain.enabled) return null;
-    const heights = getTerrainHeightGrid(terrain);
+    const heights = getEffectiveTerrainHeightGrid(terrain, objects);
     const splat = getTerrainSplatGrid(terrain);
     const expGroup = new THREE.Group();
     expGroup.name = 'OpenWorldTerrain';
@@ -1324,6 +1771,10 @@ export class TerrainChunkManager {
     this.material.dispose();
     this.grassScatter.geometry.dispose();
     this.grassMat.dispose();
+    this.flowerStemScatter.geometry.dispose();
+    this.flowerStemMat.dispose();
+    this.flowerBloomScatter.geometry.dispose();
+    this.flowerBloomMat.dispose();
     this.rockScatter.geometry.dispose();
     this.rockMat.dispose();
   }

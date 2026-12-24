@@ -27,10 +27,12 @@ import {
   applyTerrainBrushStroke,
   cloneTerrain,
   createDefaultTerrain,
+  extractWaterFootprints,
   sampleTerrainHeightAt,
   sampleTerrainNormalAt,
   sanitizeTerrainPatch,
 } from '@/lib/terrain';
+import { auditAndFixScene } from '@/lib/scene-audit';
 import {
   canEditObjectMesh,
   convertObjectToEditableMesh,
@@ -1092,6 +1094,20 @@ export const AGENT_FUNCTION_DECLARATIONS = [
     },
   },
   {
+    name: 'check_and_fix_scene',
+    description:
+      'Audit the 3D scene after building and automatically fix floating objects, rocks placed in water (moving them to dry shorelines), bare/dark trees, and any legacy foliage blobs stacked over trees.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        autoFix: {
+          type: 'BOOLEAN',
+          description: 'Defaults to true. When true, repairs detected issues immediately.',
+        },
+      },
+    },
+  },
+  {
     name: 'report_missing_tool',
     description:
       'Log a missing app capability to the Wishlist page whenever the user asks for something no tool supports (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a web URL directly, skeletal rigging, or un-uploaded logos/GLB files). Note: 500x500 sculpted terrain, realistic animated water, trees, and PBR textures ARE supported. Never pretend an unsupported feature was done.',
@@ -1287,6 +1303,8 @@ export function describeToolCall(name: string, args: Record<string, unknown>): s
       return `Inspect ${String(args.targetId ?? args.targetKind ?? 'selected')} parameters`;
     case 'set_parameters':
       return `Customize ${String(args.targetId ?? args.targetKind ?? 'selected')}`;
+    case 'check_and_fix_scene':
+      return 'Check & fix floating objects, water rocks, and trees';
     case 'report_missing_tool':
       return `Save to Wishlist: ${String(args.capability ?? 'feature').slice(0, 28)}`;
     default:
@@ -1470,6 +1488,17 @@ export async function executeAgentTool(
               ? item.placeOnTerrain === true
               : args.placeOnTerrain === true;
           const rawVec = pos as Vec3Tuple;
+          const sampledSurfaceY =
+            groundSnap && activeTerrain?.enabled
+              ? type === 'water' || material === 'water'
+                ? sampleTerrainHeightAt(activeTerrain, rawVec[0], rawVec[2])
+                : sampleTerrainHeightAt(
+                    activeTerrain,
+                    rawVec[0],
+                    rawVec[2],
+                    extractWaterFootprints([...current, ...newObjs]),
+                  )
+              : 0;
           const finalPos: Vec3Tuple =
             groundSnap && activeTerrain?.enabled
               ? roundVec3(
@@ -1477,7 +1506,7 @@ export async function executeAgentTool(
                     rawVec[0],
                     Math.max(
                       MIN_COORD_Y,
-                      Math.min(MAX_COORD_Y, rawVec[1] + sampleTerrainHeightAt(activeTerrain, rawVec[0], rawVec[2])),
+                      Math.min(MAX_COORD_Y, rawVec[1] + sampledSurfaceY),
                     ),
                     rawVec[2],
                   ],
@@ -1579,12 +1608,16 @@ export async function executeAgentTool(
             }
             const activeTerrain = ctx.getTerrain?.();
             if (patch.placeOnTerrain === true && activeTerrain?.enabled) {
+              const isWater = target.type === 'water' || target.material === 'water';
+              const terrainY = isWater
+                ? sampleTerrainHeightAt(activeTerrain, p[0], p[2])
+                : sampleTerrainHeightAt(activeTerrain, p[0], p[2], extractWaterFootprints(nextObjects));
               target.position = roundVec3(
                 [
                   p[0],
                   Math.max(
                     MIN_COORD_Y,
-                    Math.min(MAX_COORD_Y, p[1] + sampleTerrainHeightAt(activeTerrain, p[0], p[2])),
+                    Math.min(MAX_COORD_Y, p[1] + terrainY),
                   ),
                   p[2],
                 ],
@@ -1989,11 +2022,24 @@ export async function executeAgentTool(
           typeof rawPos[2] === 'number' && Number.isFinite(rawPos[2])
             ? roundNum(Math.max(-MAX_COORD_XZ, Math.min(MAX_COORD_XZ, rawPos[2])), 3)
             : 0;
+        const currentForTree = ctx.getObjects();
         const activeTerrain = ctx.getTerrain?.();
         const y =
           args.placeOnTerrain === true && activeTerrain?.enabled
             ? roundNum(
-                Math.max(MIN_COORD_Y, Math.min(MAX_COORD_Y, rawY + sampleTerrainHeightAt(activeTerrain, x, z))),
+                Math.max(
+                  MIN_COORD_Y,
+                  Math.min(
+                    MAX_COORD_Y,
+                    rawY +
+                      sampleTerrainHeightAt(
+                        activeTerrain,
+                        x,
+                        z,
+                        extractWaterFootprints(currentForTree),
+                      ),
+                  ),
+                ),
                 3,
               )
             : rawY;
@@ -2113,11 +2159,24 @@ export async function executeAgentTool(
           typeof rawPos[1] === 'number' && Number.isFinite(rawPos[1])
             ? roundNum(Math.max(MIN_COORD_Y, Math.min(MAX_COORD_Y, rawPos[1])), 3)
             : 0;
+        const currentForNature = ctx.getObjects();
         const activeTerrain = ctx.getTerrain?.();
         const y =
           args.placeOnTerrain === true && activeTerrain?.enabled
             ? roundNum(
-                Math.max(MIN_COORD_Y, Math.min(MAX_COORD_Y, rawY + sampleTerrainHeightAt(activeTerrain, x, z))),
+                Math.max(
+                  MIN_COORD_Y,
+                  Math.min(
+                    MAX_COORD_Y,
+                    rawY +
+                      sampleTerrainHeightAt(
+                        activeTerrain,
+                        x,
+                        z,
+                        extractWaterFootprints(currentForNature),
+                      ),
+                  ),
+                ),
                 3,
               )
             : rawY;
@@ -2337,7 +2396,16 @@ export async function executeAgentTool(
                   basePos[0],
                   Math.max(
                     MIN_COORD_Y,
-                    Math.min(MAX_COORD_Y, basePos[1] + sampleTerrainHeightAt(activeTerrain, basePos[0], basePos[2])),
+                    Math.min(
+                      MAX_COORD_Y,
+                      basePos[1] +
+                        sampleTerrainHeightAt(
+                          activeTerrain,
+                          basePos[0],
+                          basePos[2],
+                          extractWaterFootprints(current),
+                        ),
+                    ),
                   ),
                   basePos[2],
                 ],
@@ -3509,6 +3577,7 @@ export async function executeAgentTool(
           };
         }
         const curr = ctx.getTerrain?.();
+        const waterBodies = extractWaterFootprints(ctx.getObjects());
         const samples = points.map((pt) => {
           const arr = Array.isArray(pt) ? pt : [0, 0];
           const x = typeof arr[0] === 'number' && Number.isFinite(arr[0]) ? Math.max(-WORLD_HALF, Math.min(WORLD_HALF, arr[0])) : 0;
@@ -3516,8 +3585,8 @@ export async function executeAgentTool(
           if (!curr?.enabled) {
             return { x: roundNum(x, 2), z: roundNum(z, 2), y: 0, slopeDeg: 0 };
           }
-          const y = roundNum(sampleTerrainHeightAt(curr, x, z), 3);
-          const n = sampleTerrainNormalAt(curr, x, z);
+          const y = roundNum(sampleTerrainHeightAt(curr, x, z, waterBodies), 3);
+          const n = sampleTerrainNormalAt(curr, x, z, waterBodies);
           const slopeDeg = roundNum((Math.acos(Math.max(-1, Math.min(1, n[1]))) * 180) / Math.PI, 1);
           return { x: roundNum(x, 2), z: roundNum(z, 2), y, slopeDeg };
         });
@@ -3686,6 +3755,37 @@ export async function executeAgentTool(
             applied: writeRes.applied ?? [],
             warnings: writeRes.warnings ?? [],
             parameters: refreshed.ok ? refreshed.parameters : writeRes.updatedSnapshot,
+          },
+        };
+      }
+
+      case 'check_and_fix_scene': {
+        const autoFix = args.autoFix !== false;
+        const currObjects = ctx.getObjects();
+        const currTerrain = ctx.getTerrain?.();
+        const result = auditAndFixScene(currObjects, currTerrain, { autoFix });
+        const totalFixed =
+          result.report.fixedFloatingCount +
+          result.report.fixedRocksInWaterCount +
+          result.report.fixedBareTreesCount +
+          result.report.removedTreeBlobsCount;
+
+        if (autoFix && totalFixed > 0) {
+          ctx.applyObjectsAndAnimation(result.objects);
+        }
+
+        const summaryLabel =
+          totalFixed > 0
+            ? `Scene check: fixed ${totalFixed} issue${totalFixed === 1 ? '' : 's'}`
+            : 'Scene check: all objects grounded & healthy';
+
+        return {
+          ok: true,
+          toolName: name,
+          label: summaryLabel,
+          mutated: autoFix && totalFixed > 0,
+          response: {
+            ...result.report,
           },
         };
       }
