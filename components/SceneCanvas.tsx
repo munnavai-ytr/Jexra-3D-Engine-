@@ -1200,8 +1200,6 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       originGroup.visible = shouldShowGrid();
       scene.add(originGroup);
 
-      ensureAoPipeline(width, height);
-
       // OrbitControls
       const orbitControls = new OrbitControls(camera, renderer.domElement);
       orbitControls.enableDamping = !isSoftwareGl;
@@ -1396,6 +1394,31 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       let hasNatureObjects = false;
       const waterStartMs = performance.now();
       let isExportingPng = false;
+      let videoExportBackup: {
+        width: number;
+        height: number;
+        pixelRatio: number;
+        aspect: number;
+        quality: QualityLevel;
+        camPos: THREE.Vector3;
+        camTarget: THREE.Vector3;
+        gridVis: boolean;
+        originVis: boolean;
+        floorVis: boolean;
+        boxVis: boolean;
+        gizmoVis: boolean;
+        lightHelpersVis: boolean;
+        camHelpersVis: boolean;
+        editOverlayVis: boolean;
+        fov: number;
+        dofEnabled: boolean;
+        dofFocus: number;
+        dofAperture: number;
+        dofMaxblur: number;
+        bg: THREE.Scene['background'];
+        fog: THREE.Scene['fog'];
+      } | null = null;
+      ensureAoPipeline(width, height);
       const appliedOffsets = new Map<string, THREE.Vector3>();
       let fpsFrameCount = 0;
       let fpsElapsedMs = 0;
@@ -3985,31 +4008,6 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           );
         });
       }
-
-      let videoExportBackup: {
-        width: number;
-        height: number;
-        pixelRatio: number;
-        aspect: number;
-        quality: QualityLevel;
-        camPos: THREE.Vector3;
-        camTarget: THREE.Vector3;
-        gridVis: boolean;
-        originVis: boolean;
-        floorVis: boolean;
-        boxVis: boolean;
-        gizmoVis: boolean;
-        lightHelpersVis: boolean;
-        camHelpersVis: boolean;
-        editOverlayVis: boolean;
-        fov: number;
-        dofEnabled: boolean;
-        dofFocus: number;
-        dofAperture: number;
-        dofMaxblur: number;
-        bg: THREE.Scene['background'];
-        fog: THREE.Scene['fog'];
-      } | null = null;
 
       function getCameraPose(): { position: Vec3Tuple; target: Vec3Tuple; fov: number } {
         return {
