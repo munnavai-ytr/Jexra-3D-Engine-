@@ -123,6 +123,7 @@ export interface AgentRunCallbacks {
 }
 
 const BUILDER_OR_TERRAIN_TOOLS = new Set<string>([
+  'build_object',
   'build_building',
   'build_castle',
   'build_bridge',
@@ -183,7 +184,7 @@ General quality rules:
   * Castle: load "builders" and call build_castle (do NOT build from loose cylinders!)
   * Bridge: load "builders" and call build_bridge (do NOT build from loose boxes!)
   * Road / Fence: load "builders" and call build_road / build_fence with [x, z] points
-  * Car: >= 8 parts (roundedBox lower body + cabin with metal/plastic, glass windshield, 4 torus or cylinder wheels lying on side with rotation [1.5708, 0, 0], 2 headlights)
+  * Vehicle (car, sedan, sports car, SUV, pickup, bus, truck, motorcycle): load "builders" and ALWAYS call build_object (do NOT build vehicles from loose shapes!)
   * Table: >= 5 parts (wood tabletop + 4 wood legs resting flush at y = 0)
   * Chair: >= 6 parts (seat, backrest, 4 legs)
 - If asked for multiple things, place them side by side with clear spacing so they don't overlap.
@@ -427,6 +428,8 @@ const KEEP_RESPONSE_KEYS = new Set<string>([
   'modifierId',
   'assetId',
   'ids',
+  'detachedGroupParts',
+  'detachedGroupPartsCount',
   'loadedGroups',
   'newlyLoaded',
   'objectCount',
@@ -1108,21 +1111,42 @@ export async function runAgentLoop({
         const fixes = Array.isArray((auditRes.response as { fixes?: unknown }).fixes)
           ? ((auditRes.response as { fixes: string[] }).fixes)
           : [];
+        const detachedParts = Array.isArray(
+          (auditRes.response as { detachedGroupParts?: unknown }).detachedGroupParts,
+        )
+          ? ((auditRes.response as {
+              detachedGroupParts: { id: string; name: string; groupId: string }[];
+            }).detachedGroupParts)
+          : [];
         pushCheck(
           `post_build_audit_${checkpoint.requestsUsed}`,
           auditRes.label,
           auditRes.ok ? 'done' : 'error',
           'check_and_fix_scene',
         );
-        if (fixes.length > 0 && checkpoint.requestsUsed < maxRequests) {
+        if ((fixes.length > 0 || detachedParts.length > 0) && checkpoint.requestsUsed < maxRequests) {
+          const notes: string[] = [];
+          if (fixes.length > 0) {
+            notes.push(
+              `Post-build check automatically fixed these issues before rendering: ${fixes.slice(0, 8).join('; ')}.`,
+            );
+          }
+          if (detachedParts.length > 0) {
+            const listed = detachedParts
+              .slice(0, 10)
+              .map((p) => `${p.name} (id="${p.id}", groupId="${p.groupId}")`)
+              .join('; ');
+            notes.push(
+              `Warning: ${detachedParts.length} part(s) inside a group touch no other part in their group (NOT moved automatically): ${listed}. Connect them cleanly with update_objects before finishing if they belong to that group.`,
+            );
+          }
           checkpoint.contents.push({
             role: 'user',
-            parts: [
-              {
-                text: `Post-build check automatically fixed these issues before rendering: ${fixes.slice(0, 8).join('; ')}. Keep this accurate in your final summary.`,
-              },
-            ],
+            parts: [{ text: `${notes.join('\n')} Keep this accurate in your final summary.` }],
           });
+          if (detachedParts.length > 0 && !(selfCheckEnabled && (checkpoint.createdObjectIds.length >= 5 || Boolean(checkpoint.usedBuilderOrTerrain)))) {
+            continue;
+          }
         }
       }
 
@@ -1194,6 +1218,12 @@ export async function runAgentLoop({
       const failedSet = new Set(checkpoint.failedTools ?? []);
       const hasSkippedSteps = items.some((i) => i.status === 'skipped');
       const hasBuildSuccess = [
+        'build_object',
+        'build_building',
+        'build_castle',
+        'build_bridge',
+        'build_road',
+        'build_fence',
         'add_shapes',
         'update_objects',
         'delete_objects',

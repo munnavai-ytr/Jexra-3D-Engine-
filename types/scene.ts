@@ -147,6 +147,7 @@ export type MaterialPresetId =
   | 'matte'
   | 'plastic'
   | 'metal'
+  | 'carPaint'
   | 'glass'
   | 'wood'
   | 'brick'
@@ -389,6 +390,46 @@ export interface SceneObject {
   natureSeed?: number;
 }
 
+export type ObjectBuilderCategory = 'vehicle';
+
+export type VehicleStyleId =
+  | 'sedan'
+  | 'sports'
+  | 'suv'
+  | 'pickup'
+  | 'bus'
+  | 'truck'
+  | 'motorcycle';
+
+export interface VehicleBuilderSettings {
+  style: VehicleStyleId;
+  color: string;
+  length: number;
+  width: number;
+  height: number;
+  wheelSize: number;
+}
+
+export interface GeneratedBuilderPartRef {
+  id: string;
+  type: PrimitiveShapeType;
+  localPos: Vec3Tuple;
+  localRot: Vec3Tuple;
+  scale: Vec3Tuple;
+  color: string;
+  material?: MaterialPresetId;
+}
+
+export interface ObjectBuilderGroupMeta {
+  category: ObjectBuilderCategory;
+  settings: VehicleBuilderSettings;
+  position: Vec3Tuple;
+  rotationY: number;
+  parts: GeneratedBuilderPartRef[];
+}
+
+export type GroupBuildersMap = Record<string, ObjectBuilderGroupMeta>;
+
 export interface MyLibraryItem {
   id: string;
   name: string;
@@ -398,6 +439,7 @@ export interface MyLibraryItem {
   itemCount: number;
   objects: SceneObject[];
   groupModifiers?: ModifierItem[];
+  groupBuilder?: ObjectBuilderGroupMeta;
   createdAt: number;
 }
 
@@ -418,6 +460,7 @@ export interface SceneProject {
   updatedAt: number;
   objects: SceneObject[];
   groupModifiers?: GroupModifiersMap;
+  groupBuilders?: GroupBuildersMap;
   lights?: SceneLight[];
   cameras?: SceneCamera[];
   activeCameraId?: string | null;
@@ -432,4 +475,5 @@ export interface StudioSettings {
   snapToGrid: boolean;
   showShadows: boolean;
   quality: QualityLevel;
+  walkCollision?: boolean;
 }

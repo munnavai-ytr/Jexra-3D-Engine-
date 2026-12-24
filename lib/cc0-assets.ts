@@ -287,7 +287,7 @@ function buildGpuTexture(
   tex.wrapT = THREE.RepeatWrapping;
   // ImageBitmap decoded with flipY needs flipY=false on WebGL upload
   tex.flipY = !(typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap);
-  tex.anisotropy = Math.min(8, Math.max(1, anisotropy));
+  tex.anisotropy = Math.min(16, Math.max(1, anisotropy));
   tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   tex.generateMipmaps = true;
   tex.minFilter = THREE.LinearMipmapLinearFilter;

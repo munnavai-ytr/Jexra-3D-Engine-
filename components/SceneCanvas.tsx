@@ -12,11 +12,13 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   CameraNavMode,
   EditModeState,
   EditableMeshData,
   EnvironmentPresetId,
+  GroupBuildersMap,
   GroupModifiersMap,
   MaterialOverride,
   MaterialPresetId,
@@ -170,6 +172,7 @@ export interface MoveJoystickInput {
 interface SceneCanvasProps {
   objects: SceneObject[];
   groupModifiers?: GroupModifiersMap;
+  groupBuilders?: GroupBuildersMap;
   lights?: SceneLight[];
   selectedLightId?: string | null;
   cameras?: SceneCamera[];
@@ -232,8 +235,8 @@ const AO_COMPOSITE_SHADER = {
     tDiffuse: { value: null },
     tDepth: { value: null },
     resolution: { value: new THREE.Vector2(1, 1) },
-    cameraNear: { value: 0.1 },
-    cameraFar: { value: 140 },
+    cameraNear: { value: 0.35 },
+    cameraFar: { value: 750 },
     aoStrength: { value: 0.34 },
   },
   vertexShader: /* glsl */ `
@@ -366,10 +369,28 @@ function createPrimitiveMesh(
       configurePatchBlend: applyGrassPatchBlend,
       override: ov,
     });
+    const isHorizontalMarkingPlane =
+      item.type === 'plane' &&
+      !isWaterSurface &&
+      !isLargeGrassPatch &&
+      matPreset !== 'road' &&
+      matPreset !== 'glass' &&
+      !hasOpacityOverride;
     if (isGroundSurface) {
-      applyGroundAntiTiling(stdMat, getMaterialTileSize(matPreset));
+      const groundMat = stdMat.clone();
+      groundMat.userData = { ...(stdMat.userData ?? {}), isShared: false };
+      applyGroundAntiTiling(groundMat, getMaterialTileSize(matPreset), matPreset);
+      mat = groundMat;
+    } else if (isHorizontalMarkingPlane) {
+      const markingMat = stdMat.clone();
+      markingMat.userData = { ...(stdMat.userData ?? {}), isShared: false };
+      markingMat.polygonOffset = true;
+      markingMat.polygonOffsetFactor = -4;
+      markingMat.polygonOffsetUnits = -4;
+      mat = markingMat;
+    } else {
+      mat = stdMat;
     }
-    mat = stdMat;
     isTransparent =
       !isGroundSurface &&
       (matPreset === 'glass' || matPreset === 'water' || isLargeGrassPatch || hasOpacityOverride);
@@ -387,14 +408,15 @@ function createPrimitiveMesh(
     matPreset === 'grass' &&
     Math.max(Math.abs(item.scale[0]), Math.abs(item.scale[1])) >= 3.5;
 
-  // Explicit renderOrder guarantees ground (-2), contact decals (0), water (10) & glass (20) sort cleanly
+  // Explicit renderOrder separates static ground (-3/-2), lawn (0), roads (1), markings (4), water (10) & glass (20)
   if (matPreset === 'glass') mesh.renderOrder = 20;
   else if (isWaterSurface) mesh.renderOrder = 10;
   else if (hasOpacityOverride && !isGroundSurface) mesh.renderOrder = 18;
-  else if (isGroundSurface) mesh.renderOrder = -2;
-  else if (isLargeGrassPatch) mesh.renderOrder = 1;
-  else if (item.type === 'plane' && matPreset === 'road') mesh.renderOrder = 2;
-  else if (item.type === 'plane') mesh.renderOrder = 2;
+  else if (isGroundSurface) {
+    mesh.renderOrder = matPreset === 'road' ? 1 : matPreset === 'concrete' ? -2 : -3;
+  } else if (isLargeGrassPatch) mesh.renderOrder = 0;
+  else if (item.type === 'plane' && matPreset === 'road') mesh.renderOrder = 1;
+  else if (item.type === 'plane') mesh.renderOrder = 4;
   else mesh.renderOrder = 0;
 
   const castsShadow =
@@ -554,6 +576,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     {
       objects,
       groupModifiers = {},
+      groupBuilders = {},
       lights = [],
       selectedLightId = null,
       cameras = [],
@@ -602,6 +625,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     const onPathDrawAppendRef = useRef(onPathDrawAppendPoint);
     const objectsRef = useRef(objects);
     const groupModifiersRef = useRef<GroupModifiersMap>(groupModifiers);
+    const groupBuildersRef = useRef<GroupBuildersMap>(groupBuilders);
     const lightsRef = useRef<SceneLight[]>(lights);
     const selectedLightIdRef = useRef<string | null>(selectedLightId);
     const camerasRef = useRef<SceneCamera[]>(cameras);
@@ -635,6 +659,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     onPathDrawAppendRef.current = onPathDrawAppendPoint;
     objectsRef.current = objects;
     groupModifiersRef.current = groupModifiers;
+    groupBuildersRef.current = groupBuilders;
     lightsRef.current = lights;
     selectedLightIdRef.current = selectedLightId;
     camerasRef.current = cameras;
@@ -726,7 +751,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       const width = container.clientWidth || window.innerWidth;
       const height = container.clientHeight || window.innerHeight;
 
-      const camera = new THREE.PerspectiveCamera(45, width / height, 0.15, 1400);
+      const camera = new THREE.PerspectiveCamera(45, width / height, 0.35, 750);
       camera.position.copy(DEFAULT_CAM_POS);
 
       const getTargetPixelRatio = (q: QualityLevel): number => {
@@ -937,6 +962,30 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       const _instQuat = new THREE.Quaternion();
       const _instScale = new THREE.Vector3();
 
+      // Per-group Object Builder geometry batching (merges parts sharing a material while keeping parts pickable/editable)
+      const mergedBuilderGroup = new THREE.Group();
+      mergedBuilderGroup.name = '__merged_builders';
+      scene.add(mergedBuilderGroup);
+      interface MergedPartTriRange {
+        startTri: number;
+        endTri: number;
+        id: string;
+      }
+      const mergedBuilderMeshes: THREE.Mesh[] = [];
+      const mergedBuilderIdSet = new Set<string>();
+
+      // Cached solid collider meshes + scratch vectors for Walk & Fly wall/floor collision
+      const collisionMeshes: THREE.Mesh[] = [];
+      const _colRaycaster = new THREE.Raycaster();
+      const _colOrigin = new THREE.Vector3();
+      const _colDir = new THREE.Vector3();
+      const _colNormal = new THREE.Vector3();
+      const _colNormalMat = new THREE.Matrix3();
+      const _colStepVec = new THREE.Vector3();
+      const _colWallHits: THREE.Intersection[] = [];
+      const _colFloorHits: THREE.Intersection[] = [];
+      const _colWhiskers = [0, 0.55, -0.55, 1.15, -1.15];
+
       // Half-res Depth AO + optional Bokeh DoF pipeline with WebGL2 MSAA render target
       let composer: EffectComposer | null = null;
       let composerTarget: THREE.WebGLRenderTarget | null = null;
@@ -1027,6 +1076,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         if (aoPass) {
           aoPass.uniforms.tDepth.value = depthTarget.texture;
           aoPass.uniforms.resolution.value.set(dw, dh);
+          aoPass.uniforms.cameraNear.value = camera.near;
+          aoPass.uniforms.cameraFar.value = camera.far;
         }
         syncBokehUniforms();
       };
@@ -1088,10 +1139,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       }
       const groundMesh = new THREE.Mesh(groundGeo, groundMat);
       groundMesh.rotation.x = -Math.PI / 2;
-      groundMesh.position.y = -0.016;
+      groundMesh.position.y = -0.045;
       groundMesh.receiveShadow = settingsRef.current.showShadows;
       groundMesh.visible = !(terrainRef.current?.enabled);
-      groundMesh.renderOrder = -3;
+      groundMesh.renderOrder = -4;
       groundMesh.name = '__env_ground';
       scene.add(groundMesh);
 
@@ -1460,7 +1511,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       function getSceneWorldBox(): THREE.Box3 | null {
         _tmpUnion.makeEmpty();
         for (const [id, obj] of objectMap.entries()) {
-          if (!obj.visible && !instancedIdSet.has(id)) continue;
+          if (!obj.visible && !instancedIdSet.has(id) && !mergedBuilderIdSet.has(id)) continue;
           obj.updateMatrixWorld(true);
           _tmpBox.setFromObject(obj);
           if (!_tmpBox.isEmpty()) _tmpUnion.union(_tmpBox);
@@ -1472,7 +1523,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         _tmpUnion.makeEmpty();
         const typeById = new Map(objectsRef.current.map((o) => [o.id, o.type]));
         for (const [id, obj] of objectMap.entries()) {
-          if (!obj.visible && !instancedIdSet.has(id)) continue;
+          if (!obj.visible && !instancedIdSet.has(id) && !mergedBuilderIdSet.has(id)) continue;
           const t = typeById.get(id);
           // Exclude huge ground/water sheets so directional shadow resolution stays sharp on foreground objects
           if (t === 'ground' || t === 'water') continue;
@@ -1524,7 +1575,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             continue;
           }
           const obj = objectMap.get(item.id);
-          if (!obj || (!obj.visible && !instancedIdSet.has(item.id))) continue;
+          if (!obj || (!obj.visible && !instancedIdSet.has(item.id) && !mergedBuilderIdSet.has(item.id))) continue;
           obj.updateMatrixWorld(true);
           _tmpBox.setFromObject(obj);
           if (_tmpBox.isEmpty()) continue;
@@ -1556,18 +1607,18 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
               opacity,
               depthWrite: false,
               polygonOffset: true,
-              polygonOffsetFactor: -1,
-              polygonOffsetUnits: -1,
+              polygonOffsetFactor: -2,
+              polygonOffsetUnits: -2,
             });
             decal = new THREE.Mesh(contactShadowGeo, mat);
             decal.rotation.x = -Math.PI / 2;
-            decal.renderOrder = 0;
+            decal.renderOrder = 1;
             contactShadowPool.push(decal);
             contactShadowGroup.add(decal);
           }
 
           decal.visible = true;
-          decal.position.set(_tmpCenter.x, surfaceY + 0.008, _tmpCenter.z);
+          decal.position.set(_tmpCenter.x, surfaceY + 0.014, _tmpCenter.z);
           decal.scale.set(footprintW, footprintD, 1);
           (decal.material as THREE.MeshBasicMaterial).opacity = opacity;
           usedCount += 1;
@@ -2050,10 +2101,88 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
               const nR = lenH > 1 ? moveRight / lenH : moveRight;
               const nF = lenH > 1 ? moveFwd / lenH : moveFwd;
 
-              camera.position.addScaledVector(_navForward, nF * speed * dt);
-              camera.position.addScaledVector(_navRight, nR * speed * dt);
-              if (navModeNow === 'fly') {
-                camera.position.y += moveUp * speed * 0.85 * dt;
+              _colStepVec
+                .set(0, 0, 0)
+                .addScaledVector(_navForward, nF * speed * dt)
+                .addScaledVector(_navRight, nR * speed * dt);
+
+              const useCollision =
+                settingsRef.current.walkCollision !== false && collisionMeshes.length > 0;
+              if (useCollision) {
+                const playerRadius = 0.45;
+                const distH = Math.hypot(_colStepVec.x, _colStepVec.z);
+                const subSteps = distH > 0.0001 ? Math.min(8, Math.max(1, Math.ceil(distH / 0.22))) : 1;
+                const stepX = _colStepVec.x / subSteps;
+                const stepZ = _colStepVec.z / subSteps;
+                const stepY = navModeNow === 'fly' ? (_colStepVec.y + moveUp * speed * 0.85 * dt) : 0;
+
+                const hOffsets = navModeNow === 'walk' ? [-1.15, -0.45] : [-0.35, 0.1];
+                for (let st = 0; st < subSteps; st++) {
+                  if (Math.hypot(stepX, stepZ) > 1e-5) {
+                    let sx = stepX;
+                    let sz = stepZ;
+                    const baseYaw = Math.atan2(sx, sz);
+                    for (const hOff of hOffsets) {
+                      for (const wAng of _colWhiskers) {
+                        const a = baseYaw + wAng;
+                        _colDir.set(Math.sin(a), 0, Math.cos(a));
+                        _colOrigin.set(camera.position.x, camera.position.y + hOff, camera.position.z);
+                        _colRaycaster.set(_colOrigin, _colDir);
+                        _colRaycaster.near = 0.02;
+                        _colRaycaster.far = playerRadius + Math.hypot(sx, sz) + 0.06;
+                        _colWallHits.length = 0;
+                        _colRaycaster.intersectObjects(collisionMeshes, false, _colWallHits);
+                        if (_colWallHits.length > 0) {
+                          const hit = _colWallHits[0];
+                          if (hit.face) {
+                            _colNormalMat.getNormalMatrix(hit.object.matrixWorld);
+                            _colNormal.copy(hit.face.normal).applyMatrix3(_colNormalMat).normalize();
+                            if (_colNormal.dot(_colDir) > 0) _colNormal.negate();
+                            if (Math.abs(_colNormal.y) < 0.72) {
+                              const nLen = Math.hypot(_colNormal.x, _colNormal.z);
+                              if (nLen > 0.01) {
+                                const nx = _colNormal.x / nLen;
+                                const nz = _colNormal.z / nLen;
+                                // Push outside wall clearance & slide tangentially along wall
+                                if (hit.distance < playerRadius) {
+                                  const push = playerRadius - hit.distance + 0.01;
+                                  camera.position.x += nx * push;
+                                  camera.position.z += nz * push;
+                                }
+                                const intoWall = sx * nx + sz * nz;
+                                if (intoWall < 0) {
+                                  sx -= intoWall * nx;
+                                  sz -= intoWall * nz;
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                    camera.position.x += sx;
+                    camera.position.z += sz;
+                  }
+
+                  if (navModeNow === 'fly' && Math.abs(stepY) > 1e-5) {
+                    const dyStep = stepY / subSteps;
+                    _colDir.set(0, dyStep > 0 ? 1 : -1, 0);
+                    _colOrigin.copy(camera.position);
+                    _colRaycaster.set(_colOrigin, _colDir);
+                    _colRaycaster.near = 0.02;
+                    _colRaycaster.far = 0.45 + Math.abs(dyStep);
+                    _colWallHits.length = 0;
+                    _colRaycaster.intersectObjects(collisionMeshes, false, _colWallHits);
+                    if (_colWallHits.length === 0) {
+                      camera.position.y += dyStep;
+                    }
+                  }
+                }
+              } else {
+                camera.position.add(_colStepVec);
+                if (navModeNow === 'fly') {
+                  camera.position.y += moveUp * speed * 0.85 * dt;
+                }
               }
               renderDirty = true;
             }
@@ -2061,13 +2190,33 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             camera.position.x = THREE.MathUtils.clamp(camera.position.x, -WORLD_HALF + 3, WORLD_HALF - 3);
             camera.position.z = THREE.MathUtils.clamp(camera.position.z, -WORLD_HALF + 3, WORLD_HALF - 3);
 
-            const groundY = sampleTerrainHeightAt(
+            let groundY = sampleTerrainHeightAt(
               terrainRef.current,
               camera.position.x,
               camera.position.z,
               objectsRef.current,
             );
             if (navModeNow === 'walk') {
+              if (settingsRef.current.walkCollision !== false && collisionMeshes.length > 0) {
+                _colOrigin.set(camera.position.x, camera.position.y - 0.65, camera.position.z);
+                _colDir.set(0, -1, 0);
+                _colRaycaster.set(_colOrigin, _colDir);
+                _colRaycaster.near = 0.02;
+                _colRaycaster.far = 8.0;
+                _colFloorHits.length = 0;
+                _colRaycaster.intersectObjects(collisionMeshes, false, _colFloorHits);
+                for (const fh of _colFloorHits) {
+                  if (fh.face) {
+                    _colNormalMat.getNormalMatrix(fh.object.matrixWorld);
+                    _colNormal.copy(fh.face.normal).applyMatrix3(_colNormalMat).normalize();
+                    if (_colNormal.dot(_colDir) > 0) _colNormal.negate();
+                    if (_colNormal.y >= 0.65) {
+                      groundY = Math.max(groundY, fh.point.y);
+                      break;
+                    }
+                  }
+                }
+              }
               const targetEyeY = Math.max(WORLD_MIN_Y + 2, groundY + 1.75);
               if (Math.abs(camera.position.y - targetEyeY) > 0.02) {
                 camera.position.y = THREE.MathUtils.damp(camera.position.y, targetEyeY, 12, dt);
@@ -2385,6 +2534,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         rebuildModifierReplicas(true);
         updateContactShadows();
         fitShadowCameraNow();
+        rebuildCollisionMeshes();
       }
 
       function clearModifierReplicas() {
@@ -2539,6 +2689,152 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
       }
 
+      function clearMergedBuilderBatches() {
+        for (const m of mergedBuilderMeshes) {
+          mergedBuilderGroup.remove(m);
+          m.geometry.dispose();
+        }
+        mergedBuilderMeshes.length = 0;
+        mergedBuilderIdSet.clear();
+      }
+
+      function normalizeBuilderPartGeometry(geo: THREE.BufferGeometry): THREE.BufferGeometry {
+        const g = geo.index ? geo.toNonIndexed() : geo.clone();
+        if (!g.attributes.normal) {
+          g.computeVertexNormals();
+        }
+        const pos = g.attributes.position;
+        if (!g.attributes.uv && pos) {
+          g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(pos.count * 2), 2));
+        }
+        for (const attrName of Object.keys(g.attributes)) {
+          if (attrName !== 'position' && attrName !== 'normal' && attrName !== 'uv') {
+            g.deleteAttribute(attrName);
+          }
+        }
+        return g;
+      }
+
+      function rebuildMergedBuilderBatches() {
+        clearMergedBuilderBatches();
+        if (animateModeRef.current || isGizmoDragging) return;
+
+        const builderGroups = groupBuildersRef.current;
+        const groupIds = Object.keys(builderGroups);
+        if (groupIds.length === 0) return;
+
+        const selectedSet = new Set(selectedIdsRef.current);
+        const activeEditId = editModeRef.current?.active ? editModeRef.current.objectId : null;
+        const hiddenNow = getHiddenOrSuppressedIds(objectsRef.current);
+
+        // Index scene objects by groupId
+        const membersByGroup = new Map<string, SceneObject[]>();
+        for (const item of objectsRef.current) {
+          if (!item.groupId || !builderGroups[item.groupId]) continue;
+          let list = membersByGroup.get(item.groupId);
+          if (!list) {
+            list = [];
+            membersByGroup.set(item.groupId, list);
+          }
+          list.push(item);
+        }
+
+        for (const gid of groupIds) {
+          if (groupModifiersRef.current[gid]?.some((m) => m.enabled)) continue;
+          const members = membersByGroup.get(gid);
+          if (!members || members.length < 2) continue;
+
+          // Un-merge an entire builder group while any part inside it is selected or in Edit Mode
+          if (members.some((m) => selectedSet.has(m.id) || m.id === activeEditId)) continue;
+
+          const buckets = new Map<
+            string,
+            {
+              material: THREE.Material;
+              castShadow: boolean;
+              receiveShadow: boolean;
+              renderOrder: number;
+              entries: Array<{ item: SceneObject; mesh: THREE.Mesh }>;
+            }
+          >();
+
+          for (const item of members) {
+            if (hiddenNow.has(item.id)) continue;
+            if (!isPrimitiveType(item.type)) continue;
+            if (item.editableMesh) continue;
+            if (item.modifiers?.some((m) => m.enabled)) continue;
+            const liveObj = objectMap.get(item.id);
+            if (!(liveObj instanceof THREE.Mesh)) continue;
+            if (Array.isArray(liveObj.material) || !liveObj.material) continue;
+            const mat = liveObj.material;
+            if (mat.transparent || liveObj.userData.isTransparent || liveObj.userData.isWaterShader) {
+              continue;
+            }
+            const bucketKey = `${mat.uuid}|${liveObj.castShadow ? 1 : 0}|${liveObj.receiveShadow ? 1 : 0}|${liveObj.renderOrder}`;
+            let b = buckets.get(bucketKey);
+            if (!b) {
+              b = {
+                material: mat,
+                castShadow: liveObj.castShadow,
+                receiveShadow: liveObj.receiveShadow,
+                renderOrder: liveObj.renderOrder,
+                entries: [],
+              };
+              buckets.set(bucketKey, b);
+            }
+            b.entries.push({ item, mesh: liveObj });
+          }
+
+          for (const bucket of buckets.values()) {
+            if (bucket.entries.length < 2) continue;
+            const geosToMerge: THREE.BufferGeometry[] = [];
+            const partTriRanges: MergedPartTriRange[] = [];
+            let triOffset = 0;
+
+            for (const entry of bucket.entries) {
+              entry.mesh.updateMatrixWorld(true);
+              const normalized = normalizeBuilderPartGeometry(entry.mesh.geometry);
+              normalized.applyMatrix4(entry.mesh.matrixWorld);
+              const triCount = Math.floor((normalized.attributes.position?.count ?? 0) / 3);
+              if (triCount <= 0) {
+                normalized.dispose();
+                continue;
+              }
+              partTriRanges.push({
+                startTri: triOffset,
+                endTri: triOffset + triCount,
+                id: entry.item.id,
+              });
+              triOffset += triCount;
+              geosToMerge.push(normalized);
+            }
+
+            if (geosToMerge.length < 2) {
+              for (const g of geosToMerge) g.dispose();
+              continue;
+            }
+
+            const mergedGeo = mergeGeometries(geosToMerge, false);
+            for (const g of geosToMerge) g.dispose();
+            if (!mergedGeo) continue;
+
+            mergedGeo.computeBoundingSphere();
+            const mergedMesh = new THREE.Mesh(mergedGeo, bucket.material);
+            mergedMesh.castShadow = bucket.castShadow;
+            mergedMesh.receiveShadow = bucket.receiveShadow;
+            mergedMesh.renderOrder = bucket.renderOrder;
+            mergedMesh.userData.partTriRanges = partTriRanges;
+            mergedMesh.userData.builderGroupId = gid;
+            mergedBuilderGroup.add(mergedMesh);
+            mergedBuilderMeshes.push(mergedMesh);
+
+            for (const r of partTriRanges) {
+              mergedBuilderIdSet.add(r.id);
+            }
+          }
+        }
+      }
+
       function clearInstancedBatches() {
         for (const batch of instancedBatches) {
           instancedGroup.remove(batch.mesh);
@@ -2559,6 +2855,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         for (const item of objectsRef.current) {
           if (hiddenNow.has(item.id)) continue;
+          if (mergedBuilderIdSet.has(item.id)) continue;
           if (!isPrimitiveType(item.type)) continue;
           if (selectedSet.has(item.id)) continue;
           const matPreset: MaterialPresetId = item.material ?? 'matte';
@@ -2640,6 +2937,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           instMesh.instanceMatrix.needsUpdate = true;
           instMesh.computeBoundingSphere();
           instMesh.userData.instanceIds = ids;
+          instMesh.userData.skipWalkCollision =
+            sample.type === 'plane' || sample.type === 'ground' || sample.type === 'water' || matPreset === 'road';
 
           instancedGroup.add(instMesh);
           instancedBatches.push({ key, mesh: instMesh, ids, itemMap, items });
@@ -2647,7 +2946,56 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         // Toggle visibility on individual objectMap meshes cleanly
         for (const [id, obj] of objectMap.entries()) {
-          obj.visible = !hiddenNow.has(id) && !instancedIdSet.has(id);
+          obj.visible = !hiddenNow.has(id) && !instancedIdSet.has(id) && !mergedBuilderIdSet.has(id);
+        }
+      }
+
+      function rebuildCollisionMeshes() {
+        collisionMeshes.length = 0;
+        const itemById = new Map(objectsRef.current.map((o) => [o.id, o]));
+        const isSolidFloorOrObstacle = (item: SceneObject): boolean => {
+          if (item.type === 'ground' || item.type === 'water' || item.type === 'plane') return false;
+          if (item.material === 'water') return false;
+          if (item.type === 'nature' && item.natureKind !== 'rockCluster') return false;
+          return true;
+        };
+
+        for (const [id, obj] of objectMap.entries()) {
+          if (!obj.visible) continue;
+          const item = itemById.get(id);
+          if (!item || !isSolidFloorOrObstacle(item)) continue;
+          const isTree = item.type === 'tree';
+          obj.traverse((node) => {
+            if ((node as THREE.Mesh).isMesh && node.visible) {
+              const mesh = node as THREE.Mesh;
+              if (mesh.userData.isWaterShader) return;
+              if (item.type === 'road' && Math.abs(mesh.position.y) < 0.08) return;
+              if (isTree) {
+                const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+                if (mats.some((m) => m && m.alphaTest > 0.05 && m.side === THREE.DoubleSide)) {
+                  return;
+                }
+              }
+              collisionMeshes.push(mesh);
+            }
+          });
+        }
+
+        for (const mb of mergedBuilderMeshes) {
+          if (mb.visible) collisionMeshes.push(mb);
+        }
+        for (const batch of instancedBatches) {
+          if (batch.mesh.visible && !batch.mesh.userData.skipWalkCollision) {
+            collisionMeshes.push(batch.mesh);
+          }
+        }
+        for (const rep of modifierReplicasGroup.children) {
+          if (!rep.visible) continue;
+          rep.traverse((node) => {
+            if ((node as THREE.Mesh).isMesh && node.visible && !node.userData.isWaterShader) {
+              collisionMeshes.push(node as THREE.Mesh);
+            }
+          });
         }
       }
 
@@ -2945,12 +3293,14 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         hasNatureObjects = sawNature;
 
         if (animateModeRef.current) {
+          clearMergedBuilderBatches();
           clearInstancedBatches();
           for (const obj of objectMap.values()) obj.visible = true;
           applyAnimationPose(playheadTimeRef.current, isPlayingRef.current);
         } else {
           applyCoplanarOffsets(isGizmoDragging ? activeSet : undefined);
           rebuildModifierReplicas();
+          rebuildMergedBuilderBatches();
           rebuildInstancedBatches();
           // Keep instanced matrices aligned with coplanar Z-fighting offsets
           for (const batch of instancedBatches) {
@@ -2968,6 +3318,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           }
           updateContactShadows();
           fitShadowCameraNow();
+          rebuildCollisionMeshes();
         }
 
         if (terrainRef.current?.enabled) {
@@ -3001,6 +3352,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         releaseGroupPivotToScene();
         if (!animateModeRef.current) {
+          rebuildMergedBuilderBatches();
           rebuildInstancedBatches();
           for (const batch of instancedBatches) {
             for (let i = 0; i < batch.items.length; i++) {
@@ -3015,6 +3367,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             }
             batch.mesh.instanceMatrix.needsUpdate = true;
           }
+          rebuildCollisionMeshes();
         }
 
         const hiddenNow = getHiddenOrSuppressedIds(objectsRef.current);
@@ -3639,6 +3992,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
         updateContactShadows();
         fitShadowCameraNow();
+        rebuildCollisionMeshes();
         requestRender();
       }
 
@@ -3709,7 +4063,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
         if (_tmpUnion.isEmpty()) {
           for (const [id, obj] of objectMap.entries()) {
-            if (!obj.visible && !instancedIdSet.has(id)) continue;
+            if (!obj.visible && !instancedIdSet.has(id) && !mergedBuilderIdSet.has(id)) continue;
             const item = objectsRef.current.find((o) => o.id === id);
             if (item?.type === 'ground' || item?.type === 'water') continue;
             obj.updateMatrixWorld(true);
@@ -3931,13 +4285,16 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             if (hiddenNow.has(id)) continue;
             const lod = obj.userData?.lod as THREE.LOD | undefined;
             if (lod && lod.levels.length > 0) {
+              // Preserve the tree root wrapper transform alongside the high-detail LOD level (which holds normalized scale & grounding)
+              const holder = new THREE.Group();
+              holder.position.copy(obj.position);
+              holder.rotation.copy(obj.rotation);
+              holder.scale.copy(obj.scale);
+              holder.name = id;
               const highDetail = lod.levels[0].object.clone(true);
-              highDetail.position.copy(obj.position);
-              highDetail.rotation.copy(obj.rotation);
-              highDetail.scale.copy(obj.scale);
               highDetail.visible = true;
-              highDetail.name = id;
-              exportRoot.add(highDetail);
+              holder.add(highDetail);
+              exportRoot.add(holder);
             } else {
               const clone = obj.clone(true);
               clone.visible = true;
@@ -4838,6 +5195,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           ...Array.from(objectMap.values()).filter((o) => o.visible),
           ...modifierReplicasGroup.children,
           ...instancedBatches.map((b) => b.mesh),
+          ...mergedBuilderMeshes,
         ];
         const hits = raycaster.intersectObjects(targets, true);
 
@@ -4847,10 +5205,21 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         if (hits.length > 0) {
           for (const hit of hits) {
             const instIds = hit.object.userData.instanceIds as string[] | undefined;
-            const hitId =
-              instIds && hit.instanceId !== undefined
-                ? instIds[hit.instanceId]
-                : (hit.object.userData.id as string | undefined);
+            const partRanges = hit.object.userData.partTriRanges as MergedPartTriRange[] | undefined;
+            let hitId: string | undefined;
+            if (instIds && hit.instanceId !== undefined) {
+              hitId = instIds[hit.instanceId];
+            } else if (partRanges && typeof hit.faceIndex === 'number') {
+              const fi = hit.faceIndex;
+              for (const r of partRanges) {
+                if (fi >= r.startTri && fi < r.endTri) {
+                  hitId = r.id;
+                  break;
+                }
+              }
+            } else {
+              hitId = hit.object.userData.id as string | undefined;
+            }
             if (hitId && !lockedNow.has(hitId)) {
               onSelectRef.current(hitId);
               return;
@@ -4947,6 +5316,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         transformControls.dispose();
         orbitControls.dispose();
 
+        clearMergedBuilderBatches();
         clearInstancedBatches();
         disposeReplicaTempMaterials();
         clearModifierReplicas();
@@ -5025,7 +5395,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     useEffect(() => {
       apiRef.current?.syncObjects();
       apiRef.current?.syncEditOverlay();
-    }, [objects, groupModifiers]);
+    }, [objects, groupModifiers, groupBuilders]);
 
     useEffect(() => {
       apiRef.current?.syncSelection();

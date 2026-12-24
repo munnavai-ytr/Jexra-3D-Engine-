@@ -130,6 +130,8 @@ export function getPresetDefaultPbr(preset: MaterialPresetId): {
       return { roughness: 0.28, metalness: 0.04, opacity: 1 };
     case 'metal':
       return { roughness: 0.26, metalness: 0.9, opacity: 1 };
+    case 'carPaint':
+      return { roughness: 0.16, metalness: 0.45, opacity: 1 };
     case 'glass':
       return { roughness: 0.05, metalness: 0.08, opacity: 0.42 };
     case 'wood':

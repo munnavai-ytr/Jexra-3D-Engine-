@@ -9,6 +9,8 @@ import {
   Orbit,
   Paintbrush,
   Plane,
+  Shield,
+  ShieldOff,
   SlidersHorizontal,
   X,
 } from 'lucide-react';
@@ -24,8 +26,10 @@ interface CameraJoystickProps {
   isDesktopLayout: boolean;
   desktopAddOpen?: boolean;
   hideJoystick?: boolean;
+  walkCollision?: boolean;
   onChangeNavMode: (mode: CameraNavMode) => void;
   onChangeNavSpeed: (speed: number) => void;
+  onToggleWalkCollision?: () => void;
   onFocusSelected: () => void;
   onStopBrush: () => void;
 }
@@ -45,8 +49,10 @@ export function CameraJoystick({
   isDesktopLayout,
   desktopAddOpen = false,
   hideJoystick = false,
+  walkCollision = true,
   onChangeNavMode,
   onChangeNavSpeed,
+  onToggleWalkCollision,
   onFocusSelected,
   onStopBrush,
 }: CameraJoystickProps) {
@@ -141,23 +147,52 @@ export function CameraJoystick({
           </button>
 
           {cameraNavMode !== 'orbit' && (
-            <button
-              type="button"
-              onClick={() => setSpeedOpen((v) => !v)}
-              title="Adjust movement speed"
-              aria-label="Adjust movement speed"
-              aria-expanded={speedOpen}
-              className={`inline-flex shrink-0 items-center gap-1 rounded-xl px-1.5 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                isDesktopLayout ? 'h-9' : 'h-11'
-              } ${
-                speedOpen
-                  ? 'bg-slate-100 text-blue-600'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
-              <span className="font-mono text-[11px] tabular-nums">{Math.round(navSpeed)}m/s</span>
-            </button>
+            <>
+              {onToggleWalkCollision && (
+                <button
+                  type="button"
+                  onClick={onToggleWalkCollision}
+                  title={
+                    walkCollision
+                      ? 'Wall collision on (click to move through walls)'
+                      : 'Wall collision off (click to block walls)'
+                  }
+                  aria-label={walkCollision ? 'Disable wall collision' : 'Enable wall collision'}
+                  aria-pressed={walkCollision}
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-xl px-2 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                    isDesktopLayout ? 'h-9' : 'h-11'
+                  } ${
+                    walkCollision
+                      ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  {walkCollision ? (
+                    <Shield className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <ShieldOff className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span>{walkCollision ? 'Walls' : 'Walls Off'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSpeedOpen((v) => !v)}
+                title="Adjust movement speed"
+                aria-label="Adjust movement speed"
+                aria-expanded={speedOpen}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-xl px-1.5 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                  isDesktopLayout ? 'h-9' : 'h-11'
+                } ${
+                  speedOpen
+                    ? 'bg-slate-100 text-blue-600'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                <span className="font-mono text-[11px] tabular-nums">{Math.round(navSpeed)}m/s</span>
+              </button>
+            </>
           )}
         </div>
 

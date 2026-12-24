@@ -22,11 +22,13 @@ import {
   EditSubMode,
   EditableMeshData,
   EnvironmentPresetId,
+  GroupBuildersMap,
   GroupModifiersMap,
   MaterialOverride,
   MaterialPresetId,
   ModifierItem,
   MyLibraryItem,
+  ObjectBuilderGroupMeta,
   PathDrawState,
   PrimitiveShapeType,
   SavedMaterial,
@@ -41,6 +43,8 @@ import {
   TerrainPresetId,
   TransformMode,
   Vec3Tuple,
+  VehicleBuilderSettings,
+  VehicleStyleId,
 } from '@/types/scene';
 import {
   DEFAULT_TERRAIN_BRUSH,
@@ -87,7 +91,7 @@ import {
   saveAsset,
   saveProject,
 } from '@/lib/db';
-import { getNatureKindMeta, getTreeSpeciesMeta } from '@/lib/nature-assets';
+import { getNatureKindMeta, getTreeSpeciesMeta, repairLegacyTreeObject } from '@/lib/nature-assets';
 import {
   DEFAULT_SETTINGS,
   loadStudioSettings,
@@ -113,6 +117,15 @@ import {
   resolveFenceParams,
   resolveRoadParams,
 } from '@/lib/smart-builders';
+import {
+  buildVehicleGroup,
+  cloneGroupBuilderMeta,
+  cloneGroupBuilders,
+  getDefaultVehicleSettings,
+  getNextVehicleGroupId,
+  rebuildVehicleGroupInObjects,
+  upgradeLegacyVehiclesToCarPaint,
+} from '@/lib/object-builders';
 import {
   cloneMaterialOverride,
   deleteSavedMaterial,
@@ -194,6 +207,7 @@ const MAX_HISTORY = 50;
 interface SceneSnapshot {
   objects: SceneObject[];
   groupModifiers: GroupModifiersMap;
+  groupBuilders: GroupBuildersMap;
   lights: SceneLight[];
   cameras: SceneCamera[];
   activeCameraId: string | null;
@@ -223,6 +237,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
   const [objects, setObjects] = useState<SceneObject[]>([]);
   const [groupModifiers, setGroupModifiers] = useState<GroupModifiersMap>({});
+  const [groupBuilders, setGroupBuilders] = useState<GroupBuildersMap>({});
   const [lights, setLights] = useState<SceneLight[]>([]);
   const [cameras, setCameras] = useState<SceneCamera[]>([]);
   const [activeCameraId, setActiveCameraId] = useState<string | null>(null);
@@ -317,6 +332,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const lastThumbnailRef = useRef<string | undefined>(undefined);
   const objectsRef = useRef<SceneObject[]>(objects);
   const groupModifiersRef = useRef<GroupModifiersMap>(groupModifiers);
+  const groupBuildersRef = useRef<GroupBuildersMap>(groupBuilders);
   const lightsRef = useRef<SceneLight[]>(lights);
   const camerasRef = useRef<SceneCamera[]>(cameras);
   const activeCameraIdRef = useRef<string | null>(activeCameraId);
@@ -347,6 +363,10 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   useEffect(() => {
     groupModifiersRef.current = groupModifiers;
   }, [groupModifiers]);
+
+  useEffect(() => {
+    groupBuildersRef.current = groupBuilders;
+  }, [groupBuilders]);
 
   useEffect(() => {
     lightsRef.current = lights;
@@ -510,8 +530,14 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setNameDraft(found.name);
         nameDraftRef.current = found.name;
         lastThumbnailRef.current = found.thumbnail;
-        const loadedObjects = cloneSceneObjects(found.objects);
+        const repairedObjects = cloneSceneObjects(found.objects).map(repairLegacyTreeObject);
+        const upgradedVehicles = upgradeLegacyVehiclesToCarPaint(
+          repairedObjects,
+          cloneGroupBuilders(found.groupBuilders),
+        );
+        const loadedObjects = upgradedVehicles.objects;
         const loadedGroupMods = cloneGroupModifiers(found.groupModifiers);
+        const loadedGroupBuilders = upgradedVehicles.groupBuilders ?? {};
         const loadedLights = cloneLights(found.lights);
         const loadedCameras = cloneCameras(found.cameras);
         const loadedActiveCamId =
@@ -523,6 +549,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         const loadedTerrain = cloneTerrain(found.terrain);
         setObjects(loadedObjects);
         setGroupModifiers(loadedGroupMods);
+        setGroupBuilders(loadedGroupBuilders);
         setLights(loadedLights);
         setCameras(loadedCameras);
         setActiveCameraId(loadedActiveCamId);
@@ -531,12 +558,14 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setTerrain(loadedTerrain);
         objectsRef.current = loadedObjects;
         groupModifiersRef.current = loadedGroupMods;
+        groupBuildersRef.current = loadedGroupBuilders;
         lightsRef.current = loadedLights;
         camerasRef.current = loadedCameras;
         activeCameraIdRef.current = loadedActiveCamId;
         animationRef.current = loadedAnim;
         environmentRef.current = loadedEnv;
         terrainRef.current = loadedTerrain;
+        previewStartSnapshotRef.current = null;
         setTerrainBrush({ ...DEFAULT_TERRAIN_BRUSH });
         setCameraNavMode('orbit');
         setPast([]);
@@ -601,10 +630,12 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       nextCameras?: SceneCamera[],
       nextActiveCameraId?: string | null,
       nextTerrain?: SceneTerrain | null,
+      nextGroupBuilders?: GroupBuildersMap,
     ) => {
       const prevSnapshot: SceneSnapshot = {
         objects: cloneSceneObjects(objectsRef.current),
         groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
         lights: cloneLights(lightsRef.current),
         cameras: cloneCameras(camerasRef.current),
         activeCameraId: activeCameraIdRef.current,
@@ -626,6 +657,18 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       const resolvedGroupMods = cloneGroupModifiers(
         nextGroupMods ?? groupModifiersRef.current,
       );
+      const aliveGroups = new Set(
+        nextObjects.map((o) => o.groupId).filter((g): g is string => Boolean(g)),
+      );
+      const candidateBuilders = cloneGroupBuilders(
+        nextGroupBuilders ?? groupBuildersRef.current,
+      );
+      const resolvedGroupBuilders: GroupBuildersMap = {};
+      for (const [gid, meta] of Object.entries(candidateBuilders)) {
+        if (aliveGroups.has(gid)) {
+          resolvedGroupBuilders[gid] = meta;
+        }
+      }
       const resolvedLights = cloneLights(nextLights ?? lightsRef.current);
       const resolvedCameras = cloneCameras(nextCameras ?? camerasRef.current);
       const resolvedActiveCam =
@@ -640,6 +683,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
             : cloneTerrain(nextTerrain);
       objectsRef.current = nextObjects;
       groupModifiersRef.current = resolvedGroupMods;
+      groupBuildersRef.current = resolvedGroupBuilders;
       lightsRef.current = resolvedLights;
       camerasRef.current = resolvedCameras;
       activeCameraIdRef.current = resolvedActiveCam;
@@ -648,6 +692,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       terrainRef.current = resolvedTerrain;
       setObjects(nextObjects);
       setGroupModifiers(resolvedGroupMods);
+      setGroupBuilders(resolvedGroupBuilders);
       setLights(resolvedLights);
       setCameras(resolvedCameras);
       setActiveCameraId(resolvedActiveCam);
@@ -854,6 +899,150 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     [commitObjects, isDesktopLayout, sampleSurfaceY],
   );
 
+  const handleAddVehicle = useCallback(
+    (style: VehicleStyleId) => {
+      const list = objectsRef.current;
+      const builders = cloneGroupBuilders(groupBuildersRef.current);
+      const groupId = getNextVehicleGroupId(style, list, builders);
+      const spawn = findNextSpawnPosition('cube', list);
+      const surfaceY = roundNum(sampleSurfaceY(spawn[0], spawn[2]), 3);
+      const usedIdSet = new Set(list.map((o) => o.id));
+      const built = buildVehicleGroup({
+        groupId,
+        settings: getDefaultVehicleSettings(style),
+        position: [spawn[0], surfaceY, spawn[2]],
+        rotationY: 0,
+        usedIdSet,
+      });
+
+      const nextBuilders: GroupBuildersMap = {
+        ...builders,
+        [groupId]: built.meta,
+      };
+
+      commitSceneState(
+        [...list, ...built.objects],
+        animationRef.current,
+        environmentRef.current,
+        groupModifiersRef.current,
+        lightsRef.current,
+        camerasRef.current,
+        activeCameraIdRef.current,
+        undefined,
+        nextBuilders,
+      );
+
+      const primaryPart =
+        built.objects.find(
+          (o) =>
+            o.name === 'Body' ||
+            o.name === 'Truck Cab' ||
+            o.name === 'Bus Body' ||
+            o.name === 'Engine & Frame',
+        ) ?? built.objects[0];
+
+      setEditPartMode(false);
+      setSelectedLightId(null);
+      setSelectedCameraId(null);
+      setTerrainSelected(false);
+      setSelectedId(primaryPart?.id ?? null);
+      setTransformMode('translate');
+      if (isDesktopLayout) {
+        setActiveSheet(null);
+        setDesktopRightTab('properties');
+      } else {
+        setActiveSheet('edit');
+      }
+    },
+    [commitSceneState, isDesktopLayout, sampleSurfaceY],
+  );
+
+  const handlePreviewVehicleBuilder = useCallback(
+    (groupId: string, nextSettings: Partial<VehicleBuilderSettings>) => {
+      const meta = groupBuildersRef.current[groupId];
+      if (!meta) return;
+
+      if (!previewStartSnapshotRef.current) {
+        previewStartSnapshotRef.current = {
+          objects: cloneSceneObjects(objectsRef.current),
+          groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+          groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
+          lights: cloneLights(lightsRef.current),
+          cameras: cloneCameras(camerasRef.current),
+          activeCameraId: activeCameraIdRef.current,
+          animation: cloneAnimation(animationRef.current),
+          environment: environmentRef.current,
+          terrain: cloneTerrain(terrainRef.current),
+        };
+      }
+
+      const rebuilt = rebuildVehicleGroupInObjects({
+        allObjects: objectsRef.current,
+        groupId,
+        meta,
+        nextSettings,
+      });
+
+      const nextBuilders: GroupBuildersMap = {
+        ...cloneGroupBuilders(groupBuildersRef.current),
+        [groupId]: rebuilt.meta,
+      };
+      objectsRef.current = rebuilt.objects;
+      groupBuildersRef.current = nextBuilders;
+      setObjects(rebuilt.objects);
+      setGroupBuilders(nextBuilders);
+      if (
+        !selectedIdRef.current ||
+        !rebuilt.objects.some((o) => o.id === selectedIdRef.current)
+      ) {
+        selectedIdRef.current = rebuilt.primaryId;
+        setSelectedId(rebuilt.primaryId);
+      }
+      setIsDirty(true);
+      setSaveStatus('idle');
+    },
+    [],
+  );
+
+  const handleCommitVehicleBuilder = useCallback(
+    (groupId: string, nextSettings: Partial<VehicleBuilderSettings>) => {
+      const meta = groupBuildersRef.current[groupId];
+      if (!meta) return;
+
+      const rebuilt = rebuildVehicleGroupInObjects({
+        allObjects: objectsRef.current,
+        groupId,
+        meta,
+        nextSettings,
+      });
+      const nextBuilders: GroupBuildersMap = {
+        ...cloneGroupBuilders(groupBuildersRef.current),
+        [groupId]: rebuilt.meta,
+      };
+
+      commitSceneState(
+        rebuilt.objects,
+        animationRef.current,
+        environmentRef.current,
+        groupModifiersRef.current,
+        lightsRef.current,
+        camerasRef.current,
+        activeCameraIdRef.current,
+        undefined,
+        nextBuilders,
+      );
+
+      if (
+        !selectedIdRef.current ||
+        !rebuilt.objects.some((o) => o.id === selectedIdRef.current)
+      ) {
+        selectedIdRef.current = rebuilt.primaryId;
+        setSelectedId(rebuilt.primaryId);
+      }
+    },
+    [commitSceneState],
+  );
+
   const handleStartDrawPath = useCallback(
     (kind: 'road' | 'fence', targetObjectId: string | null = null) => {
       setPathDraw({
@@ -985,6 +1174,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         previewStartSnapshotRef.current = {
           objects: cloneSceneObjects(objectsRef.current),
           groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+          groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
           lights: cloneLights(lightsRef.current),
           cameras: cloneCameras(camerasRef.current),
           activeCameraId: activeCameraIdRef.current,
@@ -1405,6 +1595,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         previewStartSnapshotRef.current = {
           objects: cloneSceneObjects(objectsRef.current),
           groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+          groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
           lights: cloneLights(lightsRef.current),
           cameras: cloneCameras(camerasRef.current),
           activeCameraId: activeCameraIdRef.current,
@@ -1426,8 +1617,13 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   );
 
   const handleSaveToMyLibrary = useCallback(
-    async (name: string, targetObjects: SceneObject[], groupMods?: ModifierItem[]) => {
-      const next = await saveSelectionToMyLibrary(name, targetObjects, groupMods);
+    async (
+      name: string,
+      targetObjects: SceneObject[],
+      groupMods?: ModifierItem[],
+      groupBuilder?: ObjectBuilderGroupMeta,
+    ) => {
+      const next = await saveSelectionToMyLibrary(name, targetObjects, groupMods, groupBuilder);
       setMyLibraryItems(next);
       showNotice('info', `Saved "${name}" to My Library.`);
     },
@@ -1450,11 +1646,20 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           nextGroupMods[res.newGroupId] = clonedMods;
         }
       }
+      const nextGroupBuilders = cloneGroupBuilders(groupBuildersRef.current);
+      if (res.newGroupId && res.groupBuilder) {
+        nextGroupBuilders[res.newGroupId] = cloneGroupBuilderMeta(res.groupBuilder);
+      }
       commitSceneState(
         [...objectsRef.current, ...res.newObjects],
         animationRef.current,
         environmentRef.current,
         nextGroupMods,
+        lightsRef.current,
+        camerasRef.current,
+        activeCameraIdRef.current,
+        undefined,
+        nextGroupBuilders,
       );
       setEditPartMode(false);
       setSelectedLightId(null);
@@ -1677,6 +1882,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         previewStartSnapshotRef.current = {
           objects: cloneSceneObjects(objectsRef.current),
           groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+          groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
           lights: cloneLights(lightsRef.current),
           cameras: cloneCameras(camerasRef.current),
           activeCameraId: activeCameraIdRef.current,
@@ -1819,6 +2025,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         previewStartSnapshotRef.current = {
           objects: cloneSceneObjects(objectsRef.current),
           groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+          groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
           lights: cloneLights(lightsRef.current),
           cameras: cloneCameras(camerasRef.current),
           activeCameraId: activeCameraIdRef.current,
@@ -1979,13 +2186,48 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     const list = objectsRef.current;
 
     if (selectionInfo.selectedGroupId && ids.length > 1) {
-      const newGroupId = createId(selectionInfo.selectedGroupId.slice(0, 14));
+      const sourceGroupId = selectionInfo.selectedGroupId;
+      const newGroupId = createId(sourceGroupId.slice(0, 14));
+      const idRemap = new Map<string, string>();
       const copies = ids
         .map((id) => list.find((o) => o.id === id))
         .filter((o): o is SceneObject => Boolean(o))
-        .map((src) => duplicateSceneObject(src, newGroupId, 1.8));
+        .map((src) => {
+          const copy = duplicateSceneObject(src, newGroupId, 1.8);
+          idRemap.set(src.id, copy.id);
+          return copy;
+        });
       if (copies.length === 0) return;
-      commitObjects([...list, ...copies]);
+      const srcBuilder = groupBuildersRef.current[sourceGroupId];
+      if (srcBuilder) {
+        const clonedMeta = cloneGroupBuilderMeta(srcBuilder);
+        clonedMeta.position = roundVec3([
+          clonedMeta.position[0] + 1.8,
+          clonedMeta.position[1],
+          clonedMeta.position[2],
+        ], 3);
+        clonedMeta.parts = clonedMeta.parts.map((p) => ({
+          ...p,
+          id: idRemap.get(p.id) ?? p.id,
+        }));
+        const nextBuilders: GroupBuildersMap = {
+          ...cloneGroupBuilders(groupBuildersRef.current),
+          [newGroupId]: clonedMeta,
+        };
+        commitSceneState(
+          [...list, ...copies],
+          animationRef.current,
+          environmentRef.current,
+          groupModifiersRef.current,
+          lightsRef.current,
+          camerasRef.current,
+          activeCameraIdRef.current,
+          undefined,
+          nextBuilders,
+        );
+      } else {
+        commitObjects([...list, ...copies]);
+      }
       setEditPartMode(false);
       setSelectedId(copies[0].id);
       return;
@@ -1996,7 +2238,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     const copy = duplicateSceneObject(source, undefined, 1.2);
     commitObjects([...list, copy]);
     setSelectedId(copy.id);
-  }, [selectionInfo.selectedIds, selectionInfo.selectedGroupId, commitObjects]);
+  }, [selectionInfo.selectedIds, selectionInfo.selectedGroupId, commitSceneState, commitObjects]);
 
   const handleDeleteByIds = useCallback(
     (idsToDelete: string[]) => {
@@ -2035,6 +2277,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       {
         objects: cloneSceneObjects(objectsRef.current),
         groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
         lights: cloneLights(lightsRef.current),
         cameras: cloneCameras(camerasRef.current),
         activeCameraId: activeCameraIdRef.current,
@@ -2046,6 +2289,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     ]);
     const restoredObjs = cloneSceneObjects(previous.objects);
     const restoredGroupMods = cloneGroupModifiers(previous.groupModifiers);
+    const restoredGroupBuilders = cloneGroupBuilders(previous.groupBuilders);
     const restoredLights = cloneLights(previous.lights);
     const restoredCameras = cloneCameras(previous.cameras);
     const restoredActiveCam =
@@ -2057,6 +2301,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     const restoredTerrain = cloneTerrain(previous.terrain);
     objectsRef.current = restoredObjs;
     groupModifiersRef.current = restoredGroupMods;
+    groupBuildersRef.current = restoredGroupBuilders;
     lightsRef.current = restoredLights;
     camerasRef.current = restoredCameras;
     activeCameraIdRef.current = restoredActiveCam;
@@ -2065,6 +2310,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     terrainRef.current = restoredTerrain;
     setObjects(restoredObjs);
     setGroupModifiers(restoredGroupMods);
+    setGroupBuilders(restoredGroupBuilders);
     setLights(restoredLights);
     setCameras(restoredCameras);
     setActiveCameraId(restoredActiveCam);
@@ -2103,6 +2349,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       {
         objects: cloneSceneObjects(objectsRef.current),
         groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
         lights: cloneLights(lightsRef.current),
         cameras: cloneCameras(camerasRef.current),
         activeCameraId: activeCameraIdRef.current,
@@ -2113,6 +2360,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     ]);
     const restoredObjs = cloneSceneObjects(nextState.objects);
     const restoredGroupMods = cloneGroupModifiers(nextState.groupModifiers);
+    const restoredGroupBuilders = cloneGroupBuilders(nextState.groupBuilders);
     const restoredLights = cloneLights(nextState.lights);
     const restoredCameras = cloneCameras(nextState.cameras);
     const restoredActiveCam =
@@ -2124,6 +2372,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     const restoredTerrain = cloneTerrain(nextState.terrain);
     objectsRef.current = restoredObjs;
     groupModifiersRef.current = restoredGroupMods;
+    groupBuildersRef.current = restoredGroupBuilders;
     lightsRef.current = restoredLights;
     camerasRef.current = restoredCameras;
     activeCameraIdRef.current = restoredActiveCam;
@@ -2132,6 +2381,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     terrainRef.current = restoredTerrain;
     setObjects(restoredObjs);
     setGroupModifiers(restoredGroupMods);
+    setGroupBuilders(restoredGroupBuilders);
     setLights(restoredLights);
     setCameras(restoredCameras);
     setActiveCameraId(restoredActiveCam);
@@ -2214,6 +2464,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       previewStartSnapshotRef.current = {
         objects: cloneSceneObjects(objectsRef.current),
         groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
         lights: cloneLights(lightsRef.current),
         cameras: cloneCameras(camerasRef.current),
         activeCameraId: activeCameraIdRef.current,
@@ -2257,6 +2508,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       const snap: SceneSnapshot = {
         objects: cloneSceneObjects(objectsRef.current),
         groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
         lights: cloneLights(lightsRef.current),
         cameras: cloneCameras(camerasRef.current),
         activeCameraId: activeCameraIdRef.current,
@@ -2408,6 +2660,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           previewStartSnapshotRef.current = {
             objects: cloneSceneObjects(objectsRef.current),
             groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+            groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
             lights: cloneLights(lightsRef.current),
             cameras: cloneCameras(camerasRef.current),
             activeCameraId: activeCameraIdRef.current,
@@ -2559,6 +2812,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       previewStartSnapshotRef.current = {
         objects: cloneSceneObjects(objectsRef.current),
         groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
         lights: cloneLights(lightsRef.current),
         cameras: cloneCameras(camerasRef.current),
         activeCameraId: activeCameraIdRef.current,
@@ -2678,6 +2932,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       previewStartSnapshotRef.current = {
         objects: cloneSceneObjects(objectsRef.current),
         groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
         lights: cloneLights(lightsRef.current),
         cameras: cloneCameras(camerasRef.current),
         activeCameraId: activeCameraIdRef.current,
@@ -2896,6 +3151,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           updatedAt: Date.now(),
           objects: cloneSceneObjects(objectsRef.current),
           groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+          groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
           lights: cloneLights(lightsRef.current),
           cameras: cloneCameras(camerasRef.current),
           activeCameraId: activeCameraIdRef.current,
@@ -2966,6 +3222,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     projectMeta,
     objects,
     groupModifiers,
+    groupBuilders,
     lights,
     cameras,
     activeCameraId,
@@ -3371,6 +3628,15 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           setSaveStatus('idle');
           aiTaskMutatedRef.current = true;
         },
+        getGroupBuilders: () => groupBuildersRef.current,
+        setGroupBuilders: (nextMap) => {
+          const cloned = cloneGroupBuilders(nextMap);
+          groupBuildersRef.current = cloned;
+          setGroupBuilders(cloned);
+          setIsDirty(true);
+          setSaveStatus('idle');
+          aiTaskMutatedRef.current = true;
+        },
         getLights: () => lightsRef.current,
         setLights: (nextLights) => {
           const { lights: cloned } = enforceShadowLightLimit(cloneLights(nextLights));
@@ -3647,6 +3913,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       aiTaskStartRef.current = {
         objects: cloneSceneObjects(objectsRef.current),
         groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+        groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
         lights: cloneLights(lightsRef.current),
         cameras: cloneCameras(camerasRef.current),
         activeCameraId: activeCameraIdRef.current,
@@ -3674,6 +3941,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         getTerrainSelected: () => terrainSelectedRef.current,
         createdObjectIdsInTask: aiCreatedIdsRef.current,
         getObjects: () => objectsRef.current,
+        getGroupModifiers: () => groupModifiersRef.current,
+        getGroupBuilders: () => groupBuildersRef.current,
         getLights: () => lightsRef.current,
         getCameras: () => camerasRef.current,
         getActiveCameraId: () => activeCameraIdRef.current,
@@ -3947,6 +4216,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           ref={canvasRef}
           objects={objects}
           groupModifiers={groupModifiers}
+          groupBuilders={groupBuilders}
           lights={lights}
           selectedLightId={selectedLightId}
           cameras={cameras}
@@ -4179,8 +4449,19 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
             !isDesktopLayout &&
             Boolean(activeSheet || animateMode || (aiOpen && !aiMinimized) || editMode.active)
           }
+          walkCollision={settings.walkCollision ?? true}
           onChangeNavMode={handleChangeNavMode}
           onChangeNavSpeed={setNavSpeed}
+          onToggleWalkCollision={() => {
+            setSettings((prev) => {
+              const next: StudioSettings = {
+                ...prev,
+                walkCollision: prev.walkCollision === false ? true : false,
+              };
+              saveStudioSettings(next);
+              return next;
+            });
+          }}
           onFocusSelected={() => canvasRef.current?.focusSelected()}
           onStopBrush={() => handleChangeTerrainBrush({ active: false })}
         />
@@ -4334,6 +4615,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               open={activeSheet === 'add'}
               onClose={() => setActiveSheet(null)}
               myLibraryItems={myLibraryItems}
+              onAddVehicle={handleAddVehicle}
               onAddShape={handleAddShape}
               onAddTree={handleAddTree}
               onAddNature={handleAddNature}
@@ -4500,6 +4782,13 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                   onStartRedrawPath={handleStartRedrawPath}
                   onSelectGroupPart={handleSelectSinglePartFromList}
                   onPreviewGroupTransform={handlePreviewGroupTransform}
+                  groupBuilder={
+                    selectionInfo.selectedGroupId && !editPartMode
+                      ? (groupBuilders[selectionInfo.selectedGroupId] ?? null)
+                      : null
+                  }
+                  onPreviewVehicleBuilder={handlePreviewVehicleBuilder}
+                  onCommitVehicleBuilder={handleCommitVehicleBuilder}
                   onSaveToMyLibrary={handleSaveToMyLibrary}
                   lights={lights}
                   selectedLight={lights.find((l) => l.id === selectedLightId) ?? null}
@@ -4623,6 +4912,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               open={activeSheet === 'add'}
               onClose={() => setActiveSheet(null)}
               myLibraryItems={myLibraryItems}
+              onAddVehicle={handleAddVehicle}
               onAddShape={handleAddShape}
               onAddTree={handleAddTree}
               onAddNature={handleAddNature}
@@ -4699,6 +4989,13 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               onStartRedrawPath={handleStartRedrawPath}
               onSelectGroupPart={handleSelectSinglePartFromList}
               onPreviewGroupTransform={handlePreviewGroupTransform}
+              groupBuilder={
+                selectionInfo.selectedGroupId && !editPartMode
+                  ? (groupBuilders[selectionInfo.selectedGroupId] ?? null)
+                  : null
+              }
+              onPreviewVehicleBuilder={handlePreviewVehicleBuilder}
+              onCommitVehicleBuilder={handleCommitVehicleBuilder}
               onSaveToMyLibrary={handleSaveToMyLibrary}
               lights={lights}
               selectedLight={lights.find((l) => l.id === selectedLightId) ?? null}

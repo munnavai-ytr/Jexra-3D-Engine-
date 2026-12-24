@@ -21,6 +21,7 @@ export const MATERIAL_PRESETS: readonly MaterialOption[] = [
   { id: 'matte', label: 'Matte', tileMeters: 1.5, swatchColor: '#94A3B8' },
   { id: 'plastic', label: 'Plastic', tileMeters: 1.5, swatchColor: '#3B82F6' },
   { id: 'metal', label: 'Metal', tileMeters: 1.5, swatchColor: '#64748B' },
+  { id: 'carPaint', label: 'Car Paint', tileMeters: 1.5, swatchColor: '#EF4444' },
   { id: 'glass', label: 'Glass', tileMeters: 1.5, swatchColor: '#BAE6FD' },
   { id: 'wood', label: 'Wood', tileMeters: 1.4, swatchColor: '#B47A46' },
   { id: 'brick', label: 'Brick', tileMeters: 1.3, swatchColor: '#B45309' },
@@ -72,7 +73,7 @@ function configureTexture(
   const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.anisotropy = Math.min(8, Math.max(1, anisotropy));
+  tex.anisotropy = Math.min(16, Math.max(1, anisotropy));
   tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   tex.needsUpdate = true;
   return tex;
@@ -396,8 +397,8 @@ function buildRoadTextures(size: number, anisotropy: number): TexturePair {
   const [bc, bctx] = makeCanvas(size);
   const rand = mulberry32(707);
 
-  // Neutral asphalt base (tinted cleanly by user color)
-  actx.fillStyle = '#c4c8cf';
+  // Neutral medium-light asphalt base (keeps dark gravel texture visible even at distance)
+  actx.fillStyle = '#dcdde2';
   actx.fillRect(0, 0, size, size);
   bctx.fillStyle = '#808080';
   bctx.fillRect(0, 0, size, size);
@@ -406,7 +407,7 @@ function buildRoadTextures(size: number, anisotropy: number): TexturePair {
   const bImg = bctx.getImageData(0, 0, size, size);
   for (let i = 0; i < aImg.data.length; i += 4) {
     const n = (rand() - 0.5) * 44;
-    const base = Math.min(245, Math.max(95, 196 + n));
+    const base = Math.min(248, Math.max(115, 214 + n));
     aImg.data[i] = base;
     aImg.data[i + 1] = base + 1;
     aImg.data[i + 2] = base + 4;
@@ -617,10 +618,30 @@ export function createMaterialLibrary(
     mat.normalScale.set(ns, ns);
     mat.roughnessMap = maps.roughnessMap;
     mat.bumpMap = null;
-    mat.roughness = preset === 'metal' ? 0.85 : 1.0;
+    mat.roughness = preset === 'metal' ? 0.85 : preset === 'road' ? 0.88 : 1.0;
     if (preset === 'metal') {
       mat.metalness = 0.86;
       mat.envMapIntensity = 1.25;
+    } else if (preset === 'road') {
+      // Keep asphalt albedo tint lifted above dark crush so gravel texture stays crisp far away
+      const baseColor = mat.userData.baseColor as THREE.Color | undefined;
+      if (baseColor) {
+        mat.color.copy(baseColor);
+      }
+      const maxChan = Math.max(mat.color.r, mat.color.g, mat.color.b);
+      if (maxChan < 0.42) {
+        const boost = maxChan > 0.02 ? 0.42 / maxChan : 1;
+        mat.color.setRGB(
+          Math.max(0.26, Math.min(0.88, mat.color.r * boost + 0.14)),
+          Math.max(0.27, Math.min(0.88, mat.color.g * boost + 0.14)),
+          Math.max(0.29, Math.min(0.9, mat.color.b * boost + 0.15)),
+        );
+      }
+      mat.metalness = 0.04;
+      mat.envMapIntensity = 1.05;
+      mat.polygonOffset = true;
+      mat.polygonOffsetFactor = -3;
+      mat.polygonOffsetUnits = -3;
     }
     mat.needsUpdate = true;
   };
@@ -666,6 +687,18 @@ export function createMaterialLibrary(
           bumpMap: tex.bumpMap,
           bumpScale: 0.015,
           envMapIntensity: 1.25,
+          side,
+        });
+        break;
+      }
+      case 'carPaint': {
+        mat = new THREE.MeshPhysicalMaterial({
+          color,
+          roughness: 0.16,
+          metalness: 0.45,
+          clearcoat: 1.0,
+          clearcoatRoughness: 0.05,
+          envMapIntensity: 1.35,
           side,
         });
         break;
@@ -785,18 +818,30 @@ export function createMaterialLibrary(
       }
       case 'road': {
         const tex = getPair('road', () => buildRoadTextures(texSize, anisotropy));
+        const roadColor = color.clone();
+        const maxChan = Math.max(roadColor.r, roadColor.g, roadColor.b);
+        if (maxChan < 0.22) {
+          const boost = maxChan > 0.015 ? 0.24 / maxChan : 1;
+          roadColor.setRGB(
+            Math.max(0.16, Math.min(0.85, roadColor.r * boost + 0.08)),
+            Math.max(0.17, Math.min(0.85, roadColor.g * boost + 0.08)),
+            Math.max(0.19, Math.min(0.88, roadColor.b * boost + 0.09)),
+          );
+        }
         mat = new THREE.MeshStandardMaterial({
-          color,
+          color: roadColor,
           map: tex.map,
           bumpMap: tex.bumpMap,
           bumpScale: 0.03,
-          roughness: 0.86,
-          metalness: 0.02,
+          roughness: 0.85,
+          metalness: 0.04,
+          envMapIntensity: 1.05,
           polygonOffset: true,
-          polygonOffsetFactor: -1,
-          polygonOffsetUnits: -1,
+          polygonOffsetFactor: -3,
+          polygonOffsetUnits: -3,
           side,
         });
+        mat.userData.baseColor = color.clone();
         break;
       }
       case 'roofTile': {
@@ -861,7 +906,7 @@ export function createMaterialLibrary(
     tex.center.set(0.5, 0.5);
     tex.rotation = rotRad;
     tex.repeat.set(scale, scale);
-    tex.anisotropy = Math.min(8, Math.max(1, anisotropy));
+    tex.anisotropy = Math.min(16, Math.max(1, anisotropy));
     tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
     tex.needsUpdate = true;
     ownedOverrideTextures.push(tex);
@@ -979,7 +1024,7 @@ export function createMaterialLibrary(
       tex.wrapS = THREE.RepeatWrapping;
       tex.wrapT = THREE.RepeatWrapping;
       tex.center.set(0.5, 0.5);
-      tex.anisotropy = Math.min(8, Math.max(1, anisotropy));
+      tex.anisotropy = Math.min(16, Math.max(1, anisotropy));
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.needsUpdate = true;
       customTextures.set(assetId, tex);

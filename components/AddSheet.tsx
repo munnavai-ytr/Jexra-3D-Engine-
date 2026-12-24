@@ -5,6 +5,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   Bookmark,
   Building2,
+  Car,
   Castle,
   Fence,
   FileBox,
@@ -24,20 +25,28 @@ import {
 import {
   MyLibraryItem,
   NatureClusterKind,
+  ObjectBuilderCategory,
   PrimitiveShapeType,
   TreeSpeciesId,
+  VehicleStyleId,
 } from '@/types/scene';
 import { PRIMITIVE_SHAPE_TYPES, SHAPE_LABELS } from '@/lib/scene-helpers';
 import { NATURE_KIND_LIST, TREE_SPECIES_LIST } from '@/lib/nature-assets';
+import {
+  OBJECT_BUILDER_CATEGORIES,
+  VEHICLE_STYLE_SPECS,
+} from '@/lib/object-builders';
 import { ShapeIcon } from '@/components/ShapeIcon';
+import { VehiclePreviewThumb } from '@/components/VehiclePreviewThumb';
 
-export type AddCategory = 'builders' | 'shapes' | 'nature' | 'media' | 'library';
+export type AddCategory = 'objects' | 'builders' | 'shapes' | 'nature' | 'media' | 'library';
 
 interface AddSheetProps {
   open: boolean;
   onClose: () => void;
   variant?: 'mobile' | 'desktop';
   myLibraryItems?: MyLibraryItem[];
+  onAddVehicle?: (style: VehicleStyleId) => void;
   onAddShape: (type: PrimitiveShapeType) => void;
   onAddTree: (species: TreeSpeciesId) => void;
   onAddNature: (kind: NatureClusterKind) => void;
@@ -53,6 +62,7 @@ interface AddSheetProps {
 }
 
 const CATEGORY_TABS: readonly { id: AddCategory; label: string }[] = [
+  { id: 'objects', label: 'Objects' },
   { id: 'builders', label: 'Builders' },
   { id: 'shapes', label: 'Shapes' },
   { id: 'nature', label: 'Nature' },
@@ -73,6 +83,7 @@ export function AddSheet({
   onClose,
   variant = 'mobile',
   myLibraryItems = [],
+  onAddVehicle,
   onAddShape,
   onAddTree,
   onAddNature,
@@ -87,10 +98,19 @@ export function AddSheet({
   onOpenTerrain,
 }: AddSheetProps) {
   const isDesktop = variant === 'desktop';
-  const [category, setCategory] = useState<AddCategory>('builders');
+  const [category, setCategory] = useState<AddCategory>('objects');
+  const [objectCategory, setObjectCategory] = useState<ObjectBuilderCategory>('vehicle');
   const [query, setQuery] = useState('');
 
   const q = query.trim().toLowerCase();
+
+  const vehicleItems = useMemo(
+    () =>
+      VEHICLE_STYLE_SPECS.filter((v) =>
+        q ? `${v.label} ${v.hint} ${v.id} vehicle car auto`.toLowerCase().includes(q) : true,
+      ),
+    [q],
+  );
 
   const shapeItems = useMemo(
     () =>
@@ -247,6 +267,7 @@ export function AddSheet({
     onOpenTerrain &&
       (!q || 'terrain mountain hills valley island world open world landscape'.includes(q) || 'terrain mountain hills valley island open-world landscape'.split(' ').some((w) => w.includes(q))),
   );
+  const showObjects = Boolean(onAddVehicle && (q ? vehicleItems.length > 0 : category === 'objects'));
   const showBuilders = Boolean(
     (onAddBuilder || onStartDrawPath) && (q ? builderItems.length > 0 : category === 'builders'),
   );
@@ -256,7 +277,8 @@ export function AddSheet({
     : category === 'nature';
   const showMedia = q ? mediaItems.length > 0 : category === 'media';
   const showLibrary = q ? libraryItems.length > 0 : category === 'library';
-  const noMatches = q && !showBuilders && !showShapes && !showNature && !showMedia && !showLibrary;
+  const noMatches =
+    q && !showObjects && !showBuilders && !showShapes && !showNature && !showMedia && !showLibrary;
 
   return (
     <AnimatePresence>
@@ -312,7 +334,7 @@ export function AddSheet({
             </div>
 
             {!q && (
-              <div className="grid grid-cols-5 gap-1 rounded-xl bg-slate-100 p-1">
+              <div className="flex items-center gap-1 overflow-x-auto rounded-xl bg-slate-100 p-1 [&::-webkit-scrollbar]:hidden">
                 {CATEGORY_TABS.map((tab) => {
                   const active = category === tab.id;
                   return (
@@ -320,7 +342,7 @@ export function AddSheet({
                       key={tab.id}
                       type="button"
                       onClick={() => setCategory(tab.id)}
-                      className={`h-11 rounded-lg px-0.5 text-[10px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                      className={`h-10 shrink-0 rounded-lg px-2.5 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                         active
                           ? 'bg-white text-blue-600 shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
@@ -340,6 +362,61 @@ export function AddSheet({
               <p className="py-8 text-center text-sm text-slate-500">
                 No matches for “{query.trim()}”.
               </p>
+            )}
+
+            {showObjects && onAddVehicle && (
+              <div className={q && (showBuilders || showShapes || showNature || showMedia) ? 'mb-4' : ''}>
+                {!q && (
+                  <div className="mb-2.5 flex items-center gap-1.5 overflow-x-auto [&::-webkit-scrollbar]:hidden">
+                    {OBJECT_BUILDER_CATEGORIES.map((cat) => {
+                      const active = objectCategory === cat.id;
+                      return (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          onClick={() => setObjectCategory(cat.id)}
+                          className={`inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition-colors cursor-pointer ${
+                            active
+                              ? 'border-blue-600 bg-blue-50 text-blue-700'
+                              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                          }`}
+                        >
+                          <Car className="h-3.5 w-3.5" />
+                          <span>{cat.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                {q && (
+                  <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                    Vehicles
+                  </p>
+                )}
+                <div className="grid grid-cols-2 gap-2">
+                  {vehicleItems.map((spec) => (
+                    <button
+                      key={spec.id}
+                      type="button"
+                      onClick={() => {
+                        onAddVehicle(spec.id);
+                        onClose();
+                      }}
+                      className="flex flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white p-2.5 text-left transition-colors hover:border-blue-300 hover:bg-blue-50/60 active:scale-[0.98] cursor-pointer"
+                    >
+                      <div className="mb-1.5 flex w-full items-center justify-center rounded-xl bg-slate-50/90 py-1">
+                        <VehiclePreviewThumb
+                          styleId={spec.id}
+                          color={spec.defaultColor}
+                          className="h-14 w-full"
+                        />
+                      </div>
+                      <span className="text-sm font-semibold text-slate-900">{spec.label}</span>
+                      <span className="text-[11px] text-slate-500">{spec.hint}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
             )}
 
             {showBuilders && (

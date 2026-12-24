@@ -206,17 +206,137 @@ function configureTreeOptions(
   opts.leaves.alphaTest = 0.22;
   opts.leaves.billboard = 'double';
 
-  // Apply explicit leaf tint when user chooses a valid non-black color
+  // Preserve natural vibrant leaf colors across all environment presets;
+  // ez-tree leaf textures are already rich green, so multiplying dark hex crushes foliage toward black.
   const hex = (item.color ?? '').trim().toLowerCase();
   if (hex && hex !== '#ffffff' && hex !== '#2563eb') {
     try {
       const c = new THREE.Color(hex);
-      const lum = c.r * 0.299 + c.g * 0.587 + c.b * 0.114;
-      opts.leaves.tint = (lum < 0.08 ? new THREE.Color(meta.canopyTint) : c).getHex();
+      const peak = Math.max(c.r, c.g, c.b);
+      if (peak < 0.05) {
+        opts.leaves.tint = 0xffffff;
+      } else if (c.g >= c.r * 0.85 && c.g >= c.b * 0.9) {
+        // Normalize green tints high so leaf texture stays natural green (never dark muddy olive)
+        const boost = Math.max(1, 0.88 / peak);
+        c.multiplyScalar(boost);
+        c.lerp(new THREE.Color(0xffffff), 0.34);
+        opts.leaves.tint = c.getHex();
+      } else {
+        // Keep intentional non-green seasonal presets (Autumn Gold/Red, Blossom) luminous
+        if (peak < 0.82) {
+          c.multiplyScalar(0.82 / peak);
+        }
+        opts.leaves.tint = c.getHex();
+      }
     } catch {
-      // Keep preset natural leaf tint
+      opts.leaves.tint = 0xffffff;
+    }
+  } else {
+    opts.leaves.tint = 0xffffff;
+  }
+}
+
+function attachFoliageTranslucencyShader(
+  mat: THREE.MeshPhongMaterial | THREE.MeshStandardMaterial,
+  cacheTag: string,
+) {
+  const prevCompile = mat.onBeforeCompile;
+  const prevKey = mat.customProgramCacheKey ? mat.customProgramCacheKey.call(mat) : cacheTag;
+  mat.onBeforeCompile = (shader, renderer) => {
+    if (prevCompile) {
+      prevCompile.call(mat, shader, renderer);
+    }
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying vec3 vLeafWorldNormal;
+        `,
+      )
+      .replace(
+        '#include <worldpos_vertex>',
+        /* glsl */ `
+        #include <worldpos_vertex>
+        vLeafWorldNormal = normalize((modelMatrix * vec4(normal, 0.0)).xyz);
+        `,
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying vec3 vLeafWorldNormal;
+        `,
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        /* glsl */ `
+        float leafSkyWrap = clamp(vLeafWorldNormal.y * 0.5 + 0.5, 0.15, 1.0);
+        vec3 leafViewDir = normalize(vViewPosition);
+        vec3 leafSunView = normalize((viewMatrix * vec4(0.55, 0.78, 0.42, 0.0)).xyz);
+        float leafBacklit = pow(clamp(dot(leafViewDir, -leafSunView), 0.0, 1.0), 2.0);
+        vec3 leafShadowFloor = diffuseColor.rgb * vec3(0.16, 0.22, 0.14);
+        reflectedLight.indirectDiffuse = max(reflectedLight.indirectDiffuse, leafShadowFloor) + diffuseColor.rgb * (0.14 * leafSkyWrap);
+        reflectedLight.directDiffuse += diffuseColor.rgb * vec3(0.95, 1.06, 0.85) * (0.24 * leafBacklit + 0.09 * leafSkyWrap);
+        #include <opaque_fragment>
+        `,
+      );
+  };
+  mat.customProgramCacheKey = () => `${prevKey}|${cacheTag}`;
+}
+
+/**
+ * Repairs legacy saved trees whose color crushed green leaf textures dark
+ * or whose canopy density/branch count left sparse skeletons.
+ */
+export function repairLegacyTreeObject(item: SceneObject): SceneObject {
+  if (item.type !== 'tree') return item;
+  let changed = false;
+  let nextColor = item.color;
+  const hex = (item.color ?? '').trim().toLowerCase();
+  if (hex === '#2563eb' || !hex) {
+    nextColor = '#FFFFFF';
+    changed = true;
+  } else if (hex !== '#ffffff') {
+    try {
+      const c = new THREE.Color(hex);
+      const lum = c.r * 0.299 + c.g * 0.587 + c.b * 0.114;
+      const isGreenDominated = c.g >= c.r * 0.88 && c.g >= c.b * 0.9;
+      if (lum < 0.08 || (isGreenDominated && lum < 0.24)) {
+        nextColor = '#FFFFFF';
+        changed = true;
+      }
+    } catch {
+      nextColor = '#FFFFFF';
+      changed = true;
     }
   }
+
+  let nextDensity = item.treeLeafDensity;
+  let nextLeafSize = item.treeLeafSize;
+  let nextBranches = item.treeBranchCount;
+  if ((nextDensity ?? 1) < 0.72) {
+    nextDensity = 1.05;
+    changed = true;
+  }
+  if ((nextLeafSize ?? 1) < 0.75) {
+    nextLeafSize = 1.05;
+    changed = true;
+  }
+  if ((nextBranches ?? 5) < 3) {
+    nextBranches = 5;
+    changed = true;
+  }
+
+  if (!changed) return item;
+  return {
+    ...item,
+    color: nextColor,
+    ...(nextDensity !== undefined ? { treeLeafDensity: nextDensity } : {}),
+    ...(nextLeafSize !== undefined ? { treeLeafSize: nextLeafSize } : {}),
+    ...(nextBranches !== undefined ? { treeBranchCount: nextBranches } : {}),
+  };
 }
 
 function normalizeAndGroundTreeObject(obj: THREE.Object3D, targetHeight: number): THREE.Box3 {
@@ -307,17 +427,14 @@ export async function buildRealisticTreeGroup(
     configureTreeOptions(tree.options, item, meta, quality, lodLevel === 0 ? 0 : 1);
     tree.generate();
 
-    // Tune leaf material to stay rich green near and far without dark self-shadow blotches or skeleton fade
+    // Tune leaf material to stay natural green across every environment preset with soft light through leaves
     const leafMat = tree.leavesMesh.material as THREE.MeshPhongMaterial;
     if (leafMat) {
       leafMat.alphaTest = 0.22;
-      leafMat.shininess = 6;
-      leafMat.specular.setHex(0x21361a);
-      const fillColor = new THREE.Color(meta.canopyTint);
-      if (leafMat.color) {
-        fillColor.multiply(leafMat.color);
-      }
-      leafMat.emissive.copy(fillColor).multiplyScalar(0.26);
+      leafMat.shininess = 4;
+      leafMat.specular.setHex(0x1e3318);
+      leafMat.emissive.setHex(0x000000);
+      attachFoliageTranslucencyShader(leafMat, 'shapebox-leaf-wrap-v1');
       leafMat.needsUpdate = true;
     }
 
@@ -682,12 +799,20 @@ export function buildNatureClusterGroup(
     const mat = new THREE.MeshStandardMaterial({
       color: new THREE.Color('#ffffff'),
       map: cardTex,
-      alphaTest: 0.34,
-      roughness: 0.86,
+      alphaTest: 0.3,
+      roughness: 0.84,
       metalness: 0.0,
       side: THREE.DoubleSide,
     });
     attachWindSwayShader(mat, 'shapebox-bush-sway-v1', swayHandles, 0.9);
+    attachFoliageTranslucencyShader(mat, 'shapebox-bush-wrap-v1');
+
+    // Prevent dark greens from crushing the already-green bush card texture
+    const bushColor = baseColor.clone();
+    const bushPeak = Math.max(bushColor.r, bushColor.g, bushColor.b, 0.01);
+    if (bushColor.g >= bushColor.r * 0.85 && bushColor.g >= bushColor.b * 0.9) {
+      bushColor.multiplyScalar(Math.max(1, 0.9 / bushPeak)).lerp(new THREE.Color('#ffffff'), 0.28);
+    }
 
     const cardCount = requestedCount * 3;
     const geo = new THREE.PlaneGeometry(0.95, 0.82);
@@ -699,7 +824,7 @@ export function buildNatureClusterGroup(
       const spot = pickValidSpot(requestedCount === 1, 0.75);
       if (!spot) continue;
       const s = 0.72 + rng() * 0.65;
-      tmpColor.copy(baseColor).offsetHSL((rng() - 0.5) * 0.03, (rng() - 0.5) * 0.1, (rng() - 0.5) * 0.1);
+      tmpColor.copy(bushColor).offsetHSL((rng() - 0.5) * 0.03, (rng() - 0.5) * 0.08, (rng() - 0.5) * 0.08);
 
       for (let c = 0; c < 3; c++) {
         dummy.position.set(spot.lx, spot.localY - 0.03, spot.lz);

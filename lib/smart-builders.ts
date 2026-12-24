@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   BridgeBuilderParams,
   BridgeStyle,
@@ -420,12 +421,14 @@ function makeBuilderMat(
     opacity?: number;
     doubleSide?: boolean;
     polygonOffset?: boolean;
+    polygonOffsetFactor?: number;
     quality?: QualityLevel;
   },
 ): THREE.MeshStandardMaterial {
   const side = extra?.doubleSide ? THREE.DoubleSide : THREE.FrontSide;
-  if (matLib) {
-    const mat = matLib.createMaterial(
+  const customOffsetFactor = extra?.polygonOffsetFactor;
+  if (matLib && !extra?.polygonOffset && customOffsetFactor === undefined) {
+    return matLib.createMaterial(
       preset,
       color,
       side,
@@ -438,14 +441,30 @@ function makeBuilderMat(
         },
       },
     );
-    if (extra?.polygonOffset) {
-      mat.polygonOffset = true;
-      mat.polygonOffsetFactor = -2;
-      mat.polygonOffsetUnits = -2;
-    }
-    mat.userData = { ...(mat.userData ?? {}), isShared: false, isBuilderOwned: true };
-    return mat;
   }
+  if (matLib && (extra?.polygonOffset || customOffsetFactor !== undefined)) {
+    const baseMat = matLib.createMaterial(
+      preset,
+      color,
+      side,
+      extra?.quality ?? 'medium',
+      {
+        override: {
+          ...(extra?.roughness !== undefined ? { roughness: extra.roughness } : {}),
+          ...(extra?.metalness !== undefined ? { metalness: extra.metalness } : {}),
+          ...(extra?.opacity !== undefined ? { opacity: extra.opacity } : {}),
+        },
+      },
+    );
+    const cloned = baseMat.clone();
+    const factor = customOffsetFactor ?? -2;
+    cloned.polygonOffset = true;
+    cloned.polygonOffsetFactor = factor;
+    cloned.polygonOffsetUnits = factor;
+    cloned.userData = { ...(cloned.userData ?? {}), isShared: false, isBuilderOwned: true };
+    return cloned;
+  }
+  const factor = customOffsetFactor ?? (extra?.polygonOffset ? -2 : 0);
   const mat = new THREE.MeshStandardMaterial({
     color: new THREE.Color(color),
     roughness: extra?.roughness ?? (preset === 'metal' ? 0.3 : preset === 'glass' ? 0.08 : 0.78),
@@ -453,12 +472,119 @@ function makeBuilderMat(
     transparent: (extra?.opacity ?? 1) < 0.99 || preset === 'glass',
     opacity: extra?.opacity ?? (preset === 'glass' ? 0.42 : 1),
     side,
-    polygonOffset: Boolean(extra?.polygonOffset),
-    polygonOffsetFactor: extra?.polygonOffset ? -2 : 0,
-    polygonOffsetUnits: extra?.polygonOffset ? -2 : 0,
+    polygonOffset: Boolean(extra?.polygonOffset || customOffsetFactor !== undefined),
+    polygonOffsetFactor: factor,
+    polygonOffsetUnits: factor,
   });
   mat.userData = { isShared: false, isBuilderOwned: true };
   return mat;
+}
+
+/**
+ * Merges static meshes sharing the exact same material inside a Smart Builder group
+ * so a building, castle, bridge, road, or fence drops from dozens/hundreds of draw calls
+ * down to one draw call per material while preserving exact world geometry for editing & GLB.
+ */
+function mergeBuilderGroupByMaterial(root: THREE.Group): THREE.Group {
+  root.updateMatrixWorld(true);
+  const rootInv = new THREE.Matrix4().copy(root.matrixWorld).invert();
+  const relMatrix = new THREE.Matrix4();
+
+  interface MergeBucket {
+    mat: THREE.Material;
+    castShadow: boolean;
+    receiveShadow: boolean;
+    renderOrder: number;
+    isTransparent: boolean;
+    meshes: THREE.Mesh[];
+  }
+
+  const buckets = new Map<string, MergeBucket>();
+  root.traverse((node) => {
+    if (!(node instanceof THREE.Mesh)) return;
+    if (node.userData?.isWaterShader) return;
+    if (Array.isArray(node.material)) return;
+    const mat = node.material;
+    if (!mat) return;
+    const isTransparent = Boolean(node.userData?.isTransparent || mat.transparent);
+    const key = `${mat.uuid}|${node.castShadow ? 1 : 0}|${node.receiveShadow ? 1 : 0}|${isTransparent ? 1 : 0}|${node.renderOrder}`;
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = {
+        mat,
+        castShadow: node.castShadow,
+        receiveShadow: node.receiveShadow,
+        renderOrder: node.renderOrder,
+        isTransparent,
+        meshes: [],
+      };
+      buckets.set(key, bucket);
+    }
+    bucket.meshes.push(node);
+  });
+
+  for (const bucket of buckets.values()) {
+    if (bucket.meshes.length < 2) continue;
+
+    const prepared: THREE.BufferGeometry[] = [];
+    let failed = false;
+
+    for (const mesh of bucket.meshes) {
+      const srcGeo = mesh.geometry as THREE.BufferGeometry | undefined;
+      if (!srcGeo || !srcGeo.getAttribute('position')) continue;
+      const g = srcGeo.index ? srcGeo.toNonIndexed() : srcGeo.clone();
+      relMatrix.multiplyMatrices(rootInv, mesh.matrixWorld);
+      g.applyMatrix4(relMatrix);
+
+      if (!g.getAttribute('normal')) {
+        g.computeVertexNormals();
+      }
+      const posAttr = g.getAttribute('position');
+      if (!g.getAttribute('uv') && posAttr) {
+        g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(posAttr.count * 2), 2));
+      }
+
+      // Normalize attributes to exactly position, normal, uv so mergeGeometries never rejects mismatched buffers
+      for (const attrName of Object.keys(g.attributes)) {
+        if (attrName !== 'position' && attrName !== 'normal' && attrName !== 'uv') {
+          g.deleteAttribute(attrName);
+        }
+      }
+      prepared.push(g);
+    }
+
+    if (prepared.length < 2) {
+      for (const g of prepared) g.dispose();
+      continue;
+    }
+
+    const mergedGeo = mergeGeometries(prepared, false);
+    for (const g of prepared) g.dispose();
+
+    if (!mergedGeo) {
+      failed = true;
+    }
+    if (failed || !mergedGeo) continue;
+
+    mergedGeo.computeBoundingBox();
+    mergedGeo.computeBoundingSphere();
+
+    const mergedMesh = new THREE.Mesh(mergedGeo, bucket.mat);
+    mergedMesh.castShadow = bucket.castShadow;
+    mergedMesh.receiveShadow = bucket.receiveShadow;
+    mergedMesh.renderOrder = bucket.renderOrder;
+    if (bucket.isTransparent) {
+      mergedMesh.userData.isTransparent = true;
+    }
+
+    for (const oldMesh of bucket.meshes) {
+      oldMesh.parent?.remove(oldMesh);
+      oldMesh.geometry.dispose();
+    }
+    root.add(mergedMesh);
+  }
+
+  return root;
 }
 
 function addBox(
@@ -1004,7 +1130,7 @@ export function buildSmartBuildingGroup(
     root.add(mansardMesh);
   }
 
-  return root;
+  return mergeBuilderGroupByMaterial(root);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1346,6 +1472,7 @@ export function buildSmartCastleGroup(
     }
     moatMesh.receiveShadow = false;
     moatMesh.castShadow = false;
+    moatMesh.renderOrder = 10;
     root.add(moatMesh);
 
     // Outer low stone bank rim framing the moat cleanly
@@ -1357,7 +1484,7 @@ export function buildSmartCastleGroup(
     addBox(root, rimT, rimH, outerHD * 2, outerHW + rimT * 0.5, rimH * 0.5 - 0.15, 0, darkStoneMat, false, true);
   }
 
-  return { group: root, waterHandle };
+  return { group: mergeBuilderGroupByMaterial(root), waterHandle };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1377,7 +1504,11 @@ export function buildSmartBridgeGroup(
   const stoneMat = makeBuilderMat(matLib, 'concrete', p.stoneColor, { roughness: 0.84 });
   const railMat = makeBuilderMat(matLib, 'metal', p.railColor, { roughness: 0.35, metalness: 0.75 });
   const cableMat = makeBuilderMat(matLib, 'metal', p.cableColor, { roughness: 0.3, metalness: 0.86 });
-  const stripeMat = makeBuilderMat(matLib, 'matte', '#F8FAFC', { roughness: 0.7, polygonOffset: true });
+  const stripeMat = makeBuilderMat(matLib, 'matte', '#F8FAFC', {
+    roughness: 0.7,
+    polygonOffset: true,
+    polygonOffsetFactor: -5,
+  });
 
   const span = p.span;
   const hSpan = span * 0.5;
@@ -1390,12 +1521,13 @@ export function buildSmartBridgeGroup(
   // Main deck slab
   addBox(root, span, deckT, W, 0, deckY - deckT * 0.5, 0, deckMat);
 
-  // Dashed lane marking offset slightly above deck (no Z-fighting!)
+  // Dashed lane marking offset clearly above deck (no Z-fighting)
   const dashCount = Math.max(2, Math.floor(span / 4.2));
   const dashStep = span / dashCount;
   for (let i = 0; i < dashCount; i++) {
     const dx = -hSpan + (i + 0.5) * dashStep;
-    addBox(root, dashStep * 0.45, 0.02, 0.2, dx, deckY + 0.015, 0, stripeMat, false, false);
+    const stripe = addBox(root, dashStep * 0.45, 0.02, 0.2, dx, deckY + 0.028, 0, stripeMat, false, false);
+    stripe.renderOrder = 4;
   }
 
   // Raised side sidewalks/curbs + railings
@@ -1634,7 +1766,7 @@ export function buildSmartBridgeGroup(
     }
   }
 
-  return root;
+  return mergeBuilderGroupByMaterial(root);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1679,6 +1811,7 @@ export function buildSmartRoadGroup(
   const stripeMat = makeBuilderMat(matLib, 'matte', '#F8FAFC', {
     roughness: 0.72,
     polygonOffset: true,
+    polygonOffsetFactor: -5,
   });
 
   const ctrlPts = p.points.map(([x, z]) => new THREE.Vector3(x, 0, z));
@@ -1690,8 +1823,8 @@ export function buildSmartRoadGroup(
   );
   const hw = p.width * 0.5;
   const curbW = p.hasCurbs ? 0.34 : 0;
-  const skirtDrop = 0.65;
-  const surfaceLift = 0.1;
+  const skirtDrop = 0.85;
+  const surfaceLift = 0.24;
 
   // Build watertight ribbon: left skirt -> left surface -> center -> right surface -> right skirt
   const positions: number[] = [];
@@ -1791,6 +1924,7 @@ export function buildSmartRoadGroup(
   const rMesh = new THREE.Mesh(rGeo, roadMat);
   rMesh.receiveShadow = true;
   rMesh.castShadow = false;
+  rMesh.renderOrder = 1;
   root.add(rMesh);
 
   if (p.hasCurbs && curbIdx.length > 0) {
@@ -1801,6 +1935,7 @@ export function buildSmartRoadGroup(
     const cMesh = new THREE.Mesh(cGeo, curbMat);
     cMesh.receiveShadow = true;
     cMesh.castShadow = true;
+    cMesh.renderOrder = 2;
     root.add(cMesh);
   }
 
@@ -1813,8 +1948,8 @@ export function buildSmartRoadGroup(
       const s0 = samples[i];
       const s1 = samples[i + 1];
       if (Math.floor(s0.dist / 3.8) % 2 !== 0) continue;
-      const y0 = positions[i * 12 + 4] + 0.025;
-      const y1 = positions[(i + 1) * 12 + 4] + 0.025;
+      const y0 = positions[i * 12 + 4] + 0.045;
+      const y1 = positions[(i + 1) * 12 + 4] + 0.045;
       const sw = 0.14;
       const b = sCount * 4;
       stripePos.push(
@@ -1834,11 +1969,12 @@ export function buildSmartRoadGroup(
       const sMesh = new THREE.Mesh(sGeo, stripeMat);
       sMesh.receiveShadow = true;
       sMesh.castShadow = false;
+      sMesh.renderOrder = 4;
       root.add(sMesh);
     }
   }
 
-  return root;
+  return mergeBuilderGroupByMaterial(root);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1974,7 +2110,7 @@ export function buildSmartFenceGroup(
     }
   }
 
-  return root;
+  return mergeBuilderGroupByMaterial(root);
 }
 
 /* -------------------------------------------------------------------------- */

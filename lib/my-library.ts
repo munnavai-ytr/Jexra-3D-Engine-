@@ -1,6 +1,7 @@
 import {
   ModifierItem,
   MyLibraryItem,
+  ObjectBuilderGroupMeta,
   SceneAsset,
   SceneObject,
   SceneObjectType,
@@ -15,6 +16,7 @@ import {
   roundVec3,
 } from '@/lib/scene-helpers';
 import { cloneModifierList } from '@/lib/modifiers';
+import { cloneGroupBuilderMeta } from '@/lib/object-builders';
 
 export const MY_LIBRARY_PROJECT_ID = '__my_library__';
 const MY_LIBRARY_STORAGE_KEY = 'shapebox_my_library_v1';
@@ -93,6 +95,7 @@ export async function saveSelectionToMyLibrary(
   rawName: string,
   selectedObjects: SceneObject[],
   groupModifiers?: ModifierItem[],
+  groupBuilder?: ObjectBuilderGroupMeta,
 ): Promise<MyLibraryItem[]> {
   if (selectedObjects.length === 0) return loadMyLibrary();
 
@@ -155,6 +158,16 @@ export async function saveSelectionToMyLibrary(
     clonedObjects.push(copy);
   }
 
+  let savedBuilder: ObjectBuilderGroupMeta | undefined;
+  if (kind === 'group' && groupBuilder) {
+    savedBuilder = cloneGroupBuilderMeta(groupBuilder);
+    savedBuilder.position = roundVec3([
+      savedBuilder.position[0] - offsetX,
+      savedBuilder.position[1] - offsetY,
+      savedBuilder.position[2] - offsetZ,
+    ], 3);
+  }
+
   const entry: MyLibraryItem = {
     id: createId('lib'),
     name: cleanName,
@@ -166,6 +179,7 @@ export async function saveSelectionToMyLibrary(
     ...(kind === 'group' && groupModifiers && groupModifiers.length > 0
       ? { groupModifiers: cloneModifierList(groupModifiers) }
       : {}),
+    ...(savedBuilder ? { groupBuilder: savedBuilder } : {}),
     createdAt: Date.now(),
   };
 
@@ -194,6 +208,7 @@ export async function instantiateMyLibraryItem(
   newObjects: SceneObject[];
   newGroupId?: string;
   groupModifiers?: ModifierItem[];
+  groupBuilder?: ObjectBuilderGroupMeta;
 }> {
   const spawn = findNextSpawnPosition(item.primaryType, existingObjects);
   const spawnX = spawn[0];
@@ -204,11 +219,13 @@ export async function instantiateMyLibraryItem(
     item.kind === 'group' ? pickUniqueGroupId(item.name, existingObjects) : undefined;
 
   const assetRemap = new Map<string, string>();
+  const idRemap = new Map<string, string>();
   const out: SceneObject[] = [];
 
   for (const template of item.objects) {
     const copy = cloneSceneObject(template);
     copy.id = createId(template.type);
+    idRemap.set(template.id, copy.id);
     copy.position = roundVec3([
       template.position[0] + spawnX,
       template.position[1] + surfaceY,
@@ -245,10 +262,25 @@ export async function instantiateMyLibraryItem(
     out.push(copy);
   }
 
+  let groupBuilder: ObjectBuilderGroupMeta | undefined;
+  if (newGroupId && item.groupBuilder) {
+    groupBuilder = cloneGroupBuilderMeta(item.groupBuilder);
+    groupBuilder.position = roundVec3([
+      groupBuilder.position[0] + spawnX,
+      groupBuilder.position[1] + surfaceY,
+      groupBuilder.position[2] + spawnZ,
+    ], 3);
+    groupBuilder.parts = groupBuilder.parts.map((p) => ({
+      ...p,
+      id: idRemap.get(p.id) ?? p.id,
+    }));
+  }
+
   return {
     newObjects: out,
     newGroupId,
     groupModifiers: cloneModifierList(item.groupModifiers),
+    ...(groupBuilder ? { groupBuilder } : {}),
   };
 }
 

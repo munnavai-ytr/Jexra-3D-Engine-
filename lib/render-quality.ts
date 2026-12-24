@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { EnvironmentPresetConfig } from '@/lib/environment-presets';
-import { SceneObject } from '@/types/scene';
+import { MaterialPresetId, SceneObject } from '@/types/scene';
 
 export interface TexturePairLike {
   map?: THREE.Texture;
@@ -29,6 +29,8 @@ interface ObjectBoundsEntry {
   isGlass: boolean;
   isWater: boolean;
   isPlane: boolean;
+  isRoad: boolean;
+  isStaticGround: boolean;
 }
 
 function overlap1D(minA: number, maxA: number, minB: number, maxB: number): number {
@@ -37,10 +39,14 @@ function overlap1D(minA: number, maxA: number, minB: number, maxB: number): numb
 
 function getDetailPriority(entry: ObjectBoundsEntry, axisThickness: number): number {
   // Higher score => pushed IN FRONT of lower score when faces are coplanar
+  // Tier order for horizontal stacking: markings/planes > road > lawn/ground
   let score = 0;
-  if (entry.isGlass) score += 20;
+  if (entry.isStaticGround) score -= 50;
+  else if (entry.isGlass) score += 20;
   else if (entry.isWater) score += 16;
-  else if (entry.isPlane) score += 14;
+  else if (entry.isPlane && !entry.isRoad && entry.item.material !== 'grass') score += 22;
+  else if (entry.isRoad) score += 12;
+  else if (entry.isPlane) score += 6;
   // Thinner along the normal axis sits in front of thick wall/body
   score -= Math.min(axisThickness, 10) * 1.5;
   // Smaller overall volume generally means trim/frame/door/panel detail
@@ -50,9 +56,8 @@ function getDetailPriority(entry: ObjectBoundsEntry, axisThickness: number): num
 
 /**
  * Detects coplanar overlapping faces between scene objects (e.g., glass, frames,
- * wall panels, doors, headlights, road/pond overlays) and computes non-destructive
- * world-space offsets (>= 0.014, >= 0.018 for glass) so thin details sit cleanly in
- * front with zero Z-fighting.
+ * wall panels, doors, headlights, road/pond/marking overlays) and computes non-destructive
+ * world-space offsets so thin details sit cleanly above lawns, roads, and floors with zero Z-fighting.
  */
 export function computeCoplanarOffsets(
   items: SceneObject[],
@@ -63,14 +68,16 @@ export function computeCoplanarOffsets(
 
   for (const item of items) {
     if (excludeIds?.has(item.id)) continue;
-    // Never auto-shift explicit ground/water surfaces so land, rivers, and moats stay flush with zero gaps
-    if (item.type === 'ground' || item.type === 'water') continue;
+    // Never auto-shift water planes so rivers and moats stay flush
+    if (item.type === 'water') continue;
     const obj = objectMap.get(item.id);
     if (!obj || !obj.visible) continue;
     obj.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(obj);
     if (box.isEmpty()) continue;
     const size = box.getSize(new THREE.Vector3());
+    const isRoad = item.material === 'road';
+    const isStaticGround = item.type === 'ground' && !isRoad;
     entries.push({
       id: item.id,
       item,
@@ -81,6 +88,8 @@ export function computeCoplanarOffsets(
       isGlass: item.material === 'glass',
       isWater: item.material === 'water',
       isPlane: item.type === 'plane',
+      isRoad,
+      isStaticGround,
     });
   }
 
@@ -95,9 +104,10 @@ export function computeCoplanarOffsets(
   };
 
   const coplanarEps = 0.013;
+  const horizontalCoplanarEps = 0.028;
   const minTangentOverlap = 0.025;
 
-  // Two relaxation passes handle stacked details (wall -> frame -> glass)
+  // Two relaxation passes handle stacked details (ground/lawn -> road -> marking, wall -> frame -> glass)
   for (let pass = 0; pass < 2; pass++) {
     for (let i = 0; i < entries.length; i++) {
       const a = entries[i];
@@ -109,6 +119,8 @@ export function computeCoplanarOffsets(
 
       for (let j = i + 1; j < entries.length; j++) {
         const b = entries[j];
+        // Two static grounds shouldn't push each other around endlessly
+        if (a.isStaticGround && b.isStaticGround) continue;
         const offB = offsets.get(b.id);
         _boxB.copy(b.box);
         if (offB) _boxB.translate(offB);
@@ -128,8 +140,11 @@ export function computeCoplanarOffsets(
           faceB: number,
         ) => {
           if (tangent1 < minTangentOverlap || tangent2 < minTangentOverlap) return;
+          const isHorizontalPair =
+            axis === 'y' && (a.isPlane || b.isPlane || a.isRoad || b.isRoad || a.isStaticGround || b.isStaticGround);
+          const eps = isHorizontalPair ? horizontalCoplanarEps : coplanarEps;
           const diff = Math.abs(faceA - faceB);
-          if (diff >= coplanarEps) return;
+          if (diff >= eps) return;
 
           // Avoid shifting ground-resting bases down below terrain on -Y
           if (axis === 'y' && side === -1 && Math.min(faceA, faceB) <= 0.05) return;
@@ -142,19 +157,28 @@ export function computeCoplanarOffsets(
             winner = b;
             loser = a;
           }
+          if (winner.isStaticGround) return;
 
-          // Never push the larger wall/body when the other part is much thinner; push winner outward
-          const minSep = winner.isGlass ? 0.018 : winner.isWater ? 0.016 : 0.014;
-          const pushNeeded = Math.max(minSep - diff, 0.011);
+          // Horizontal layers (lawn -> road -> markings) need wider vertical separation (~2.4cm+) so distant depth never flickers
+          const minSep = isHorizontalPair
+            ? winner.isRoad
+              ? 0.026
+              : 0.032
+            : winner.isGlass
+              ? 0.018
+              : winner.isWater
+                ? 0.016
+                : 0.014;
+          const pushNeeded = Math.max(minSep - diff, 0.014);
           const targetVec = ensureOffset(winner.id);
 
           // Cap cumulative automatic shift so objects never drift noticeably from user layout
-          const maxShift = 0.08;
+          const maxShift = 0.09;
           const nextVal = targetVec[axis] + side * pushNeeded;
           if (Math.abs(nextVal) <= maxShift) {
             targetVec[axis] = nextVal;
-          } else {
-            // If winner is already shifted, gently nudge loser backward if needed
+          } else if (!loser.isStaticGround) {
+            // If winner is already shifted, gently nudge non-ground loser backward if needed
             const loserVec = ensureOffset(loser.id);
             loserVec[axis] = THREE.MathUtils.clamp(
               loserVec[axis] - side * (pushNeeded * 0.5),
@@ -391,6 +415,9 @@ export function createAntiTilingTerrainMaterial(
     bumpScale: preset.groundKind === 'concrete' ? 0.012 : 0.038,
     roughness: roughnessMap ? 1.0 : 0.96,
     metalness: 0.0,
+    polygonOffset: true,
+    polygonOffsetFactor: 2,
+    polygonOffsetUnits: 2,
   });
 
   const refs: TerrainUniformRefs = {
@@ -549,8 +576,8 @@ export function applyGrassPatchBlend(mat: THREE.MeshStandardMaterial): void {
   mat.transparent = true;
   mat.depthWrite = false;
   mat.polygonOffset = true;
-  mat.polygonOffsetFactor = -1;
-  mat.polygonOffsetUnits = -1;
+  mat.polygonOffsetFactor = 0;
+  mat.polygonOffsetUnits = 0;
   mat.onBeforeCompile = (shader) => {
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -597,15 +624,19 @@ export function applyGrassPatchBlend(mat: THREE.MeshStandardMaterial): void {
 export function applyGroundAntiTiling(
   mat: THREE.MeshStandardMaterial,
   tileMeters = 2.0,
+  preset?: MaterialPresetId,
 ): void {
   const safeTile = Math.max(0.4, tileMeters);
   const scaleA = 1 / safeTile;
   const scaleB = 0.41 / safeTile;
+  const effectivePreset = preset ?? (mat.userData?.preset as MaterialPresetId | undefined);
+  const offsetFactor =
+    effectivePreset === 'road' ? -3 : effectivePreset === 'concrete' ? -1 : 0;
   mat.transparent = false;
   mat.depthWrite = true;
   mat.polygonOffset = true;
-  mat.polygonOffsetFactor = -1;
-  mat.polygonOffsetUnits = -1;
+  mat.polygonOffsetFactor = offsetFactor;
+  mat.polygonOffsetUnits = offsetFactor;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uGndScaleA = { value: scaleA };
     shader.uniforms.uGndScaleB = { value: scaleB };

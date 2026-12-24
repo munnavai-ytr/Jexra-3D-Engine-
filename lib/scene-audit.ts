@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import {
   SceneObject,
   SceneTerrain,
@@ -13,6 +14,12 @@ import {
   sampleTerrainHeightAt,
 } from '@/lib/terrain';
 
+export interface DetachedGroupPartInfo {
+  id: string;
+  name: string;
+  groupId: string;
+}
+
 export interface SceneAuditReport {
   clean: boolean;
   floatingCount: number;
@@ -23,6 +30,8 @@ export interface SceneAuditReport {
   fixedRocksInWaterCount: number;
   fixedBareTreesCount: number;
   removedTreeBlobsCount: number;
+  detachedGroupPartsCount: number;
+  detachedGroupParts: DetachedGroupPartInfo[];
   fixes: string[];
 }
 
@@ -253,12 +262,181 @@ function isRockLikeItem(item: SceneObject): boolean {
   );
 }
 
+interface ObjectObb {
+  center: THREE.Vector3;
+  axes: [THREE.Vector3, THREE.Vector3, THREE.Vector3];
+  half: [number, number, number];
+}
+
+const _obbEuler = new THREE.Euler(0, 0, 0, 'XYZ');
+const _obbMatrix = new THREE.Matrix4();
+
+function getObjectObb(item: SceneObject): ObjectObb {
+  const px = item.position[0];
+  const py = item.position[1];
+  const pz = item.position[2];
+  const sx = Math.max(0.01, Math.abs(item.scale[0]));
+  const sy = Math.max(0.01, Math.abs(item.scale[1]));
+  const sz = Math.max(0.01, Math.abs(item.scale[2]));
+
+  let centerY = py;
+  let hx = sx * 0.5;
+  let hy = sy * 0.5;
+  let hz = sz * 0.5;
+
+  if (item.type === 'plane' || item.type === 'ground' || item.type === 'water') {
+    hy = 0.04;
+  } else if (item.type === 'torus') {
+    const isLyingFlat = Math.abs(item.rotation[0]) < 0.45 && Math.abs(item.rotation[2]) < 0.45;
+    if (isLyingFlat) {
+      hy = Math.max(0.08, sy * 0.16);
+    }
+  } else if (item.type === 'rock') {
+    hx = sx * 0.48;
+    hy = sy * 0.38;
+    hz = sz * 0.48;
+  } else if (item.type === 'tree') {
+    const h = item.treeSize ?? 3.4;
+    centerY = py + h * sy * 0.5;
+    hx = Math.max(0.4, h * 0.22 * sx);
+    hy = h * sy * 0.5;
+    hz = Math.max(0.4, h * 0.22 * sz);
+  } else if (item.type === 'nature') {
+    const spread = item.natureSpread ?? 3.0;
+    centerY = py + 0.4 * sy;
+    hx = spread * 0.5 * sx;
+    hy = 0.4 * sy;
+    hz = spread * 0.5 * sz;
+  } else if (item.type === 'glb') {
+    centerY = py + 0.75 * sy;
+    hx = Math.max(0.5, 0.75 * sx);
+    hy = 0.75 * sy;
+    hz = Math.max(0.5, 0.75 * sz);
+  } else if (item.type === 'text') {
+    const h = (item.textSize ?? 0.85) * sy;
+    hx = Math.max(0.6, h * 1.4);
+    hy = h * 0.5;
+    hz = Math.max(0.15, (item.textDepth ?? 0.2) * sz);
+  } else if (item.type === 'building') {
+    const bw = Math.max(3, item.buildingParams?.width ?? 10) * sx;
+    const bd = Math.max(3, item.buildingParams?.depth ?? 8) * sz;
+    const h = (item.buildingParams?.floors ?? 2) * (item.buildingParams?.floorHeight ?? 3.1) * sy;
+    centerY = py + h * 0.5;
+    hx = bw * 0.5;
+    hy = h * 0.5;
+    hz = bd * 0.5;
+  } else if (item.type === 'castle') {
+    const cw = Math.max(12, item.castleParams?.width ?? 24) * sx;
+    const cd = Math.max(12, item.castleParams?.depth ?? 22) * sz;
+    const h = (item.castleParams?.towerHeight ?? 12) * sy;
+    centerY = py + h * 0.5;
+    hx = cw * 0.5;
+    hy = h * 0.5;
+    hz = cd * 0.5;
+  } else if (item.type === 'bridge' || item.type === 'road' || item.type === 'fence') {
+    centerY = py + 2 * sy;
+    hx = 2 * sx;
+    hy = 2 * sy;
+    hz = 2 * sz;
+  }
+
+  _obbEuler.set(item.rotation[0], item.rotation[1], item.rotation[2], 'XYZ');
+  _obbMatrix.makeRotationFromEuler(_obbEuler);
+  const ax = new THREE.Vector3();
+  const ay = new THREE.Vector3();
+  const az = new THREE.Vector3();
+  _obbMatrix.extractBasis(ax, ay, az);
+  ax.normalize();
+  ay.normalize();
+  az.normalize();
+
+  return {
+    center: new THREE.Vector3(px, centerY, pz),
+    axes: [ax, ay, az],
+    half: [hx, hy, hz],
+  };
+}
+
+const _satDiff = new THREE.Vector3();
+const _satCross = new THREE.Vector3();
+
+function obbSeparatedOnAxis(a: ObjectObb, b: ObjectObb, axis: THREE.Vector3, tol: number): boolean {
+  const lenSq = axis.lengthSq();
+  if (lenSq < 1e-8) return false;
+  const dist = Math.abs(_satDiff.dot(axis));
+  const rA =
+    (a.half[0] + tol) * Math.abs(a.axes[0].dot(axis)) +
+    (a.half[1] + tol) * Math.abs(a.axes[1].dot(axis)) +
+    (a.half[2] + tol) * Math.abs(a.axes[2].dot(axis));
+  const rB =
+    (b.half[0] + tol) * Math.abs(b.axes[0].dot(axis)) +
+    (b.half[1] + tol) * Math.abs(b.axes[1].dot(axis)) +
+    (b.half[2] + tol) * Math.abs(b.axes[2].dot(axis));
+  return dist > rA + rB;
+}
+
+function areObbsTouching(a: ObjectObb, b: ObjectObb, tol = 0.03): boolean {
+  _satDiff.subVectors(b.center, a.center);
+
+  for (let i = 0; i < 3; i++) {
+    if (obbSeparatedOnAxis(a, b, a.axes[i], tol)) return false;
+  }
+  for (let i = 0; i < 3; i++) {
+    if (obbSeparatedOnAxis(a, b, b.axes[i], tol)) return false;
+  }
+  for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) {
+      _satCross.crossVectors(a.axes[i], b.axes[j]);
+      if (_satCross.lengthSq() > 1e-6) {
+        _satCross.normalize();
+        if (obbSeparatedOnAxis(a, b, _satCross, tol)) return false;
+      }
+    }
+  }
+  return true;
+}
+
+function findDetachedGroupParts(objects: readonly SceneObject[]): DetachedGroupPartInfo[] {
+  const groups = new Map<string, SceneObject[]>();
+  for (const obj of objects) {
+    if (obj.hidden || !obj.groupId) continue;
+    const arr = groups.get(obj.groupId) ?? [];
+    arr.push(obj);
+    groups.set(obj.groupId, arr);
+  }
+
+  const detached: DetachedGroupPartInfo[] = [];
+  for (const [gid, members] of groups.entries()) {
+    if (members.length < 2) continue;
+    const obbs = members.map((m) => getObjectObb(m));
+    for (let i = 0; i < members.length; i++) {
+      let touchesAny = false;
+      for (let j = 0; j < members.length; j++) {
+        if (i === j) continue;
+        if (areObbsTouching(obbs[i], obbs[j], 0.03)) {
+          touchesAny = true;
+          break;
+        }
+      }
+      if (!touchesAny) {
+        detached.push({
+          id: members[i].id,
+          name: members[i].name || members[i].id,
+          groupId: gid,
+        });
+      }
+    }
+  }
+  return detached;
+}
+
 /**
  * Post-build quality audit & automatic repair for open-world 3D scenes:
  * - Removes legacy ball foliage stacked over real trees
  * - Ensures trees have full green canopies (density, leaf size, branch count, non-black color)
  * - Moves rocks out of water onto dry shorelines and grounds them on terrain
  * - Grounds floating standalone objects & intact multi-part groups onto terrain or underlying surfaces
+ * - Detects parts in a group that touch no other part in the same group (reported only, not auto-moved)
  */
 export function auditAndFixScene(
   inputObjects: readonly SceneObject[],
@@ -311,11 +489,13 @@ export function auditAndFixScene(
   // 2. Check & fix bare / dark-skeleton trees and trees submerged in water
   for (const item of work) {
     if (item.type !== 'tree' || item.hidden) continue;
+    const lum = getRelativeLuminance(item.color);
+    const isDarkColor = item.color.toUpperCase() !== '#FFFFFF' && lum < 0.2;
     const isBare =
       (item.treeLeafDensity ?? 1) < 0.72 ||
       (item.treeLeafSize ?? 1) < 0.75 ||
       (item.treeBranchCount ?? 5) < 3 ||
-      (item.color !== '#FFFFFF' && getRelativeLuminance(item.color) < 0.09);
+      isDarkColor;
 
     if (isBare) {
       bareTreesCount++;
@@ -323,8 +503,8 @@ export function auditAndFixScene(
         if ((item.treeLeafDensity ?? 1) < 0.72) item.treeLeafDensity = 1.05;
         if ((item.treeLeafSize ?? 1) < 0.75) item.treeLeafSize = 1.05;
         if ((item.treeBranchCount ?? 5) < 3) item.treeBranchCount = 5;
-        if (item.color !== '#FFFFFF' && getRelativeLuminance(item.color) < 0.09) {
-          item.color = '#4F7D3A';
+        if (isDarkColor) {
+          item.color = '#FFFFFF';
         }
         fixedBareTreesCount++;
         fixes.push(`Restored full canopy on "${item.name}"`);
@@ -482,15 +662,22 @@ export function auditAndFixScene(
     }
   }
 
+  // 6. Detect parts inside multi-part groups that touch no other part in their group (report only, do not auto-move)
+  const detachedGroupParts = findDetachedGroupParts(work);
+  const detachedGroupPartsCount = detachedGroupParts.length;
+
   const remainingIssues =
-    autoFix
+    (autoFix
       ? 0
-      : floatingCount + rocksInWaterCount + bareTreesCount + treeBlobsCount;
+      : floatingCount + rocksInWaterCount + bareTreesCount + treeBlobsCount) +
+    detachedGroupPartsCount;
 
   return {
     objects: work,
     report: {
-      clean: remainingIssues === 0 && (fixedFloatingCount + fixedRocksInWaterCount + fixedBareTreesCount + removedTreeBlobsCount === 0 || autoFix),
+      clean:
+        remainingIssues === 0 &&
+        (fixedFloatingCount + fixedRocksInWaterCount + fixedBareTreesCount + removedTreeBlobsCount === 0 || autoFix),
       floatingCount,
       rocksInWaterCount,
       bareTreesCount,
@@ -499,6 +686,8 @@ export function auditAndFixScene(
       fixedRocksInWaterCount,
       fixedBareTreesCount,
       removedTreeBlobsCount,
+      detachedGroupPartsCount,
+      detachedGroupParts,
       fixes,
     },
   };

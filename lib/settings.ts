@@ -37,6 +37,7 @@ export const DEFAULT_SETTINGS: StudioSettings = {
   snapToGrid: false,
   showShadows: true,
   quality: 'medium',
+  walkCollision: true,
 };
 
 export function loadStudioSettings(): StudioSettings {
@@ -59,6 +60,10 @@ export function loadStudioSettings(): StudioSettings {
           ? parsed.showShadows
           : DEFAULT_SETTINGS.showShadows,
       quality: isValidQuality(parsed.quality) ? parsed.quality : detectDefaultQuality(),
+      walkCollision:
+        typeof parsed.walkCollision === 'boolean'
+          ? parsed.walkCollision
+          : DEFAULT_SETTINGS.walkCollision,
     };
   } catch {
     return {

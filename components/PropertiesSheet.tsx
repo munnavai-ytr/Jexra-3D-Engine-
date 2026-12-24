@@ -39,6 +39,7 @@ import {
   MaterialOverride,
   MaterialPresetId,
   ModifierItem,
+  ObjectBuilderGroupMeta,
   SavedMaterial,
   SceneCamera,
   SceneLight,
@@ -52,6 +53,7 @@ import {
   TreeBarkId,
   TreeSpeciesId,
   Vec3Tuple,
+  VehicleBuilderSettings,
 } from '@/types/scene';
 import { DEFAULT_COLOR_PALETTE, getObjectDisplayName, roundNum } from '@/lib/scene-helpers';
 import { canEditObjectMesh, summarizeEditableMesh } from '@/lib/editable-mesh';
@@ -83,10 +85,12 @@ import {
   getTerrainPresetSpec,
   sanitizeTerrainPatch,
 } from '@/lib/terrain';
+import { areBuilderPartsManuallyEdited } from '@/lib/object-builders';
 import { ShapeIcon } from '@/components/ShapeIcon';
 import { MaterialEditorSection } from '@/components/MaterialEditorSection';
 import { ModifiersSection } from '@/components/ModifiersSection';
 import { SmartBuilderCustomize } from '@/components/SmartBuilderCustomize';
+import { ObjectBuilderCustomize } from '@/components/ObjectBuilderCustomize';
 
 export type PropertiesTab = 'transform' | 'material' | 'modifiers' | 'object';
 
@@ -146,7 +150,15 @@ export interface PropertiesSheetProps {
     groupId: string,
     opts: { sizeMultiplier?: number; deltaRotationDegY?: number; targetCentroid?: Vec3Tuple },
   ) => void;
-  onSaveToMyLibrary?: (name: string, targetObjects: SceneObject[], groupModifiers?: ModifierItem[]) => Promise<void> | void;
+  groupBuilder?: ObjectBuilderGroupMeta | null;
+  onPreviewVehicleBuilder?: (groupId: string, nextSettings: Partial<VehicleBuilderSettings>) => void;
+  onCommitVehicleBuilder?: (groupId: string, nextSettings: Partial<VehicleBuilderSettings>) => void;
+  onSaveToMyLibrary?: (
+    name: string,
+    targetObjects: SceneObject[],
+    groupModifiers?: ModifierItem[],
+    groupBuilder?: ObjectBuilderGroupMeta,
+  ) => Promise<void> | void;
 
   lights?: SceneLight[];
   selectedLight?: SceneLight | null;
@@ -444,6 +456,9 @@ export function CustomizeSheet({
   onStartRedrawPath,
   onSelectGroupPart,
   onPreviewGroupTransform,
+  groupBuilder = null,
+  onPreviewVehicleBuilder,
+  onCommitVehicleBuilder,
   onSaveToMyLibrary,
   lights = [],
   selectedLight = null,
@@ -517,9 +532,10 @@ export function CustomizeSheet({
     defaultName: string,
     targetObjs: SceneObject[],
     groupMods?: ModifierItem[],
+    builderMeta?: ObjectBuilderGroupMeta,
   ) => {
     if (!onSaveToMyLibrary || targetObjs.length === 0) return;
-    await onSaveToMyLibrary(defaultName, targetObjs, groupMods);
+    await onSaveToMyLibrary(defaultName, targetObjs, groupMods, builderMeta);
     setLibSaveState({ key: targetKey, saved: true });
     window.setTimeout(() => {
       setLibSaveState((curr) => (curr.key === targetKey ? { key: targetKey, saved: false } : curr));
@@ -1493,6 +1509,23 @@ export function CustomizeSheet({
         {/* 4. GROUP CUSTOMIZE */}
         {activeKind === 'group' && selectedGroupId && primary && (
           <div className="space-y-3.5">
+            {groupBuilder &&
+              groupBuilder.category === 'vehicle' &&
+              onPreviewVehicleBuilder &&
+              onCommitVehicleBuilder && (
+                <ObjectBuilderCustomize
+                  groupId={selectedGroupId}
+                  meta={groupBuilder}
+                  isManuallyEdited={areBuilderPartsManuallyEdited(groupMembers, groupBuilder)}
+                  isLocked={isLocked}
+                  firstPartId={groupMembers[0]?.id}
+                  onPreviewSettings={onPreviewVehicleBuilder}
+                  onCommitPreview={onCommitObjectPreview}
+                  onCommitSettings={onCommitVehicleBuilder}
+                  onEditParts={(partId) => onSelectGroupPart?.(partId)}
+                />
+              )}
+
             {onPreviewGroupTransform && (
               <>
                 <LiveSliderRow
@@ -1540,10 +1573,10 @@ export function CustomizeSheet({
               </>
             )}
 
-            {/* Color & Material for colorable members */}
-            {groupMembers.some((m) => getObjectCapabilities(m).canEditColor) &&
+            {/* Color & Material for colorable members (hidden when Vehicle Builder already manages paint) */}
+            {!groupBuilder && groupMembers.some((m) => getObjectCapabilities(m).canEditColor) &&
               renderColorGrid(primary.color, isLocked, onChangeColor)}
-            {groupMembers.some((m) => getObjectCapabilities(m).canEditMaterial) &&
+            {!groupBuilder && groupMembers.some((m) => getObjectCapabilities(m).canEditMaterial) &&
               renderMaterialStrip(primary.material ?? 'matte', isLocked)}
 
             {/* Clickable Parts list */}
@@ -1591,7 +1624,12 @@ export function CustomizeSheet({
               <button
                 type="button"
                 onClick={() =>
-                  void triggerSaveToLibrary(selectedGroupId, groupMembers, activeModifiers)
+                  void triggerSaveToLibrary(
+                    selectedGroupId,
+                    groupMembers,
+                    activeModifiers,
+                    groupBuilder ?? undefined,
+                  )
                 }
                 className={`inline-flex ${btnHeight} w-full items-center justify-center gap-1.5 rounded-xl border text-xs font-semibold cursor-pointer ${
                   libJustSaved

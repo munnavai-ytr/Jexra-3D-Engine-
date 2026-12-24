@@ -1,6 +1,7 @@
 import {
   EditSubMode,
   EnvironmentPresetId,
+  GroupBuildersMap,
   GroupModifiersMap,
   MaterialOverride,
   MaterialPresetId,
@@ -19,6 +20,7 @@ import {
   TreeBarkId,
   TreeSpeciesId,
   Vec3Tuple,
+  VehicleStyleId,
   WORLD_HALF,
   WORLD_MAX_Y,
   WORLD_MIN_Y,
@@ -50,6 +52,16 @@ import {
   resolveFenceParams,
   resolveRoadParams,
 } from '@/lib/smart-builders';
+import {
+  VEHICLE_STYLE_SPECS,
+  buildVehicleGroup,
+  cloneGroupBuilderMeta,
+  cloneGroupBuilders,
+  getNextVehicleGroupId,
+  getVehicleStyleSpec,
+  isValidVehicleStyle,
+  rebuildVehicleGroupInObjects,
+} from '@/lib/object-builders';
 import {
   canEditObjectMesh,
   convertObjectToEditableMesh,
@@ -180,6 +192,8 @@ export interface AgentToolContext {
   getObjects: () => SceneObject[];
   getGroupModifiers?: () => GroupModifiersMap;
   setGroupModifiers?: (next: GroupModifiersMap) => void;
+  getGroupBuilders?: () => GroupBuildersMap;
+  setGroupBuilders?: (next: GroupBuildersMap) => void;
   getLights?: () => SceneLight[];
   setLights?: (next: SceneLight[]) => void;
   getCameras?: () => SceneCamera[];
@@ -244,6 +258,7 @@ export const CORE_TOOL_NAMES: readonly string[] = [
 
 export const TOOL_GROUPS: Record<ToolGroupName, readonly string[]> = {
   builders: [
+    'build_object',
     'build_building',
     'build_castle',
     'build_bridge',
@@ -296,7 +311,8 @@ export const TOOL_GROUPS: Record<ToolGroupName, readonly string[]> = {
 
 export const TOOL_GROUP_RULES: Record<ToolGroupName, string> = {
   builders: `Tool group "builders" rules:
-- Smart Builders FIRST: ALWAYS prefer the dedicated Smart Builder tools over assembling structures from individual primitive shapes:
+- Smart Builders & Object Builders FIRST: ALWAYS prefer the dedicated builder tools over assembling structures or vehicles from individual primitive shapes:
+  * "build_object" for VEHICLES (category: "vehicle", style: "sedan" | "sports" | "suv" | "pickup" | "bus" | "truck" | "motorcycle", plus color, length, width, height, position, rotationY in radians). Generates an editable, well-proportioned group facing +X with wheels named "Wheel ..." for drive animations. ALWAYS use build_object for cars, trucks, buses, pickups, SUVs, sports cars, and motorcycles — NEVER stack loose primitives by hand!
   * "build_building" for houses, cottages, villas, shops, apartments, and office towers (real door/window openings, floors, balconies, stairs, roof types, style presets — do NOT stack cubes!).
   * "build_castle" for castles/fortresses (curtain walls, towers, battlements, arched gate + hinged door, drawbridge, animated water moat — do NOT build from loose cylinders!).
   * "build_bridge" for bridges (arch, suspension, beam, cable-stayed, real piers, extruded arches, towers, hanging cables/chains — do NOT build from loose boxes!).
@@ -413,6 +429,24 @@ export function buildCompactSceneSummary(ctx: AgentToolContext) {
       active: c.id === activeCameraId,
     })),
     activeCameraId,
+    ...(Object.keys(ctx.getGroupBuilders?.() ?? {}).length > 0
+      ? {
+          objectBuilderGroups: Object.fromEntries(
+            Object.entries(ctx.getGroupBuilders?.() ?? {}).map(([gid, meta]) => [
+              gid,
+              {
+                category: meta.category,
+                style: meta.settings.style,
+                color: meta.settings.color,
+                length: meta.settings.length,
+                width: meta.settings.width,
+                height: meta.settings.height,
+                wheelSize: meta.settings.wheelSize,
+              },
+            ]),
+          ),
+        }
+      : {}),
     ...(anim.tracks.length > 0 || anim.cameraKeyframes.length > 0
       ? {
           animation: {
@@ -862,7 +896,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'set_material',
     description:
-      'Edit full PBR material properties on a single object or group: color (#RRGGBB), preset (matte, plastic, metal, glass, wood, brick, grass, water, road, roofTile, concrete), roughness (0..1), metalness (0..1), opacity (0.05..1), emissive (#RRGGBB glow color), emissiveIntensity (0..3), textureScale (0.2..6), textureRotation (0..360 deg), savedMaterialName (reuse a saved material from My Materials), or resetOverrides: true.',
+      'Edit full PBR material properties on a single object or group: color (#RRGGBB), preset (matte, plastic, metal, carPaint, glass, wood, brick, grass, water, road, roofTile, concrete), roughness (0..1), metalness (0..1), opacity (0.05..1), emissive (#RRGGBB glow color), emissiveIntensity (0..3), textureScale (0.2..6), textureRotation (0..360 deg), savedMaterialName (reuse a saved material from My Materials), or resetOverrides: true.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -1383,15 +1417,62 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'check_and_fix_scene',
     description:
-      'Audit the 3D scene after building and automatically fix floating objects, rocks placed in water (moving them to dry shorelines), bare/dark trees, and any legacy foliage blobs stacked over trees.',
+      'Audit the 3D scene after building and automatically fix floating objects, rocks placed in water (moving them to dry shorelines), bare/dark trees, and any legacy foliage blobs stacked over trees. Also reports parts in a group that touch no other part without moving them.',
     parameters: {
       type: 'OBJECT',
       properties: {
         autoFix: {
           type: 'BOOLEAN',
-          description: 'Defaults to true. When true, repairs detected issues immediately.',
+          description: 'Defaults to true. When true, repairs detected grounding/water/tree issues immediately (detached group parts are reported only).',
         },
       },
+    },
+  },
+  {
+    name: 'build_object',
+    description:
+      'Object Builder: build or update a multi-part vehicle (sedan, sports, suv, pickup, bus, truck, or motorcycle) as a grouped set of editable primitives resting on ground, front facing +X, with wheels named "Wheel ...". ALWAYS use this tool for vehicles instead of building cars/trucks/motorcycles from loose shapes.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        category: {
+          type: 'STRING',
+          enum: ['vehicle'],
+          description: 'Object builder category. Currently "vehicle".',
+        },
+        style: {
+          type: 'STRING',
+          enum: ['sedan', 'sports', 'suv', 'pickup', 'bus', 'truck', 'motorcycle'],
+          description: 'Vehicle style preset.',
+        },
+        color: { type: 'STRING', description: 'Primary paint hex color like #EF4444.' },
+        length: { type: 'NUMBER', description: 'Vehicle length in meters.' },
+        width: { type: 'NUMBER', description: 'Vehicle width in meters.' },
+        height: { type: 'NUMBER', description: 'Vehicle height in meters.' },
+        wheelSize: { type: 'NUMBER', description: 'Optional wheel size multiplier (around 0.75..1.45).' },
+        position: {
+          type: 'ARRAY',
+          items: { type: 'NUMBER' },
+          description: 'Bottom-center ground position [x, y, z].',
+        },
+        rotationY: {
+          type: 'NUMBER',
+          description: 'Y-axis heading in radians (0 faces +X).',
+        },
+        placeOnTerrain: {
+          type: 'BOOLEAN',
+          description: 'When true (default if terrain enabled), snaps Y to terrain height at [x, z].',
+        },
+        targetGroupId: {
+          type: 'STRING',
+          description: 'Optional existing vehicle groupId to rebuild/update in place.',
+        },
+        groupId: {
+          type: 'STRING',
+          description: 'Optional custom groupId when creating a new vehicle.',
+        },
+      },
+      required: ['category', 'style'],
     },
   },
   {
@@ -1754,7 +1835,14 @@ export function describeToolCall(name: string, args: Record<string, unknown>): s
     case 'set_parameters':
       return `Customize ${String(args.targetId ?? args.targetKind ?? 'selected')}`;
     case 'check_and_fix_scene':
-      return 'Check & fix floating objects, water rocks, and trees';
+      return 'Check scene connections, grounding & health';
+    case 'build_object': {
+      const styleLabel =
+        typeof args.style === 'string' && isValidVehicleStyle(args.style)
+          ? getVehicleStyleSpec(args.style).label
+          : String(args.category ?? 'vehicle');
+      return `Build ${styleLabel}`;
+    }
     case 'build_building':
       return `Build ${String(args.style ?? 'building')}`;
     case 'build_castle':
@@ -1826,6 +1914,7 @@ export async function executeAgentTool(
             objectCount: objects.length,
             objects: serializeForAi(objects),
             groupModifiers: ctx.getGroupModifiers?.() ?? {},
+            groupBuilders: ctx.getGroupBuilders?.() ?? {},
             groups: Array.from(new Set(objects.map((o) => o.groupId).filter(Boolean))),
             uploadedAssets: assets.map((a) => ({
               assetId: a.id,
@@ -2327,6 +2416,15 @@ export async function executeAgentTool(
 
         const delSet = new Set(toDelete);
         const nextObjects = current.filter((o) => !delSet.has(o.id));
+        const aliveGroups = new Set(nextObjects.map((o) => o.groupId).filter(Boolean));
+        const currentBuilders = ctx.getGroupBuilders?.();
+        if (currentBuilders && ctx.setGroupBuilders) {
+          const prunedBuilders: GroupBuildersMap = {};
+          for (const [gid, meta] of Object.entries(currentBuilders)) {
+            if (aliveGroups.has(gid)) prunedBuilders[gid] = meta;
+          }
+          ctx.setGroupBuilders(prunedBuilders);
+        }
         const nextAnim = pruneAnimationForObjects(ctx.getAnimation(), nextObjects);
         ctx.applyObjectsAndAnimation(nextObjects, nextAnim);
         return {
@@ -2368,12 +2466,31 @@ export async function executeAgentTool(
             };
           }
           const newGroupId = createId(targetId.slice(0, 14));
+          const idRemap = new Map<string, string>();
           const copies = members.map((src) => {
             const copy = duplicateSceneObject(src, newGroupId, offX);
             copy.position = roundVec3([copy.position[0], copy.position[1], src.position[2] + offZ]);
+            idRemap.set(src.id, copy.id);
             ctx.createdObjectIdsInTask.add(copy.id);
             return copy;
           });
+          const existingBuilders = ctx.getGroupBuilders?.();
+          if (existingBuilders?.[targetId] && ctx.setGroupBuilders) {
+            const clonedMeta = cloneGroupBuilderMeta(existingBuilders[targetId]);
+            clonedMeta.position = roundVec3([
+              clonedMeta.position[0] + offX,
+              clonedMeta.position[1],
+              clonedMeta.position[2] + offZ,
+            ], 3);
+            clonedMeta.parts = clonedMeta.parts.map((p) => ({
+              ...p,
+              id: idRemap.get(p.id) ?? p.id,
+            }));
+            ctx.setGroupBuilders({
+              ...cloneGroupBuilders(existingBuilders),
+              [newGroupId]: clonedMeta,
+            });
+          }
           ctx.applyObjectsAndAnimation([...cloneSceneObjects(current), ...copies]);
           return {
             ok: true,
@@ -4361,10 +4478,20 @@ export async function executeAgentTool(
           ctx.applyObjectsAndAnimation(result.objects);
         }
 
+        const detachedCount = result.report.detachedGroupPartsCount;
+        const summaryParts: string[] = [];
+        if (totalFixed > 0) {
+          summaryParts.push(`fixed ${totalFixed} issue${totalFixed === 1 ? '' : 's'}`);
+        }
+        if (detachedCount > 0) {
+          summaryParts.push(
+            `${detachedCount} detached group part${detachedCount === 1 ? '' : 's'} need attention`,
+          );
+        }
         const summaryLabel =
-          totalFixed > 0
-            ? `Scene check: fixed ${totalFixed} issue${totalFixed === 1 ? '' : 's'}`
-            : 'Scene check: all objects grounded & healthy';
+          summaryParts.length > 0
+            ? `Scene check: ${summaryParts.join(', ')}`
+            : 'Scene check: all objects grounded & connected';
 
         return {
           ok: true,
@@ -4373,6 +4500,187 @@ export async function executeAgentTool(
           mutated: autoFix && totalFixed > 0,
           response: {
             ...result.report,
+          },
+        };
+      }
+
+      case 'build_object': {
+        const category = typeof args.category === 'string' ? args.category.trim().toLowerCase() : 'vehicle';
+        if (category !== 'vehicle') {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: {
+              error: `Unsupported category "${String(args.category)}". Supported categories: vehicle.`,
+            },
+          };
+        }
+
+        const current = ctx.getObjects();
+        const existingBuilders = cloneGroupBuilders(ctx.getGroupBuilders?.());
+        const targetGroupId = sanitizeGroupId(args.targetGroupId);
+        const existingMeta = targetGroupId ? existingBuilders[targetGroupId] : undefined;
+
+        const requestedStyle = isValidVehicleStyle(args.style)
+          ? (args.style as VehicleStyleId)
+          : existingMeta?.settings.style ?? 'sedan';
+
+        const colorArg = typeof args.color === 'string' ? normalizeColor(args.color) : undefined;
+        const settingsPatch = {
+          style: requestedStyle,
+          ...(colorArg ? { color: colorArg } : {}),
+          ...(typeof args.length === 'number' && Number.isFinite(args.length)
+            ? { length: args.length }
+            : {}),
+          ...(typeof args.width === 'number' && Number.isFinite(args.width)
+            ? { width: args.width }
+            : {}),
+          ...(typeof args.height === 'number' && Number.isFinite(args.height)
+            ? { height: args.height }
+            : {}),
+          ...(typeof args.wheelSize === 'number' && Number.isFinite(args.wheelSize)
+            ? { wheelSize: args.wheelSize }
+            : {}),
+        };
+
+        const terrainState = ctx.getTerrain?.();
+        const sampleGroundY = (x: number, z: number): number => {
+          if (args.placeOnTerrain !== false && terrainState?.enabled) {
+            return roundNum(sampleTerrainHeightAt(terrainState, x, z, current), 3);
+          }
+          return 0;
+        };
+
+        if (targetGroupId && existingMeta) {
+          let overridePosition: Vec3Tuple | undefined;
+          if (isFiniteVec3(args.position)) {
+            const p = roundVec3(args.position, 3);
+            const gy = args.placeOnTerrain === true && terrainState?.enabled
+              ? sampleGroundY(p[0], p[2])
+              : p[1];
+            overridePosition = [p[0], gy, p[2]];
+          }
+          const overrideRotationY =
+            typeof args.rotationY === 'number' && Number.isFinite(args.rotationY)
+              ? roundNum(args.rotationY, 4)
+              : undefined;
+
+          const rebuilt = rebuildVehicleGroupInObjects({
+            allObjects: current,
+            groupId: targetGroupId,
+            meta: existingMeta,
+            nextSettings: settingsPatch,
+            overridePosition,
+            overrideRotationY,
+          });
+          const rebuiltIds = rebuilt.objects
+            .filter((o) => o.groupId === targetGroupId)
+            .map((o) => o.id);
+          for (const id of rebuiltIds) ctx.createdObjectIdsInTask.add(id);
+
+          ctx.setGroupBuilders?.({
+            ...existingBuilders,
+            [targetGroupId]: rebuilt.meta,
+          });
+          ctx.applyObjectsAndAnimation(rebuilt.objects);
+          ctx.setSelectedId(rebuilt.primaryId);
+
+          return {
+            ok: true,
+            toolName: name,
+            label,
+            mutated: true,
+            response: {
+              groupId: targetGroupId,
+              category: 'vehicle',
+              style: rebuilt.meta.settings.style,
+              settings: rebuilt.meta.settings,
+              position: rebuilt.meta.position,
+              rotationY: rebuilt.meta.rotationY,
+              partCount: rebuiltIds.length,
+              primaryId: rebuilt.primaryId,
+              addedIds: rebuiltIds,
+            },
+          };
+        }
+
+        const customGid = sanitizeGroupId(args.groupId);
+        const existingGroupSet = new Set(current.map((o) => o.groupId).filter(Boolean));
+        const groupId =
+          customGid && !existingGroupSet.has(customGid) && !existingBuilders[customGid]
+            ? customGid
+            : getNextVehicleGroupId(requestedStyle, current, existingBuilders);
+
+        let pos: Vec3Tuple;
+        if (isFiniteVec3(args.position)) {
+          const valid = validatePos(args.position, 'cube');
+          if (typeof valid === 'string') {
+            return { ok: false, toolName: name, label, response: { error: valid } };
+          }
+          const finalY =
+            args.placeOnTerrain !== false && terrainState?.enabled
+              ? sampleGroundY(valid[0], valid[2])
+              : valid[1];
+          pos = [valid[0], finalY, valid[2]];
+        } else {
+          const spawn = findNextSpawnPosition('cube', current);
+          const finalY = terrainState?.enabled ? sampleGroundY(spawn[0], spawn[2]) : 0;
+          pos = [spawn[0], finalY, spawn[2]];
+        }
+
+        const rotY =
+          typeof args.rotationY === 'number' && Number.isFinite(args.rotationY)
+            ? roundNum(args.rotationY, 4)
+            : 0;
+
+        const usedIdSet = new Set(current.map((o) => o.id));
+        const built = buildVehicleGroup({
+          groupId,
+          settings: settingsPatch,
+          position: pos,
+          rotationY: rotY,
+          usedIdSet,
+        });
+
+        for (const obj of built.objects) {
+          ctx.createdObjectIdsInTask.add(obj.id);
+        }
+
+        const nextList = [...cloneSceneObjects(current), ...built.objects];
+        const primaryObj =
+          built.objects.find(
+            (o) =>
+              o.name === 'Body' ||
+              o.name === 'Truck Cab' ||
+              o.name === 'Bus Body' ||
+              o.name === 'Engine & Frame',
+          ) ?? built.objects[0];
+
+        ctx.setGroupBuilders?.({
+          ...existingBuilders,
+          [groupId]: built.meta,
+        });
+        ctx.applyObjectsAndAnimation(nextList);
+        if (primaryObj) {
+          ctx.setSelectedId(primaryObj.id);
+        }
+
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: {
+            groupId,
+            category: 'vehicle',
+            style: built.meta.settings.style,
+            settings: built.meta.settings,
+            position: built.meta.position,
+            rotationY: built.meta.rotationY,
+            partCount: built.objects.length,
+            primaryId: primaryObj?.id ?? null,
+            addedIds: built.objects.map((o) => o.id),
           },
         };
       }

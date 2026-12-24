@@ -108,6 +108,7 @@ const VALID_MATERIAL_PRESETS: readonly MaterialPresetId[] = [
   'matte',
   'plastic',
   'metal',
+  'carPaint',
   'glass',
   'wood',
   'brick',
