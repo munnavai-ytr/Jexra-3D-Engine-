@@ -91,6 +91,21 @@ function getObjectBottomAndTop(item: SceneObject): { bottomY: number; topY: numb
       halfD: Math.max(0.15, (item.textDepth ?? 0.2) * sz),
     };
   }
+  if (item.type === 'building') {
+    const bw = Math.max(3, item.buildingParams?.width ?? 10) * sx;
+    const bd = Math.max(3, item.buildingParams?.depth ?? 8) * sz;
+    const h = (item.buildingParams?.floors ?? 2) * (item.buildingParams?.floorHeight ?? 3.1) * sy;
+    return { bottomY: py, topY: py + h, halfW: bw * 0.5, halfD: bd * 0.5 };
+  }
+  if (item.type === 'castle') {
+    const cw = Math.max(12, item.castleParams?.width ?? 24) * sx;
+    const cd = Math.max(12, item.castleParams?.depth ?? 22) * sz;
+    return { bottomY: py, topY: py + (item.castleParams?.towerHeight ?? 12) * sy, halfW: cw * 0.5, halfD: cd * 0.5 };
+  }
+  if (item.type === 'bridge' || item.type === 'road' || item.type === 'fence') {
+    // Bridges span valleys/water and roads/fences conform to terrain per-sample
+    return { bottomY: py, topY: py + 4 * sy, halfW: 2, halfD: 2 };
+  }
   if (item.type === 'plane' || item.type === 'ground' || item.type === 'water') {
     return {
       bottomY: py - 0.02,

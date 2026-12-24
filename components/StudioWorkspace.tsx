@@ -27,6 +27,7 @@ import {
   MaterialPresetId,
   ModifierItem,
   MyLibraryItem,
+  PathDrawState,
   PrimitiveShapeType,
   SavedMaterial,
   SceneCamera,
@@ -97,8 +98,18 @@ import {
   findNextSpawnPosition,
   getObjectDisplayName,
   isPrimitiveType,
+  roundNum,
   roundVec3,
 } from '@/lib/scene-helpers';
+import {
+  DEFAULT_BRIDGE_PARAMS,
+  DEFAULT_CASTLE_PARAMS,
+  DEFAULT_FENCE_PARAMS,
+  DEFAULT_ROAD_PARAMS,
+  getBuildingPreset,
+  resolveFenceParams,
+  resolveRoadParams,
+} from '@/lib/smart-builders';
 import {
   cloneMaterialOverride,
   deleteSavedMaterial,
@@ -225,6 +236,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const [terrainBrush, setTerrainBrush] = useState<TerrainBrushState>(() => ({
     ...DEFAULT_TERRAIN_BRUSH,
   }));
+  const [pathDraw, setPathDraw] = useState<PathDrawState | null>(null);
   const [sceneTab, setSceneTab] = useState<SceneSheetTab>('objects');
   const moveInputRef = useRef<MoveJoystickInput>({ x: 0, y: 0, upDown: 0 });
 
@@ -759,6 +771,169 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     },
     [commitObjects, isDesktopLayout, sampleSurfaceY],
   );
+
+  const handleAddSmartBuilder = useCallback(
+    (type: 'building' | 'castle' | 'bridge') => {
+      const list = objectsRef.current;
+      const surfaceY = sampleSurfaceY(0, 0);
+      const id = createId(type);
+      const base: SceneObject = {
+        id,
+        type,
+        position: [0, roundNum(surfaceY, 2), 0],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+        color: '#ECEFF4',
+        autoGrounded: true,
+      };
+      if (type === 'building') {
+        const bp = getBuildingPreset('modernHouse');
+        base.name = 'Modern House';
+        base.color = bp.wallColor;
+        base.material = bp.wallMaterial;
+        base.buildingParams = { ...bp };
+      } else if (type === 'castle') {
+        base.name = 'Castle';
+        base.color = DEFAULT_CASTLE_PARAMS.stoneColor;
+        base.castleParams = { ...DEFAULT_CASTLE_PARAMS };
+      } else {
+        base.name = 'Suspension Bridge';
+        base.color = DEFAULT_BRIDGE_PARAMS.stoneColor;
+        base.bridgeParams = { ...DEFAULT_BRIDGE_PARAMS };
+      }
+      commitObjects([...list, base]);
+      setEditPartMode(false);
+      setSelectedLightId(null);
+      setSelectedCameraId(null);
+      setTerrainSelected(false);
+      setSelectedId(base.id);
+      setTransformMode('translate');
+      if (isDesktopLayout) {
+        setActiveSheet(null);
+        setDesktopRightTab('properties');
+      } else {
+        setActiveSheet('edit');
+      }
+    },
+    [commitObjects, isDesktopLayout, sampleSurfaceY],
+  );
+
+  const handleStartDrawPath = useCallback(
+    (kind: 'road' | 'fence', targetObjectId: string | null = null) => {
+      setPathDraw({
+        active: true,
+        kind,
+        points: [],
+        targetObjectId,
+      });
+      setTerrainBrush((prev) => (prev.active ? { ...prev, active: false } : prev));
+      setCameraNavMode('orbit');
+      setActiveSheet(null);
+    },
+    [],
+  );
+
+  const handleStartRedrawPath = useCallback(
+    (objectId: string, kind: 'road' | 'fence') => {
+      handleStartDrawPath(kind, objectId);
+    },
+    [handleStartDrawPath],
+  );
+
+  const handleAppendPathPoint = useCallback((pt: [number, number]) => {
+    setPathDraw((prev) => {
+      if (!prev?.active) return prev;
+      if (prev.points.length >= 120) return prev;
+      return { ...prev, points: [...prev.points, pt] };
+    });
+  }, []);
+
+  const handleUndoPathPoint = useCallback(() => {
+    setPathDraw((prev) =>
+      prev?.active ? { ...prev, points: prev.points.slice(0, -1) } : prev,
+    );
+  }, []);
+
+  const handleCancelPathDraw = useCallback(() => {
+    setPathDraw(null);
+  }, []);
+
+  const handleFinishPathDraw = useCallback(() => {
+    if (!pathDraw?.active || pathDraw.points.length < 2) return;
+    const pts = pathDraw.points;
+    let sumX = 0;
+    let sumZ = 0;
+    for (const [x, z] of pts) {
+      sumX += x;
+      sumZ += z;
+    }
+    const cx = roundNum(sumX / pts.length, 2);
+    const cz = roundNum(sumZ / pts.length, 2);
+    const localPts: [number, number][] = pts.map(([wx, wz]) => [
+      roundNum(wx - cx, 2),
+      roundNum(wz - cz, 2),
+    ]);
+    const list = objectsRef.current;
+
+    let selectedTargetId: string;
+    if (pathDraw.targetObjectId) {
+      selectedTargetId = pathDraw.targetObjectId;
+      const next = list.map((obj) => {
+        if (obj.id !== pathDraw.targetObjectId) return obj;
+        if (pathDraw.kind === 'road') {
+          const rp = resolveRoadParams({ ...(obj.roadParams ?? DEFAULT_ROAD_PARAMS), points: localPts });
+          return { ...obj, position: [cx, 0, cz] as Vec3Tuple, roadParams: rp, color: rp.roadColor };
+        }
+        const fp = resolveFenceParams({ ...(obj.fenceParams ?? DEFAULT_FENCE_PARAMS), points: localPts });
+        return { ...obj, position: [cx, 0, cz] as Vec3Tuple, fenceParams: fp, color: fp.color };
+      });
+      commitObjects(next);
+    } else if (pathDraw.kind === 'road') {
+      const rp = resolveRoadParams({ ...DEFAULT_ROAD_PARAMS, points: localPts });
+      const newObj: SceneObject = {
+        id: createId('road'),
+        type: 'road',
+        name: 'Road',
+        position: [cx, 0, cz],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+        color: rp.roadColor,
+        roadParams: rp,
+        autoGrounded: true,
+      };
+      selectedTargetId = newObj.id;
+      commitObjects([...list, newObj]);
+    } else {
+      const fp = resolveFenceParams({ ...DEFAULT_FENCE_PARAMS, points: localPts });
+      const newObj: SceneObject = {
+        id: createId('fence'),
+        type: 'fence',
+        name: 'Fence',
+        position: [cx, 0, cz],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+        color: fp.color,
+        fenceParams: fp,
+        autoGrounded: true,
+      };
+      selectedTargetId = newObj.id;
+      commitObjects([...list, newObj]);
+    }
+
+    setPathDraw(null);
+    setEditPartMode(false);
+    setSelectedLightId(null);
+    setSelectedCameraId(null);
+    setTerrainSelected(false);
+    setSelectedId(selectedTargetId);
+    setTransformMode('translate');
+    if (isDesktopLayout) {
+      setActiveSheet(null);
+      setDesktopRightTab('properties');
+    } else {
+      setActiveSheet('edit');
+    }
+  }, [pathDraw, commitObjects, isDesktopLayout]);
 
   const handleCommitObjectPatch = useCallback(
     (id: string, patch: Partial<SceneObject>) => {
@@ -3575,6 +3750,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           onEditMeshChange={handleEditMeshChange}
           onTerrainPreview={handleTerrainStrokePreview}
           onTerrainCommit={handleTerrainStrokeCommit}
+          pathDraw={pathDraw}
+          onPathDrawAppendPoint={handleAppendPathPoint}
           onTransformCommit={handleTransformCommit}
         />
       </div>
@@ -3793,6 +3970,46 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           </div>
         )}
 
+        {/* Interactive Road / Fence Path Drawing Bar (solid white, touch-friendly) */}
+        {pathDraw?.active && (
+          <div
+            className={`pointer-events-auto fixed z-30 flex justify-center px-3 ${
+              isDesktopLayout
+                ? 'top-16 right-[332px] left-[80px]'
+                : 'inset-x-0 top-16'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-center gap-2 rounded-2xl border border-blue-200 bg-white px-3 py-2 shadow-lg shadow-slate-900/12">
+              <span className="text-xs font-semibold text-slate-900">
+                Drag to draw {pathDraw.kind === 'road' ? 'road' : 'fence'} ({pathDraw.points.length} pts)
+              </span>
+              <button
+                type="button"
+                disabled={pathDraw.points.length === 0}
+                onClick={handleUndoPathPoint}
+                className="min-h-[38px] rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+              >
+                Undo point
+              </button>
+              <button
+                type="button"
+                disabled={pathDraw.points.length < 2}
+                onClick={handleFinishPathDraw}
+                className="min-h-[38px] rounded-xl bg-blue-600 px-3.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-40 cursor-pointer"
+              >
+                Done
+              </button>
+              <button
+                type="button"
+                onClick={handleCancelPathDraw}
+                className="min-h-[38px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Subtle inline hint when scene is empty in Orbit mode */}
         {objects.length === 0 &&
           !terrain?.enabled &&
@@ -3882,6 +4099,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               onAddShape={handleAddShape}
               onAddTree={handleAddTree}
               onAddNature={handleAddNature}
+              onAddBuilder={handleAddSmartBuilder}
+              onStartDrawPath={(kind) => handleStartDrawPath(kind, null)}
               onPlaceLibraryItem={(item) => void handlePlaceLibraryItem(item)}
               onDeleteLibraryItem={handleDeleteLibraryItem}
               onOpenAddText={() => setTextSheetOpen(true)}
@@ -4040,6 +4259,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                     )
                   }
                   onEnterEditMode={handleEnterEditMode}
+                  onStartRedrawPath={handleStartRedrawPath}
                   onSelectGroupPart={handleSelectSinglePartFromList}
                   onPreviewGroupTransform={handlePreviewGroupTransform}
                   onSaveToMyLibrary={handleSaveToMyLibrary}
@@ -4168,6 +4388,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               onAddShape={handleAddShape}
               onAddTree={handleAddTree}
               onAddNature={handleAddNature}
+              onAddBuilder={handleAddSmartBuilder}
+              onStartDrawPath={(kind) => handleStartDrawPath(kind, null)}
               onPlaceLibraryItem={(item) => void handlePlaceLibraryItem(item)}
               onDeleteLibraryItem={handleDeleteLibraryItem}
               onOpenAddText={() => setTextSheetOpen(true)}
@@ -4236,6 +4458,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                 )
               }
               onEnterEditMode={handleEnterEditMode}
+              onStartRedrawPath={handleStartRedrawPath}
               onSelectGroupPart={handleSelectSinglePartFromList}
               onPreviewGroupTransform={handlePreviewGroupTransform}
               onSaveToMyLibrary={handleSaveToMyLibrary}

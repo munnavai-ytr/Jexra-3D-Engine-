@@ -37,6 +37,23 @@ import {
   getWaterPresetSpec,
   resolveWaterParams,
 } from '@/lib/water-shader';
+import {
+  BUILDING_PRESETS,
+  getBuildingPreset,
+  isSmartBuilderType,
+  resolveBridgeParams,
+  resolveBuildingParams,
+  resolveCastleParams,
+  resolveFenceParams,
+  resolveRoadParams,
+} from '@/lib/smart-builders';
+import {
+  BridgeBuilderParams,
+  BuildingBuilderParams,
+  CastleBuilderParams,
+  FenceBuilderParams,
+  RoadBuilderParams,
+} from '@/types/scene';
 
 export type ParameterEntityKind = 'object' | 'group' | 'terrain' | 'light' | 'camera';
 
@@ -63,6 +80,12 @@ export interface ObjectCapabilities {
   isGround: boolean;
   isWater: boolean;
   isPlane: boolean;
+  isSmartBuilder: boolean;
+  isBuilding: boolean;
+  isCastle: boolean;
+  isBridge: boolean;
+  isRoad: boolean;
+  isFence: boolean;
   canEditColor: boolean;
   canEditMaterial: boolean;
   canEditFinish: boolean;
@@ -295,6 +318,12 @@ export function getObjectCapabilities(obj: SceneObject): ObjectCapabilities {
   const isGround = obj.type === 'ground';
   const isWater = obj.type === 'water';
   const isPlane = obj.type === 'plane';
+  const isSmartBuilder = isSmartBuilderType(obj.type) && !obj.editableMesh;
+  const isBuilding = obj.type === 'building' && !obj.editableMesh;
+  const isCastle = obj.type === 'castle' && !obj.editableMesh;
+  const isBridge = obj.type === 'bridge' && !obj.editableMesh;
+  const isRoad = obj.type === 'road' && !obj.editableMesh;
+  const isFence = obj.type === 'fence' && !obj.editableMesh;
   const isBanglaText = isText && Boolean(obj.isBangla || (obj.text && hasBanglaText(obj.text)));
 
   return {
@@ -309,9 +338,15 @@ export function getObjectCapabilities(obj: SceneObject): ObjectCapabilities {
     isGround,
     isWater,
     isPlane,
-    canEditColor: !isImage && !isGlb,
-    canEditMaterial: matSupport.canPreset,
-    canEditFinish: matSupport.canOverride && !isBanglaText,
+    isSmartBuilder,
+    isBuilding,
+    isCastle,
+    isBridge,
+    isRoad,
+    isFence,
+    canEditColor: !isImage && !isGlb && !isSmartBuilder,
+    canEditMaterial: matSupport.canPreset && !isSmartBuilder,
+    canEditFinish: matSupport.canOverride && !isBanglaText && !isSmartBuilder,
     canEditModifiers: !isGround && !isWater,
     canConvertToMesh: meshSupport.editable,
     editMeshReason: meshSupport.reason,
@@ -768,6 +803,81 @@ export function readEntityParameters(params: {
     p.flowDirection = wp.flowDirection;
     p.reflection = wp.reflection;
     p.foam = wp.foam;
+  }
+  if (caps.isBuilding) {
+    const bp = resolveBuildingParams(obj.buildingParams);
+    editable.push(
+      'style',
+      'width',
+      'depth',
+      'floors',
+      'floorHeight',
+      'doorCount',
+      'windowsPerFloor',
+      'hasBalcony',
+      'hasStairs',
+      'roofType',
+      'roofHeight',
+      'wallColor',
+      'roofColor',
+      'trimColor',
+      'doorColor',
+      'wallMaterial',
+    );
+    Object.assign(p, bp);
+  } else if (caps.isCastle) {
+    const cp = resolveCastleParams(obj.castleParams);
+    editable.push(
+      'width',
+      'depth',
+      'wallHeight',
+      'wallThickness',
+      'towerHeight',
+      'towerRadius',
+      'battlementHeight',
+      'hasBattlements',
+      'hasGateTowers',
+      'hasKeep',
+      'keepHeight',
+      'hasDrawbridge',
+      'drawbridgeAngle',
+      'gateOpen',
+      'hasMoat',
+      'moatWidth',
+      'roofStyle',
+      'stoneColor',
+      'roofColor',
+      'woodColor',
+      'waterColor',
+    );
+    Object.assign(p, cp);
+  } else if (caps.isBridge) {
+    const brp = resolveBridgeParams(obj.bridgeParams);
+    editable.push(
+      'style',
+      'span',
+      'width',
+      'deckHeight',
+      'pierCount',
+      'hasArches',
+      'hasTowers',
+      'towerHeight',
+      'hasCables',
+      'cableType',
+      'deckColor',
+      'stoneColor',
+      'railColor',
+      'cableColor',
+    );
+    Object.assign(p, brp);
+  } else if (caps.isRoad) {
+    const rp = resolveRoadParams(obj.roadParams);
+    editable.push('style', 'width', 'hasCurbs', 'hasCenterLine', 'roadColor', 'curbColor', 'points');
+    Object.assign(p, rp);
+  } else if (caps.isFence) {
+    const fp = resolveFenceParams(obj.fenceParams);
+    editable.push('style', 'height', 'postSpacing', 'thickness', 'color', 'secondaryColor', 'points');
+    Object.assign(p, fp);
   }
 
   return {
@@ -1367,6 +1477,210 @@ export function applyEntityParameters(params: {
       }
       obj.waterParams = clampWaterParams(nextWaterPatch);
     }
+  }
+
+  if (caps.isBuilding) {
+    const current = resolveBuildingParams(obj.buildingParams);
+    const stylePreset =
+      typeof values.style === 'string' && BUILDING_PRESETS.some((x) => x.style === values.style)
+        ? getBuildingPreset(values.style)
+        : undefined;
+    const base: BuildingBuilderParams = stylePreset ? { ...stylePreset } : { ...current };
+    const patch: BuildingBuilderParams = { ...base };
+    const assignNum = (k: keyof BuildingBuilderParams) => {
+      if (typeof values[k] === 'number' && Number.isFinite(values[k])) {
+        (patch as Record<string, unknown>)[k] = values[k];
+        applied.push(k);
+      }
+    };
+    const assignBool = (k: keyof BuildingBuilderParams) => {
+      if (typeof values[k] === 'boolean') {
+        (patch as Record<string, unknown>)[k] = values[k];
+        applied.push(k);
+      }
+    };
+    if (stylePreset) applied.push('style');
+    assignNum('width');
+    assignNum('depth');
+    assignNum('floors');
+    assignNum('floorHeight');
+    assignNum('doorCount');
+    assignNum('windowsPerFloor');
+    assignBool('hasBalcony');
+    assignBool('hasStairs');
+    assignNum('roofHeight');
+    if (typeof values.roofType === 'string') {
+      patch.roofType = values.roofType as BuildingBuilderParams['roofType'];
+      applied.push('roofType');
+    }
+    if (typeof values.wallMaterial === 'string') {
+      patch.wallMaterial = values.wallMaterial as BuildingBuilderParams['wallMaterial'];
+      applied.push('wallMaterial');
+    }
+    for (const cKey of ['wallColor', 'roofColor', 'trimColor', 'doorColor'] as const) {
+      const hex = normalizeHex(values[cKey]);
+      if (hex) {
+        patch[cKey] = hex;
+        applied.push(cKey);
+      }
+    }
+    const resolved = resolveBuildingParams(patch);
+    obj.buildingParams = resolved;
+    obj.color = resolved.wallColor;
+    obj.material = resolved.wallMaterial;
+  } else if (caps.isCastle) {
+    const patch: CastleBuilderParams = { ...resolveCastleParams(obj.castleParams) };
+    for (const k of [
+      'width',
+      'depth',
+      'wallHeight',
+      'wallThickness',
+      'towerHeight',
+      'towerRadius',
+      'battlementHeight',
+      'keepHeight',
+      'drawbridgeAngle',
+      'gateOpen',
+      'moatWidth',
+    ] as const) {
+      if (typeof values[k] === 'number' && Number.isFinite(values[k])) {
+        patch[k] = values[k];
+        applied.push(k);
+      }
+    }
+    for (const k of ['hasBattlements', 'hasGateTowers', 'hasKeep', 'hasDrawbridge', 'hasMoat'] as const) {
+      if (typeof values[k] === 'boolean') {
+        patch[k] = values[k];
+        applied.push(k);
+      }
+    }
+    if (values.roofStyle === 'cone' || values.roofStyle === 'flat') {
+      patch.roofStyle = values.roofStyle;
+      applied.push('roofStyle');
+    }
+    for (const cKey of ['stoneColor', 'roofColor', 'woodColor', 'waterColor'] as const) {
+      const hex = normalizeHex(values[cKey]);
+      if (hex) {
+        patch[cKey] = hex;
+        applied.push(cKey);
+      }
+    }
+    const resolved = resolveCastleParams(patch);
+    obj.castleParams = resolved;
+    obj.color = resolved.stoneColor;
+  } else if (caps.isBridge) {
+    const patch: BridgeBuilderParams = { ...resolveBridgeParams(obj.bridgeParams) };
+    if (
+      values.style === 'arch' ||
+      values.style === 'suspension' ||
+      values.style === 'beam' ||
+      values.style === 'cableStayed'
+    ) {
+      patch.style = values.style;
+      if (values.hasArches === undefined) patch.hasArches = values.style === 'arch';
+      if (values.hasTowers === undefined) {
+        patch.hasTowers = values.style === 'suspension' || values.style === 'cableStayed';
+      }
+      if (values.hasCables === undefined) {
+        patch.hasCables = values.style === 'suspension' || values.style === 'cableStayed';
+      }
+      applied.push('style');
+    }
+    for (const k of ['span', 'width', 'deckHeight', 'pierCount', 'towerHeight'] as const) {
+      if (typeof values[k] === 'number' && Number.isFinite(values[k])) {
+        patch[k] = values[k];
+        applied.push(k);
+      }
+    }
+    for (const k of ['hasArches', 'hasTowers', 'hasCables'] as const) {
+      if (typeof values[k] === 'boolean') {
+        patch[k] = values[k];
+        applied.push(k);
+      }
+    }
+    if (values.cableType === 'cable' || values.cableType === 'chain') {
+      patch.cableType = values.cableType;
+      applied.push('cableType');
+    }
+    for (const cKey of ['deckColor', 'stoneColor', 'railColor', 'cableColor'] as const) {
+      const hex = normalizeHex(values[cKey]);
+      if (hex) {
+        patch[cKey] = hex;
+        applied.push(cKey);
+      }
+    }
+    const resolved = resolveBridgeParams(patch);
+    obj.bridgeParams = resolved;
+    obj.color = resolved.stoneColor;
+  } else if (caps.isRoad) {
+    const patch: RoadBuilderParams = { ...resolveRoadParams(obj.roadParams) };
+    if (
+      values.style === 'asphalt' ||
+      values.style === 'cobblestone' ||
+      values.style === 'dirt' ||
+      values.style === 'paved'
+    ) {
+      patch.style = values.style;
+      applied.push('style');
+    }
+    if (typeof values.width === 'number' && Number.isFinite(values.width)) {
+      patch.width = values.width;
+      applied.push('width');
+    }
+    if (typeof values.hasCurbs === 'boolean') {
+      patch.hasCurbs = values.hasCurbs;
+      applied.push('hasCurbs');
+    }
+    if (typeof values.hasCenterLine === 'boolean') {
+      patch.hasCenterLine = values.hasCenterLine;
+      applied.push('hasCenterLine');
+    }
+    for (const cKey of ['roadColor', 'curbColor'] as const) {
+      const hex = normalizeHex(values[cKey]);
+      if (hex) {
+        patch[cKey] = hex;
+        applied.push(cKey);
+      }
+    }
+    if (Array.isArray(values.points)) {
+      patch.points = values.points as [number, number][];
+      applied.push('points');
+    }
+    const resolved = resolveRoadParams(patch);
+    obj.roadParams = resolved;
+    obj.color = resolved.roadColor;
+  } else if (caps.isFence) {
+    const patch: FenceBuilderParams = { ...resolveFenceParams(obj.fenceParams) };
+    if (
+      values.style === 'woodPicket' ||
+      values.style === 'ranchRail' ||
+      values.style === 'iron' ||
+      values.style === 'stoneWall' ||
+      values.style === 'chainLink'
+    ) {
+      patch.style = values.style;
+      applied.push('style');
+    }
+    for (const k of ['height', 'postSpacing', 'thickness'] as const) {
+      if (typeof values[k] === 'number' && Number.isFinite(values[k])) {
+        patch[k] = values[k];
+        applied.push(k);
+      }
+    }
+    for (const cKey of ['color', 'secondaryColor'] as const) {
+      const hex = normalizeHex(values[cKey]);
+      if (hex) {
+        patch[cKey] = hex;
+        applied.push(cKey);
+      }
+    }
+    if (Array.isArray(values.points)) {
+      patch.points = values.points as [number, number][];
+      applied.push('points');
+    }
+    const resolved = resolveFenceParams(patch);
+    obj.fenceParams = resolved;
+    obj.color = resolved.color;
   }
 
   const nextObjects = cloneSceneObjects(objects);

@@ -4,13 +4,18 @@ import { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Bookmark,
+  Building2,
+  Castle,
+  Fence,
   FileBox,
   Flower2,
   Folder,
   Image as ImageIcon,
   Mountain,
+  Route,
   Search,
   Shapes,
+  Spline,
   Trash2,
   Trees,
   Type,
@@ -26,7 +31,7 @@ import { PRIMITIVE_SHAPE_TYPES, SHAPE_LABELS } from '@/lib/scene-helpers';
 import { NATURE_KIND_LIST, TREE_SPECIES_LIST } from '@/lib/nature-assets';
 import { ShapeIcon } from '@/components/ShapeIcon';
 
-export type AddCategory = 'shapes' | 'nature' | 'media' | 'library';
+export type AddCategory = 'builders' | 'shapes' | 'nature' | 'media' | 'library';
 
 interface AddSheetProps {
   open: boolean;
@@ -36,6 +41,8 @@ interface AddSheetProps {
   onAddShape: (type: PrimitiveShapeType) => void;
   onAddTree: (species: TreeSpeciesId) => void;
   onAddNature: (kind: NatureClusterKind) => void;
+  onAddBuilder?: (type: 'building' | 'castle' | 'bridge') => void;
+  onStartDrawPath?: (kind: 'road' | 'fence') => void;
   onPlaceLibraryItem?: (item: MyLibraryItem) => void;
   onDeleteLibraryItem?: (id: string) => void;
   onOpenAddText: () => void;
@@ -46,10 +53,11 @@ interface AddSheetProps {
 }
 
 const CATEGORY_TABS: readonly { id: AddCategory; label: string }[] = [
+  { id: 'builders', label: 'Builders' },
   { id: 'shapes', label: 'Shapes' },
   { id: 'nature', label: 'Nature' },
   { id: 'media', label: 'Media' },
-  { id: 'library', label: 'My Library' },
+  { id: 'library', label: 'Library' },
 ];
 
 // Exclude legacy 'foliage' blob shape — real ez-tree models live under Nature.
@@ -68,6 +76,8 @@ export function AddSheet({
   onAddShape,
   onAddTree,
   onAddNature,
+  onAddBuilder,
+  onStartDrawPath,
   onPlaceLibraryItem,
   onDeleteLibraryItem,
   onOpenAddText,
@@ -77,7 +87,7 @@ export function AddSheet({
   onOpenTerrain,
 }: AddSheetProps) {
   const isDesktop = variant === 'desktop';
-  const [category, setCategory] = useState<AddCategory>('shapes');
+  const [category, setCategory] = useState<AddCategory>('builders');
   const [query, setQuery] = useState('');
 
   const q = query.trim().toLowerCase();
@@ -169,9 +179,76 @@ export function AddSheet({
     [myLibraryItems, q],
   );
 
+  const builderItems = useMemo(
+    () =>
+      [
+        {
+          id: 'building',
+          label: 'Building',
+          hint: 'House, villa, shop, tower',
+          keywords: 'house home cottage villa shop office tower roof balcony stairs door window',
+          icon: Building2,
+          onSelect: () => {
+            onAddBuilder?.('building');
+            onClose();
+          },
+        },
+        {
+          id: 'castle',
+          label: 'Castle',
+          hint: 'Walls, towers, gate, moat',
+          keywords: 'fortress fort tower battlement drawbridge moat gate keep medieval',
+          icon: Castle,
+          onSelect: () => {
+            onAddBuilder?.('castle');
+            onClose();
+          },
+        },
+        {
+          id: 'bridge',
+          label: 'Bridge',
+          hint: 'Arch, suspension, cables',
+          keywords: 'arch suspension beam cable chain river crossing tower pier',
+          icon: Spline,
+          onSelect: () => {
+            onAddBuilder?.('bridge');
+            onClose();
+          },
+        },
+        {
+          id: 'road',
+          label: 'Draw Road',
+          hint: 'Drag path across terrain',
+          keywords: 'street path highway lane asphalt cobblestone dirt trail curb',
+          icon: Route,
+          onSelect: () => {
+            onClose();
+            onStartDrawPath?.('road');
+          },
+        },
+        {
+          id: 'fence',
+          label: 'Draw Fence',
+          hint: 'Drag fence or wall path',
+          keywords: 'picket rail iron stone wall chain link boundary yard',
+          icon: Fence,
+          onSelect: () => {
+            onClose();
+            onStartDrawPath?.('fence');
+          },
+        },
+      ].filter((item) =>
+        q ? `${item.label} ${item.hint} ${item.keywords} ${item.id}`.toLowerCase().includes(q) : true,
+      ),
+    [q, onAddBuilder, onStartDrawPath, onClose],
+  );
+
   const showTerrainCard = Boolean(
     onOpenTerrain &&
       (!q || 'terrain mountain hills valley island world open world landscape'.includes(q) || 'terrain mountain hills valley island open-world landscape'.split(' ').some((w) => w.includes(q))),
+  );
+  const showBuilders = Boolean(
+    (onAddBuilder || onStartDrawPath) && (q ? builderItems.length > 0 : category === 'builders'),
   );
   const showShapes = q ? shapeItems.length > 0 : category === 'shapes';
   const showNature = q
@@ -179,7 +256,7 @@ export function AddSheet({
     : category === 'nature';
   const showMedia = q ? mediaItems.length > 0 : category === 'media';
   const showLibrary = q ? libraryItems.length > 0 : category === 'library';
-  const noMatches = q && !showShapes && !showNature && !showMedia && !showLibrary;
+  const noMatches = q && !showBuilders && !showShapes && !showNature && !showMedia && !showLibrary;
 
   return (
     <AnimatePresence>
@@ -235,7 +312,7 @@ export function AddSheet({
             </div>
 
             {!q && (
-              <div className="grid grid-cols-4 gap-1 rounded-xl bg-slate-100 p-1">
+              <div className="grid grid-cols-5 gap-1 rounded-xl bg-slate-100 p-1">
                 {CATEGORY_TABS.map((tab) => {
                   const active = category === tab.id;
                   return (
@@ -243,7 +320,7 @@ export function AddSheet({
                       key={tab.id}
                       type="button"
                       onClick={() => setCategory(tab.id)}
-                      className={`h-11 rounded-lg px-1 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                      className={`h-11 rounded-lg px-0.5 text-[10px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                         active
                           ? 'bg-white text-blue-600 shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
@@ -263,6 +340,39 @@ export function AddSheet({
               <p className="py-8 text-center text-sm text-slate-500">
                 No matches for “{query.trim()}”.
               </p>
+            )}
+
+            {showBuilders && (
+              <div className={q && (showShapes || showNature || showMedia) ? 'mb-4' : ''}>
+                {q && (
+                  <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                    Smart Builders
+                  </p>
+                )}
+                <div className="grid grid-cols-2 gap-2">
+                  {builderItems.map((item) => {
+                    const Icon = item.icon;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={item.onSelect}
+                        className={`flex min-h-[68px] flex-col items-start justify-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-left transition-colors hover:border-blue-300 hover:bg-blue-50 active:scale-[0.98] cursor-pointer ${
+                          item.id === 'building' ? 'col-span-2' : ''
+                        }`}
+                      >
+                        <div className="flex items-center gap-2">
+                          <Icon className="h-4 w-4 text-blue-600" />
+                          <span className="text-sm font-semibold text-slate-900">
+                            {item.label}
+                          </span>
+                        </div>
+                        <span className="text-[11px] text-slate-500">{item.hint}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             )}
 
             {showShapes && (

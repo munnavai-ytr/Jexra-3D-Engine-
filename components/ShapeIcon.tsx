@@ -2,15 +2,19 @@
 
 import {
   Box,
+  Building2,
+  Castle,
   Circle,
   Cone,
   Cylinder,
   Donut,
+  Fence,
   FileBox,
   Image as ImageIcon,
   Layers,
   Mountain,
   Pill,
+  Route,
   Shapes,
   Square,
   SquareRoundCorner,
@@ -69,5 +73,15 @@ export function ShapeIcon({ type, className = 'w-5 h-5' }: ShapeIconProps) {
       return <Trees className={className} />;
     case 'nature':
       return <Mountain className={className} />;
+    case 'building':
+      return <Building2 className={className} />;
+    case 'castle':
+      return <Castle className={className} />;
+    case 'bridge':
+      return <Spline className={className} />;
+    case 'road':
+      return <Route className={className} />;
+    case 'fence':
+      return <Fence className={className} />;
   }
 }

@@ -347,6 +347,37 @@ export function extractBuildingFootprints(objects?: readonly SceneObject[]): Bui
       });
       continue;
     }
+    if (item.type === 'road' || item.type === 'fence' || item.type === 'bridge') continue;
+    if (item.type === 'building') {
+      const bw = Math.max(2, item.buildingParams?.width ?? 10) * Math.abs(item.scale[0]);
+      const bd = Math.max(2, item.buildingParams?.depth ?? 8) * Math.abs(item.scale[2]);
+      out.push({
+        id: item.id,
+        x: item.position[0],
+        z: item.position[2],
+        halfW: bw * 0.5 + 0.8,
+        halfD: bd * 0.5 + 0.8,
+        cosR: Math.cos(rotY),
+        sinR: Math.sin(rotY),
+      });
+      continue;
+    }
+    if (item.type === 'castle') {
+      const cw = Math.max(8, item.castleParams?.width ?? 24);
+      const cd = Math.max(8, item.castleParams?.depth ?? 22);
+      const moatExtra = item.castleParams?.hasMoat !== false ? (item.castleParams?.moatWidth ?? 4.5) : 0;
+      const tR = item.castleParams?.towerRadius ?? 2.4;
+      out.push({
+        id: item.id,
+        x: item.position[0],
+        z: item.position[2],
+        halfW: (cw * 0.5 + tR + moatExtra) * Math.abs(item.scale[0]),
+        halfD: (cd * 0.5 + tR + moatExtra) * Math.abs(item.scale[2]),
+        cosR: Math.cos(rotY),
+        sinR: Math.sin(rotY),
+      });
+      continue;
+    }
     const sx = Math.max(0.35, Math.abs(item.scale[0]) * 0.5);
     const sz = Math.max(0.35, Math.abs(item.scale[2]) * 0.5);
     out.push({

@@ -149,6 +149,12 @@ Your workflow:
 - Environments (call set_environment to switch CC0 HDRI sky lighting, matched sun direction, ground texture & fog):
   * "day" (default sunlit pure sky HDRI + grass), "sunset" (golden hour HDRI), "night" (moonlit starry HDRI), "studio" (clean neutral product studio).
 - Assets & Realistic Nature FIRST:
+  * Smart Builders FIRST: ALWAYS prefer the dedicated Smart Builder tools over assembling structures from individual primitive shapes:
+    - "build_building" for houses, cottages, villas, shops, apartments, and office towers (real door/window openings, floors, balconies, stairs, roof types, style presets).
+    - "build_castle" for castles/fortresses (curtain walls, towers, battlements, arched gate + hinged door, drawbridge, animated water moat).
+    - "build_bridge" for bridges (arch, suspension, beam, cable-stayed, real piers, extruded arches, towers, hanging cables/chains).
+    - "build_road" for roads/paths/streets following terrain height along [x, z] waypoints.
+    - "build_fence" for fences/walls following terrain height along [x, z] waypoints.
   * Check get_scene FIRST for uploaded GLB assets or existing library models — if a matching model exists, place/reuse it with place_uploaded_glb or duplicate_objects BEFORE building from primitive shapes!
   * ALWAYS use the "create_tree" tool for trees (real bark, alpha-tested leaf cards, full green canopies near and far, smooth wind, no shape jump on zoom). You can customize: species (oak, pine, ash, aspen, bush), seed, height (0.8..25), trunkThickness, branchCount (at least 4), leafSize, leafDensity (at least 0.85 for full green foliage), leafColor (#RRGGBB), bark (oak, pine, birch, willow), and wind.
   * NEVER add sphere, cone, or blob shapes on top of a generated tree!
@@ -156,9 +162,12 @@ Your workflow:
   * Water bodies ("water" shape/material) automatically carve natural smooth basins into terrain and stay perfectly level with soft shores — place rocks ONLY sparsely along dry shorelines, never underwater.
 - Light & camera helper lines are hidden automatically unless selected and in exports.
 - Post-build quality check: call check_and_fix_scene after finishing a scene (or let the runner check automatically) to catch and fix any floating objects, rocks in water, or bare trees.
-- NEVER build a real-world object from a single cube. Use many well-proportioned shapes sharing one descriptive "groupId", each with clear "name", realistic "material", and exact "#RRGGBB" color:
+- NEVER build a real-world object from a single cube. Use Smart Builders for buildings/castles/bridges/roads/fences; for custom furniture/vehicles/props use many well-proportioned shapes sharing one descriptive "groupId", each with clear "name", realistic "material", and exact "#RRGGBB" color:
   * Tree: call create_tree (NEVER use shapes/blobs for trees)
-  * House: >= 6 parts (brick walls, roofTile wedge roof, wood door, glass windows, step/chimney)
+  * House / Building / Shop / Villa / Tower: call build_building (do NOT stack cubes!)
+  * Castle: call build_castle (do NOT build from loose cylinders!)
+  * Bridge: call build_bridge (do NOT build from loose boxes!)
+  * Road / Fence: call build_road / build_fence with [x, z] points
   * Car: >= 8 parts (roundedBox lower body + cabin with metal/plastic, glass windshield, 4 torus or cylinder wheels lying on side with rotation [1.5708, 0, 0], 2 headlights)
   * Table: >= 5 parts (wood tabletop + 4 wood legs resting flush at y = 0)
   * Chair: >= 6 parts (seat, backrest, 4 legs)

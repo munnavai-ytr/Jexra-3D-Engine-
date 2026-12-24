@@ -86,6 +86,7 @@ import {
 import { ShapeIcon } from '@/components/ShapeIcon';
 import { MaterialEditorSection } from '@/components/MaterialEditorSection';
 import { ModifiersSection } from '@/components/ModifiersSection';
+import { SmartBuilderCustomize } from '@/components/SmartBuilderCustomize';
 
 export type PropertiesTab = 'transform' | 'material' | 'modifiers' | 'object';
 
@@ -137,6 +138,7 @@ export interface PropertiesSheetProps {
   onCommitObjectPatch: (id: string, patch: Partial<SceneObject>) => void;
   onOpenDepth: (obj: SceneObject) => void;
   onEnterEditMode?: (obj: SceneObject) => void;
+  onStartRedrawPath?: (objectId: string, kind: 'road' | 'fence') => void;
 
   // Extended unified Customize props
   onSelectGroupPart?: (id: string) => void;
@@ -439,6 +441,7 @@ export function CustomizeSheet({
   onCommitObjectPatch,
   onOpenDepth,
   onEnterEditMode,
+  onStartRedrawPath,
   onSelectGroupPart,
   onPreviewGroupTransform,
   onSaveToMyLibrary,
@@ -2403,6 +2406,23 @@ export function CustomizeSheet({
               </div>
             )}
 
+            {/* SMART BUILDERS SIMPLE CONTROLS */}
+            {caps.isSmartBuilder && (
+              <SmartBuilderCustomize
+                primary={primary}
+                section="simple"
+                isLocked={isLocked}
+                isEmbedded={isEmbedded}
+                btnHeight={btnHeight}
+                onPreviewPatch={onPreviewObjectPatch}
+                onCommitPreview={onCommitObjectPreview}
+                onCommitPatch={onCommitObjectPatch}
+                onStartRedrawPath={onStartRedrawPath}
+                onEnterEditMode={onEnterEditMode}
+                canConvertToMesh={caps.canConvertToMesh}
+              />
+            )}
+
             {/* Save to My Library */}
             {onSaveToMyLibrary && (
               <button
@@ -2426,6 +2446,23 @@ export function CustomizeSheet({
 
             {moreOpen && (
               <div className="space-y-4 border-t border-slate-100 pt-2">
+                {/* Smart Builder Advanced Settings */}
+                {caps.isSmartBuilder && (
+                  <SmartBuilderCustomize
+                    primary={primary}
+                    section="more"
+                    isLocked={isLocked}
+                    isEmbedded={isEmbedded}
+                    btnHeight={btnHeight}
+                    onPreviewPatch={onPreviewObjectPatch}
+                    onCommitPreview={onCommitObjectPreview}
+                    onCommitPatch={onCommitObjectPatch}
+                    onStartRedrawPath={onStartRedrawPath}
+                    onEnterEditMode={onEnterEditMode}
+                    canConvertToMesh={caps.canConvertToMesh}
+                  />
+                )}
+
                 {/* Tree Advanced Settings */}
                 {caps.isTree && (
                   <div className="space-y-3">

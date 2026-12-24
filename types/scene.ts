@@ -16,9 +16,126 @@ export type PrimitiveShapeType =
   | 'ground'
   | 'water';
 
-export type CustomObjectType = 'text' | 'svg' | 'image' | 'glb' | 'tree' | 'nature';
+export type SmartBuilderType = 'building' | 'castle' | 'bridge' | 'road' | 'fence';
+
+export type CustomObjectType =
+  | 'text'
+  | 'svg'
+  | 'image'
+  | 'glb'
+  | 'tree'
+  | 'nature'
+  | SmartBuilderType;
 
 export type SceneObjectType = PrimitiveShapeType | CustomObjectType;
+
+export type BuildingStylePresetId =
+  | 'modernHouse'
+  | 'villageCottage'
+  | 'townShop'
+  | 'villa'
+  | 'officeTower';
+
+export type BuildingRoofType = 'gable' | 'hip' | 'flat' | 'shed' | 'mansard';
+
+export interface BuildingBuilderParams {
+  style?: BuildingStylePresetId;
+  width?: number; // 3..36 m
+  depth?: number; // 3..30 m
+  floors?: number; // 1..8
+  floorHeight?: number; // 2.4..4.5 m
+  doorCount?: number; // 1..3
+  windowsPerFloor?: number; // 0..6 per facade
+  hasBalcony?: boolean;
+  hasStairs?: boolean;
+  roofType?: BuildingRoofType;
+  roofHeight?: number; // 0.6..5.0 m
+  wallColor?: string;
+  roofColor?: string;
+  trimColor?: string;
+  doorColor?: string;
+  wallMaterial?: 'concrete' | 'brick' | 'wood' | 'matte';
+}
+
+export type CastleRoofStyle = 'flat' | 'cone';
+
+export interface CastleBuilderParams {
+  width?: number; // 12..60 m
+  depth?: number; // 12..60 m
+  wallHeight?: number; // 4..16 m
+  wallThickness?: number; // 1.2..3.2 m
+  towerHeight?: number; // 6..24 m
+  towerRadius?: number; // 1.6..4.5 m
+  battlementHeight?: number; // 0.6..2.0 m
+  hasBattlements?: boolean;
+  hasGateTowers?: boolean;
+  hasKeep?: boolean;
+  keepHeight?: number; // 8..32 m
+  hasDrawbridge?: boolean;
+  drawbridgeAngle?: number; // 0 (down) .. 75 (raised) deg
+  gateOpen?: number; // 0 (closed) .. 1 (open)
+  hasMoat?: boolean;
+  moatWidth?: number; // 2.5..10 m
+  roofStyle?: CastleRoofStyle;
+  stoneColor?: string;
+  roofColor?: string;
+  woodColor?: string;
+  waterColor?: string;
+}
+
+export type BridgeStyle = 'arch' | 'suspension' | 'beam' | 'cableStayed';
+
+export type BridgeCableType = 'cable' | 'chain';
+
+export interface BridgeBuilderParams {
+  style?: BridgeStyle;
+  span?: number; // 10..120 m
+  width?: number; // 3..18 m
+  deckHeight?: number; // 2..20 m
+  pierCount?: number; // 0..6
+  hasArches?: boolean;
+  hasTowers?: boolean;
+  towerHeight?: number; // 6..34 m
+  hasCables?: boolean;
+  cableType?: BridgeCableType;
+  deckColor?: string;
+  stoneColor?: string;
+  railColor?: string;
+  cableColor?: string;
+}
+
+export type RoadStyle = 'asphalt' | 'cobblestone' | 'dirt' | 'paved';
+
+export interface RoadBuilderParams {
+  style?: RoadStyle;
+  width?: number; // 2..18 m
+  hasCurbs?: boolean;
+  hasCenterLine?: boolean;
+  roadColor?: string;
+  curbColor?: string;
+  /** Local [x, z] waypoints relative to object position. */
+  points: [number, number][];
+}
+
+export type FenceStyle = 'woodPicket' | 'ranchRail' | 'iron' | 'stoneWall' | 'chainLink';
+
+export interface FenceBuilderParams {
+  style?: FenceStyle;
+  height?: number; // 0.8..3.5 m
+  postSpacing?: number; // 1.2..6.0 m
+  thickness?: number; // 0.08..0.5 m
+  color?: string;
+  secondaryColor?: string;
+  /** Local [x, z] waypoints relative to object position. */
+  points: [number, number][];
+}
+
+export interface PathDrawState {
+  active: boolean;
+  kind: 'road' | 'fence';
+  targetObjectId: string | null;
+  points: [number, number][];
+}
 
 export type TreeSpeciesId = 'oak' | 'pine' | 'ash' | 'aspen' | 'bush';
 
@@ -239,6 +356,11 @@ export interface SceneObject {
   editableMesh?: EditableMeshData;
   shapeParams?: ShapeParams;
   waterParams?: WaterParams;
+  buildingParams?: BuildingBuilderParams;
+  castleParams?: CastleBuilderParams;
+  bridgeParams?: BridgeBuilderParams;
+  roadParams?: RoadBuilderParams;
+  fenceParams?: FenceBuilderParams;
   name?: string;
   groupId?: string;
   hidden?: boolean;

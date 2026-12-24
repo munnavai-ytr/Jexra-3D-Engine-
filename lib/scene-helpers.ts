@@ -55,6 +55,11 @@ export const SHAPE_LABELS: Record<SceneObjectType, string> = {
   glb: 'GLB Model',
   tree: 'Tree',
   nature: 'Nature',
+  building: 'Building',
+  castle: 'Castle',
+  bridge: 'Bridge',
+  road: 'Road',
+  fence: 'Fence',
 };
 
 export const BANGLA_CHAR_RE = /[\u0980-\u09FF]/;
@@ -107,7 +112,17 @@ export function defaultYForType(type: SceneObjectType): number {
   if (type === 'plane') return 0.01;
   if (type === 'ground') return 0.0;
   if (type === 'water') return 0.03;
-  if (type === 'tree' || type === 'nature') return 0;
+  if (
+    type === 'tree' ||
+    type === 'nature' ||
+    type === 'building' ||
+    type === 'castle' ||
+    type === 'bridge' ||
+    type === 'road' ||
+    type === 'fence'
+  ) {
+    return 0;
+  }
   return 0.5;
 }
 
@@ -211,6 +226,31 @@ export function cloneSceneObject(obj: SceneObject): SceneObject {
       : {}),
     ...(obj.waterParams !== undefined
       ? { waterParams: { ...obj.waterParams } }
+      : {}),
+    ...(obj.buildingParams !== undefined
+      ? { buildingParams: { ...obj.buildingParams } }
+      : {}),
+    ...(obj.castleParams !== undefined
+      ? { castleParams: { ...obj.castleParams } }
+      : {}),
+    ...(obj.bridgeParams !== undefined
+      ? { bridgeParams: { ...obj.bridgeParams } }
+      : {}),
+    ...(obj.roadParams !== undefined
+      ? {
+          roadParams: {
+            ...obj.roadParams,
+            points: obj.roadParams.points.map((pt) => [pt[0], pt[1]] as [number, number]),
+          },
+        }
+      : {}),
+    ...(obj.fenceParams !== undefined
+      ? {
+          fenceParams: {
+            ...obj.fenceParams,
+            points: obj.fenceParams.points.map((pt) => [pt[0], pt[1]] as [number, number]),
+          },
+        }
       : {}),
     ...(obj.name !== undefined ? { name: obj.name } : {}),
     ...(obj.groupId !== undefined ? { groupId: obj.groupId } : {}),
@@ -317,6 +357,11 @@ export function serializeForAi(objects: SceneObject[]) {
     ...(obj.editableMesh ? { editableMesh: summarizeEditableMesh(obj.editableMesh) } : {}),
     ...(obj.shapeParams && Object.keys(obj.shapeParams).length > 0 ? { shapeParams: obj.shapeParams } : {}),
     ...(obj.waterParams && Object.keys(obj.waterParams).length > 0 ? { waterParams: obj.waterParams } : {}),
+    ...(obj.buildingParams ? { buildingParams: obj.buildingParams } : {}),
+    ...(obj.castleParams ? { castleParams: obj.castleParams } : {}),
+    ...(obj.bridgeParams ? { bridgeParams: obj.bridgeParams } : {}),
+    ...(obj.roadParams ? { roadParams: obj.roadParams } : {}),
+    ...(obj.fenceParams ? { fenceParams: obj.fenceParams } : {}),
     ...(obj.name ? { name: obj.name } : {}),
     ...(obj.groupId ? { groupId: obj.groupId } : {}),
     ...(obj.hidden ? { hidden: true } : {}),

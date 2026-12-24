@@ -9,6 +9,10 @@ import {
 } from '@/types/scene';
 import { createProceduralGeometry } from '@/lib/procedural-shapes';
 import { isPrimitiveType, roundNum } from '@/lib/scene-helpers';
+import {
+  convertSmartBuilderToEditableMesh,
+  isSmartBuilderType,
+} from '@/lib/smart-builders';
 
 export interface EditSupportInfo {
   editable: boolean;
@@ -64,7 +68,7 @@ export function canEditObjectMesh(obj: SceneObject | null | undefined): EditSupp
       reason: 'Edit Mode works on basic shapes only. Use Object settings to adjust depth or transform.',
     };
   }
-  if (isPrimitiveType(obj.type)) {
+  if (isPrimitiveType(obj.type) || isSmartBuilderType(obj.type)) {
     return { editable: true };
   }
   return { editable: false, reason: 'This object type cannot be converted to an editable mesh.' };
@@ -362,6 +366,9 @@ export function convertObjectToEditableMesh(
 ): EditableMeshData {
   if (obj.editableMesh) {
     return cloneEditableMesh(obj.editableMesh)!;
+  }
+  if (isSmartBuilderType(obj.type)) {
+    return convertSmartBuilderToEditableMesh(obj);
   }
   const type = obj.type as PrimitiveShapeType;
   if (type === 'cube') return buildCleanCubeMesh();

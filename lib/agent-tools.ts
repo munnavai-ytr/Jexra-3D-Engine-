@@ -38,6 +38,19 @@ import {
   getWaterPresetSpec,
 } from '@/lib/water-shader';
 import {
+  BUILDING_PRESETS,
+  DEFAULT_BRIDGE_PARAMS,
+  DEFAULT_CASTLE_PARAMS,
+  DEFAULT_FENCE_PARAMS,
+  DEFAULT_ROAD_PARAMS,
+  getBuildingPreset,
+  resolveBridgeParams,
+  resolveBuildingParams,
+  resolveCastleParams,
+  resolveFenceParams,
+  resolveRoadParams,
+} from '@/lib/smart-builders';
+import {
   canEditObjectMesh,
   convertObjectToEditableMesh,
   deleteMeshSelection,
@@ -1135,6 +1148,147 @@ export const AGENT_FUNCTION_DECLARATIONS = [
     },
   },
   {
+    name: 'build_building',
+    description:
+      'Smart Builder: create or update ONE parametric building with real extruded door/window openings, floors, balcony, stairs, roof, and materials. ALWAYS prefer this over assembling a house, cottage, shop, villa, or tower from separate cubes/wedges.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetId: { type: 'STRING', description: 'Optional existing building ID to update instead of creating new.' },
+        name: { type: 'STRING', description: 'Short display name.' },
+        position: { type: 'ARRAY', items: { type: 'NUMBER' }, description: '[x, y, z] base center.' },
+        rotationDegY: { type: 'NUMBER', description: 'Facing yaw in degrees.' },
+        placeOnTerrain: { type: 'BOOLEAN', description: 'Snap base Y to terrain height at [x,z].' },
+        style: { type: 'STRING', enum: ['modernHouse', 'villageCottage', 'townShop', 'villa', 'officeTower'] },
+        width: { type: 'NUMBER', description: 'Width in meters (3..36).' },
+        depth: { type: 'NUMBER', description: 'Depth in meters (3..30).' },
+        floors: { type: 'NUMBER', description: 'Number of floors (1..8).' },
+        floorHeight: { type: 'NUMBER', description: 'Floor height in meters (2.4..4.5).' },
+        doorCount: { type: 'NUMBER', description: 'Front doors (1..3).' },
+        windowsPerFloor: { type: 'NUMBER', description: 'Windows per floor (0..6).' },
+        hasBalcony: { type: 'BOOLEAN' },
+        hasStairs: { type: 'BOOLEAN' },
+        roofType: { type: 'STRING', enum: ['gable', 'hip', 'flat', 'shed', 'mansard'] },
+        roofHeight: { type: 'NUMBER', description: 'Roof height (0.5..5.5).' },
+        wallMaterial: { type: 'STRING', enum: ['concrete', 'brick', 'wood', 'matte'] },
+        wallColor: { type: 'STRING', description: '#RRGGBB' },
+        roofColor: { type: 'STRING', description: '#RRGGBB' },
+        trimColor: { type: 'STRING', description: '#RRGGBB' },
+        doorColor: { type: 'STRING', description: '#RRGGBB' },
+      },
+    },
+  },
+  {
+    name: 'build_castle',
+    description:
+      'Smart Builder: create or update ONE medieval castle with curtain walls, corner towers, battlements, arched gate + hinged door, gatehouse towers, inner keep, hinged drawbridge, and animated water moat. ALWAYS prefer this over placing separate cylinders and cubes.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetId: { type: 'STRING' },
+        name: { type: 'STRING' },
+        position: { type: 'ARRAY', items: { type: 'NUMBER' } },
+        rotationDegY: { type: 'NUMBER' },
+        placeOnTerrain: { type: 'BOOLEAN' },
+        width: { type: 'NUMBER', description: '12..56' },
+        depth: { type: 'NUMBER', description: '12..56' },
+        wallHeight: { type: 'NUMBER', description: '4..18' },
+        wallThickness: { type: 'NUMBER', description: '1..4' },
+        towerHeight: { type: 'NUMBER', description: '6..28' },
+        towerRadius: { type: 'NUMBER', description: '1.4..5' },
+        hasBattlements: { type: 'BOOLEAN' },
+        hasGateTowers: { type: 'BOOLEAN' },
+        hasKeep: { type: 'BOOLEAN' },
+        keepHeight: { type: 'NUMBER', description: '8..32' },
+        hasDrawbridge: { type: 'BOOLEAN' },
+        drawbridgeAngle: { type: 'NUMBER', description: '0 (down) to 75 (raised) degrees.' },
+        gateOpen: { type: 'NUMBER', description: '0 (closed) to 1 (open).' },
+        hasMoat: { type: 'BOOLEAN' },
+        moatWidth: { type: 'NUMBER', description: '2..12' },
+        roofStyle: { type: 'STRING', enum: ['cone', 'flat'] },
+        stoneColor: { type: 'STRING' },
+        roofColor: { type: 'STRING' },
+        woodColor: { type: 'STRING' },
+        waterColor: { type: 'STRING' },
+      },
+    },
+  },
+  {
+    name: 'build_bridge',
+    description:
+      'Smart Builder: create or update ONE bridge with real deck, piers, extruded masonry arches, H-frame towers, and hanging catenary cables or chains. ALWAYS prefer this over building a bridge from loose primitives.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetId: { type: 'STRING' },
+        name: { type: 'STRING' },
+        position: { type: 'ARRAY', items: { type: 'NUMBER' } },
+        rotationDegY: { type: 'NUMBER' },
+        placeOnTerrain: { type: 'BOOLEAN' },
+        style: { type: 'STRING', enum: ['arch', 'suspension', 'beam', 'cableStayed'] },
+        span: { type: 'NUMBER', description: 'Span length (8..90).' },
+        width: { type: 'NUMBER', description: 'Deck width (3..16).' },
+        deckHeight: { type: 'NUMBER', description: 'Deck height (2..18).' },
+        pierCount: { type: 'NUMBER', description: '0..6' },
+        hasArches: { type: 'BOOLEAN' },
+        hasTowers: { type: 'BOOLEAN' },
+        towerHeight: { type: 'NUMBER', description: '8..36' },
+        hasCables: { type: 'BOOLEAN' },
+        cableType: { type: 'STRING', enum: ['cable', 'chain'] },
+        deckColor: { type: 'STRING' },
+        stoneColor: { type: 'STRING' },
+        railColor: { type: 'STRING' },
+        cableColor: { type: 'STRING' },
+      },
+    },
+  },
+  {
+    name: 'build_road',
+    description:
+      'Smart Builder: create or update ONE terrain-following road along world [x, z] polyline waypoints with embankments, optional curbs, and dashed center line.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetId: { type: 'STRING' },
+        name: { type: 'STRING' },
+        style: { type: 'STRING', enum: ['asphalt', 'cobblestone', 'dirt', 'paved'] },
+        width: { type: 'NUMBER', description: 'Road width (2..18).' },
+        hasCurbs: { type: 'BOOLEAN' },
+        hasCenterLine: { type: 'BOOLEAN' },
+        roadColor: { type: 'STRING' },
+        curbColor: { type: 'STRING' },
+        points: {
+          type: 'ARRAY',
+          description: 'Array of world [x, z] points (at least 2).',
+          items: { type: 'ARRAY', items: { type: 'NUMBER' } },
+        },
+      },
+    },
+  },
+  {
+    name: 'build_fence',
+    description:
+      'Smart Builder: create or update ONE terrain-following fence or stone wall along world [x, z] polyline waypoints.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetId: { type: 'STRING' },
+        name: { type: 'STRING' },
+        style: { type: 'STRING', enum: ['woodPicket', 'ranchRail', 'iron', 'stoneWall', 'chainLink'] },
+        height: { type: 'NUMBER', description: 'Height (0.6..4).' },
+        postSpacing: { type: 'NUMBER', description: '1.2..6' },
+        thickness: { type: 'NUMBER', description: '0.08..0.5' },
+        color: { type: 'STRING' },
+        secondaryColor: { type: 'STRING' },
+        points: {
+          type: 'ARRAY',
+          description: 'Array of world [x, z] points (at least 2).',
+          items: { type: 'ARRAY', items: { type: 'NUMBER' } },
+        },
+      },
+    },
+  },
+  {
     name: 'report_missing_tool',
     description:
       'Log a missing app capability to the Wishlist page whenever the user asks for something no tool supports (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a web URL directly, skeletal rigging, or un-uploaded logos/GLB files). Note: 500x500 sculpted terrain, realistic animated water, trees, and PBR textures ARE supported. Never pretend an unsupported feature was done.',
@@ -1339,6 +1493,16 @@ export function describeToolCall(name: string, args: Record<string, unknown>): s
       return `Customize ${String(args.targetId ?? args.targetKind ?? 'selected')}`;
     case 'check_and_fix_scene':
       return 'Check & fix floating objects, water rocks, and trees';
+    case 'build_building':
+      return `Build ${String(args.style ?? 'building')}`;
+    case 'build_castle':
+      return 'Build castle';
+    case 'build_bridge':
+      return `Build ${String(args.style ?? 'suspension')} bridge`;
+    case 'build_road':
+      return `Build ${String(args.style ?? 'asphalt')} road`;
+    case 'build_fence':
+      return `Build ${String(args.style ?? 'fence')} fence`;
     case 'report_missing_tool':
       return `Save to Wishlist: ${String(args.capability ?? 'feature').slice(0, 28)}`;
     default:
@@ -3893,6 +4057,374 @@ export async function executeAgentTool(
           response: {
             ...result.report,
           },
+        };
+      }
+
+      case 'build_building': {
+        const current = ctx.getObjects();
+        const targetId = sanitizeText(args.targetId, 80);
+        const existing = targetId ? current.find((o) => o.id === targetId && o.type === 'building') : undefined;
+        const styleValid =
+          typeof args.style === 'string' && BUILDING_PRESETS.some((p) => p.style === args.style);
+        const base = styleValid
+          ? getBuildingPreset(args.style as string)
+          : existing?.buildingParams ?? getBuildingPreset('modernHouse');
+        const nextParams = resolveBuildingParams({
+          ...base,
+          ...(typeof args.width === 'number' ? { width: args.width } : {}),
+          ...(typeof args.depth === 'number' ? { depth: args.depth } : {}),
+          ...(typeof args.floors === 'number' ? { floors: args.floors } : {}),
+          ...(typeof args.floorHeight === 'number' ? { floorHeight: args.floorHeight } : {}),
+          ...(typeof args.doorCount === 'number' ? { doorCount: args.doorCount } : {}),
+          ...(typeof args.windowsPerFloor === 'number' ? { windowsPerFloor: args.windowsPerFloor } : {}),
+          ...(typeof args.hasBalcony === 'boolean' ? { hasBalcony: args.hasBalcony } : {}),
+          ...(typeof args.hasStairs === 'boolean' ? { hasStairs: args.hasStairs } : {}),
+          ...(typeof args.roofType === 'string' ? { roofType: args.roofType as never } : {}),
+          ...(typeof args.roofHeight === 'number' ? { roofHeight: args.roofHeight } : {}),
+          ...(typeof args.wallMaterial === 'string' ? { wallMaterial: args.wallMaterial as never } : {}),
+          ...(typeof args.wallColor === 'string' ? { wallColor: args.wallColor } : {}),
+          ...(typeof args.roofColor === 'string' ? { roofColor: args.roofColor } : {}),
+          ...(typeof args.trimColor === 'string' ? { trimColor: args.trimColor } : {}),
+          ...(typeof args.doorColor === 'string' ? { doorColor: args.doorColor } : {}),
+        });
+        const pos = isFiniteVec3(args.position)
+          ? roundVec3(args.position, 2)
+          : existing?.position ?? [0, 0, 0];
+        const finalY =
+          args.placeOnTerrain !== false && ctx.getTerrain?.()?.enabled
+            ? roundNum(sampleTerrainHeightAt(ctx.getTerrain(), pos[0], pos[2], current), 2)
+            : pos[1];
+        const rotY =
+          typeof args.rotationDegY === 'number' && Number.isFinite(args.rotationDegY)
+            ? roundNum((args.rotationDegY * Math.PI) / 180, 4)
+            : existing?.rotation[1] ?? 0;
+        const obj: SceneObject = existing
+          ? {
+              ...existing,
+              name: sanitizeText(args.name, 40) ?? existing.name,
+              position: [pos[0], finalY, pos[2]],
+              rotation: [existing.rotation[0], rotY, existing.rotation[2]],
+              color: nextParams.wallColor,
+              material: nextParams.wallMaterial,
+              buildingParams: nextParams,
+              editableMesh: undefined,
+            }
+          : {
+              id: createId('building'),
+              type: 'building',
+              name: sanitizeText(args.name, 40) ?? getBuildingPreset(nextParams.style).label,
+              position: [pos[0], finalY, pos[2]],
+              rotation: [0, rotY, 0],
+              scale: [1, 1, 1],
+              color: nextParams.wallColor,
+              material: nextParams.wallMaterial,
+              buildingParams: nextParams,
+              autoGrounded: true,
+            };
+        const nextList = existing
+          ? current.map((o) => (o.id === existing.id ? obj : o))
+          : [...current, obj];
+        ctx.applyObjectsAndAnimation(nextList);
+        ctx.createdObjectIdsInTask.add(obj.id);
+        ctx.setSelectedId(obj.id);
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: { id: obj.id, type: 'building', name: obj.name, position: obj.position, params: nextParams },
+        };
+      }
+
+      case 'build_castle': {
+        const current = ctx.getObjects();
+        const targetId = sanitizeText(args.targetId, 80);
+        const existing = targetId ? current.find((o) => o.id === targetId && o.type === 'castle') : undefined;
+        const base = existing?.castleParams ?? DEFAULT_CASTLE_PARAMS;
+        const nextParams = resolveCastleParams({
+          ...base,
+          ...(typeof args.width === 'number' ? { width: args.width } : {}),
+          ...(typeof args.depth === 'number' ? { depth: args.depth } : {}),
+          ...(typeof args.wallHeight === 'number' ? { wallHeight: args.wallHeight } : {}),
+          ...(typeof args.wallThickness === 'number' ? { wallThickness: args.wallThickness } : {}),
+          ...(typeof args.towerHeight === 'number' ? { towerHeight: args.towerHeight } : {}),
+          ...(typeof args.towerRadius === 'number' ? { towerRadius: args.towerRadius } : {}),
+          ...(typeof args.hasBattlements === 'boolean' ? { hasBattlements: args.hasBattlements } : {}),
+          ...(typeof args.hasGateTowers === 'boolean' ? { hasGateTowers: args.hasGateTowers } : {}),
+          ...(typeof args.hasKeep === 'boolean' ? { hasKeep: args.hasKeep } : {}),
+          ...(typeof args.keepHeight === 'number' ? { keepHeight: args.keepHeight } : {}),
+          ...(typeof args.hasDrawbridge === 'boolean' ? { hasDrawbridge: args.hasDrawbridge } : {}),
+          ...(typeof args.drawbridgeAngle === 'number' ? { drawbridgeAngle: args.drawbridgeAngle } : {}),
+          ...(typeof args.gateOpen === 'number' ? { gateOpen: args.gateOpen } : {}),
+          ...(typeof args.hasMoat === 'boolean' ? { hasMoat: args.hasMoat } : {}),
+          ...(typeof args.moatWidth === 'number' ? { moatWidth: args.moatWidth } : {}),
+          ...(args.roofStyle === 'cone' || args.roofStyle === 'flat' ? { roofStyle: args.roofStyle } : {}),
+          ...(typeof args.stoneColor === 'string' ? { stoneColor: args.stoneColor } : {}),
+          ...(typeof args.roofColor === 'string' ? { roofColor: args.roofColor } : {}),
+          ...(typeof args.woodColor === 'string' ? { woodColor: args.woodColor } : {}),
+          ...(typeof args.waterColor === 'string' ? { waterColor: args.waterColor } : {}),
+        });
+        const pos = isFiniteVec3(args.position)
+          ? roundVec3(args.position, 2)
+          : existing?.position ?? [0, 0, 0];
+        const finalY =
+          args.placeOnTerrain !== false && ctx.getTerrain?.()?.enabled
+            ? roundNum(sampleTerrainHeightAt(ctx.getTerrain(), pos[0], pos[2], current), 2)
+            : pos[1];
+        const rotY =
+          typeof args.rotationDegY === 'number' && Number.isFinite(args.rotationDegY)
+            ? roundNum((args.rotationDegY * Math.PI) / 180, 4)
+            : existing?.rotation[1] ?? 0;
+        const obj: SceneObject = existing
+          ? {
+              ...existing,
+              name: sanitizeText(args.name, 40) ?? existing.name,
+              position: [pos[0], finalY, pos[2]],
+              rotation: [existing.rotation[0], rotY, existing.rotation[2]],
+              color: nextParams.stoneColor,
+              castleParams: nextParams,
+              editableMesh: undefined,
+            }
+          : {
+              id: createId('castle'),
+              type: 'castle',
+              name: sanitizeText(args.name, 40) ?? 'Castle',
+              position: [pos[0], finalY, pos[2]],
+              rotation: [0, rotY, 0],
+              scale: [1, 1, 1],
+              color: nextParams.stoneColor,
+              castleParams: nextParams,
+              autoGrounded: true,
+            };
+        const nextList = existing
+          ? current.map((o) => (o.id === existing.id ? obj : o))
+          : [...current, obj];
+        ctx.applyObjectsAndAnimation(nextList);
+        ctx.createdObjectIdsInTask.add(obj.id);
+        ctx.setSelectedId(obj.id);
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: { id: obj.id, type: 'castle', name: obj.name, position: obj.position, params: nextParams },
+        };
+      }
+
+      case 'build_bridge': {
+        const current = ctx.getObjects();
+        const targetId = sanitizeText(args.targetId, 80);
+        const existing = targetId ? current.find((o) => o.id === targetId && o.type === 'bridge') : undefined;
+        const base = existing?.bridgeParams ?? DEFAULT_BRIDGE_PARAMS;
+        const requestedStyle =
+          args.style === 'arch' ||
+          args.style === 'suspension' ||
+          args.style === 'beam' ||
+          args.style === 'cableStayed'
+            ? args.style
+            : undefined;
+        const nextParams = resolveBridgeParams({
+          ...base,
+          ...(requestedStyle
+            ? {
+                style: requestedStyle,
+                hasArches: typeof args.hasArches === 'boolean' ? args.hasArches : requestedStyle === 'arch',
+                hasTowers:
+                  typeof args.hasTowers === 'boolean'
+                    ? args.hasTowers
+                    : requestedStyle === 'suspension' || requestedStyle === 'cableStayed',
+                hasCables:
+                  typeof args.hasCables === 'boolean'
+                    ? args.hasCables
+                    : requestedStyle === 'suspension' || requestedStyle === 'cableStayed',
+              }
+            : {}),
+          ...(typeof args.span === 'number' ? { span: args.span } : {}),
+          ...(typeof args.width === 'number' ? { width: args.width } : {}),
+          ...(typeof args.deckHeight === 'number' ? { deckHeight: args.deckHeight } : {}),
+          ...(typeof args.pierCount === 'number' ? { pierCount: args.pierCount } : {}),
+          ...(typeof args.hasArches === 'boolean' ? { hasArches: args.hasArches } : {}),
+          ...(typeof args.hasTowers === 'boolean' ? { hasTowers: args.hasTowers } : {}),
+          ...(typeof args.towerHeight === 'number' ? { towerHeight: args.towerHeight } : {}),
+          ...(typeof args.hasCables === 'boolean' ? { hasCables: args.hasCables } : {}),
+          ...(args.cableType === 'cable' || args.cableType === 'chain' ? { cableType: args.cableType } : {}),
+          ...(typeof args.deckColor === 'string' ? { deckColor: args.deckColor } : {}),
+          ...(typeof args.stoneColor === 'string' ? { stoneColor: args.stoneColor } : {}),
+          ...(typeof args.railColor === 'string' ? { railColor: args.railColor } : {}),
+          ...(typeof args.cableColor === 'string' ? { cableColor: args.cableColor } : {}),
+        });
+        const pos = isFiniteVec3(args.position)
+          ? roundVec3(args.position, 2)
+          : existing?.position ?? [0, 0, 0];
+        const finalY =
+          args.placeOnTerrain === true && ctx.getTerrain?.()?.enabled
+            ? roundNum(sampleTerrainHeightAt(ctx.getTerrain(), pos[0], pos[2], current), 2)
+            : pos[1];
+        const rotY =
+          typeof args.rotationDegY === 'number' && Number.isFinite(args.rotationDegY)
+            ? roundNum((args.rotationDegY * Math.PI) / 180, 4)
+            : existing?.rotation[1] ?? 0;
+        const obj: SceneObject = existing
+          ? {
+              ...existing,
+              name: sanitizeText(args.name, 40) ?? existing.name,
+              position: [pos[0], finalY, pos[2]],
+              rotation: [existing.rotation[0], rotY, existing.rotation[2]],
+              color: nextParams.stoneColor,
+              bridgeParams: nextParams,
+              editableMesh: undefined,
+            }
+          : {
+              id: createId('bridge'),
+              type: 'bridge',
+              name: sanitizeText(args.name, 40) ?? 'Bridge',
+              position: [pos[0], finalY, pos[2]],
+              rotation: [0, rotY, 0],
+              scale: [1, 1, 1],
+              color: nextParams.stoneColor,
+              bridgeParams: nextParams,
+              autoGrounded: true,
+            };
+        const nextList = existing
+          ? current.map((o) => (o.id === existing.id ? obj : o))
+          : [...current, obj];
+        ctx.applyObjectsAndAnimation(nextList);
+        ctx.createdObjectIdsInTask.add(obj.id);
+        ctx.setSelectedId(obj.id);
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: { id: obj.id, type: 'bridge', name: obj.name, position: obj.position, params: nextParams },
+        };
+      }
+
+      case 'build_road': {
+        const current = ctx.getObjects();
+        const targetId = sanitizeText(args.targetId, 80);
+        const existing = targetId ? current.find((o) => o.id === targetId && o.type === 'road') : undefined;
+        const rawPts = Array.isArray(args.points) ? args.points : undefined;
+        let cx = existing?.position[0] ?? 0;
+        let cz = existing?.position[2] ?? 0;
+        let localPts: [number, number][] | undefined;
+        if (rawPts && rawPts.length >= 2) {
+          const validPts: [number, number][] = rawPts
+            .filter((p): p is number[] => Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]))
+            .map((p) => [p[0], p[1]]);
+          if (validPts.length >= 2) {
+            cx = roundNum(validPts.reduce((s, p) => s + p[0], 0) / validPts.length, 2);
+            cz = roundNum(validPts.reduce((s, p) => s + p[1], 0) / validPts.length, 2);
+            localPts = validPts.map(([x, z]) => [roundNum(x - cx, 2), roundNum(z - cz, 2)]);
+          }
+        }
+        const base = existing?.roadParams ?? DEFAULT_ROAD_PARAMS;
+        const nextParams = resolveRoadParams({
+          ...base,
+          ...(typeof args.style === 'string' ? { style: args.style as never } : {}),
+          ...(typeof args.width === 'number' ? { width: args.width } : {}),
+          ...(typeof args.hasCurbs === 'boolean' ? { hasCurbs: args.hasCurbs } : {}),
+          ...(typeof args.hasCenterLine === 'boolean' ? { hasCenterLine: args.hasCenterLine } : {}),
+          ...(typeof args.roadColor === 'string' ? { roadColor: args.roadColor } : {}),
+          ...(typeof args.curbColor === 'string' ? { curbColor: args.curbColor } : {}),
+          ...(localPts ? { points: localPts } : {}),
+        });
+        const obj: SceneObject = existing
+          ? {
+              ...existing,
+              name: sanitizeText(args.name, 40) ?? existing.name,
+              position: [cx, 0, cz],
+              color: nextParams.roadColor,
+              roadParams: nextParams,
+              editableMesh: undefined,
+            }
+          : {
+              id: createId('road'),
+              type: 'road',
+              name: sanitizeText(args.name, 40) ?? 'Road',
+              position: [cx, 0, cz],
+              rotation: [0, 0, 0],
+              scale: [1, 1, 1],
+              color: nextParams.roadColor,
+              roadParams: nextParams,
+              autoGrounded: true,
+            };
+        const nextList = existing
+          ? current.map((o) => (o.id === existing.id ? obj : o))
+          : [...current, obj];
+        ctx.applyObjectsAndAnimation(nextList);
+        ctx.createdObjectIdsInTask.add(obj.id);
+        ctx.setSelectedId(obj.id);
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: { id: obj.id, type: 'road', name: obj.name, position: obj.position, params: nextParams },
+        };
+      }
+
+      case 'build_fence': {
+        const current = ctx.getObjects();
+        const targetId = sanitizeText(args.targetId, 80);
+        const existing = targetId ? current.find((o) => o.id === targetId && o.type === 'fence') : undefined;
+        const rawPts = Array.isArray(args.points) ? args.points : undefined;
+        let cx = existing?.position[0] ?? 0;
+        let cz = existing?.position[2] ?? 0;
+        let localPts: [number, number][] | undefined;
+        if (rawPts && rawPts.length >= 2) {
+          const validPts: [number, number][] = rawPts
+            .filter((p): p is number[] => Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]))
+            .map((p) => [p[0], p[1]]);
+          if (validPts.length >= 2) {
+            cx = roundNum(validPts.reduce((s, p) => s + p[0], 0) / validPts.length, 2);
+            cz = roundNum(validPts.reduce((s, p) => s + p[1], 0) / validPts.length, 2);
+            localPts = validPts.map(([x, z]) => [roundNum(x - cx, 2), roundNum(z - cz, 2)]);
+          }
+        }
+        const base = existing?.fenceParams ?? DEFAULT_FENCE_PARAMS;
+        const nextParams = resolveFenceParams({
+          ...base,
+          ...(typeof args.style === 'string' ? { style: args.style as never } : {}),
+          ...(typeof args.height === 'number' ? { height: args.height } : {}),
+          ...(typeof args.postSpacing === 'number' ? { postSpacing: args.postSpacing } : {}),
+          ...(typeof args.thickness === 'number' ? { thickness: args.thickness } : {}),
+          ...(typeof args.color === 'string' ? { color: args.color } : {}),
+          ...(typeof args.secondaryColor === 'string' ? { secondaryColor: args.secondaryColor } : {}),
+          ...(localPts ? { points: localPts } : {}),
+        });
+        const obj: SceneObject = existing
+          ? {
+              ...existing,
+              name: sanitizeText(args.name, 40) ?? existing.name,
+              position: [cx, 0, cz],
+              color: nextParams.color,
+              fenceParams: nextParams,
+              editableMesh: undefined,
+            }
+          : {
+              id: createId('fence'),
+              type: 'fence',
+              name: sanitizeText(args.name, 40) ?? 'Fence',
+              position: [cx, 0, cz],
+              rotation: [0, 0, 0],
+              scale: [1, 1, 1],
+              color: nextParams.color,
+              fenceParams: nextParams,
+              autoGrounded: true,
+            };
+        const nextList = existing
+          ? current.map((o) => (o.id === existing.id ? obj : o))
+          : [...current, obj];
+        ctx.applyObjectsAndAnimation(nextList);
+        ctx.createdObjectIdsInTask.add(obj.id);
+        ctx.setSelectedId(obj.id);
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: { id: obj.id, type: 'fence', name: obj.name, position: obj.position, params: nextParams },
         };
       }
 

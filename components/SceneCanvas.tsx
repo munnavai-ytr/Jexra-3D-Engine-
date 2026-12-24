@@ -21,6 +21,7 @@ import {
   MaterialOverride,
   MaterialPresetId,
   ModifierItem,
+  PathDrawState,
   PrimitiveShapeType,
   QualityLevel,
   SceneCamera,
@@ -131,6 +132,11 @@ import {
   updateNatureLod,
   updateNatureWind,
 } from '@/lib/nature-assets';
+import {
+  buildSmartBuilderObject,
+  isSmartBuilderType,
+  serializeSmartBuilderSignature,
+} from '@/lib/smart-builders';
 
 export interface TransformUpdateItem {
   id: string;
@@ -191,6 +197,8 @@ interface SceneCanvasProps {
   onEditMeshChange?: (objectId: string, nextMesh: EditableMeshData, commit: boolean) => void;
   onTerrainPreview?: (terrain: SceneTerrain) => void;
   onTerrainCommit?: (terrain: SceneTerrain, baselineBeforeStroke: SceneTerrain) => void;
+  pathDraw?: PathDrawState | null;
+  onPathDrawAppendPoint?: (pt: [number, number]) => void;
   uiScale?: number;
 }
 
@@ -448,6 +456,11 @@ function getBuildSignature(
   if (item.type === 'nature') {
     return `nature:${item.natureKind ?? 'grassTuft'}:${item.natureCount ?? 24}:${item.natureSpread ?? 3.0}:${item.natureSeed ?? 7}:${item.treeWind ?? 0.35}:${item.color.trim().toLowerCase()}:${quality}:${terrainWaterSig ?? ''}`;
   }
+  if (isSmartBuilderType(item.type)) {
+    const meshKey = item.editableMesh ? serializeEditableMeshSignature(item.editableMesh) : '';
+    const isTerrainBound = item.type === 'road' || item.type === 'fence';
+    return `sb:${item.type}:${quality}:${meshKey}:${serializeSmartBuilderSignature(item)}:${isTerrainBound ? (terrainWaterSig ?? '') : ''}:${Math.round(item.position[0] * 4)}_${Math.round(item.position[1] * 4)}_${Math.round(item.position[2] * 4)}_${Math.round((item.rotation[1] || 0) * 100)}`;
+  }
   return `glb:${item.assetId ?? ''}:${item.autoGrounded ? 'g' : 'c'}`;
 }
 
@@ -568,6 +581,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       onEditMeshChange,
       onTerrainPreview,
       onTerrainCommit,
+      pathDraw = null,
+      onPathDrawAppendPoint,
       uiScale = 1,
     },
     ref,
@@ -583,6 +598,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     const onEditMeshChangeRef = useRef(onEditMeshChange);
     const onTerrainPreviewRef = useRef(onTerrainPreview);
     const onTerrainCommitRef = useRef(onTerrainCommit);
+    const pathDrawRef = useRef<PathDrawState | null>(pathDraw);
+    const onPathDrawAppendRef = useRef(onPathDrawAppendPoint);
     const objectsRef = useRef(objects);
     const groupModifiersRef = useRef<GroupModifiersMap>(groupModifiers);
     const lightsRef = useRef<SceneLight[]>(lights);
@@ -614,6 +631,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     onEditMeshChangeRef.current = onEditMeshChange;
     onTerrainPreviewRef.current = onTerrainPreview;
     onTerrainCommitRef.current = onTerrainCommit;
+    pathDrawRef.current = pathDraw;
+    onPathDrawAppendRef.current = onPathDrawAppendPoint;
     objectsRef.current = objects;
     groupModifiersRef.current = groupModifiers;
     lightsRef.current = lights;
@@ -646,6 +665,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       syncSavedCameras: () => void;
       syncEditOverlay: () => void;
       syncTerrain: () => void;
+      syncPathDraw: () => void;
       syncNavMode: () => void;
       resetCamera: () => void;
       focusSelected: () => void;
@@ -1293,6 +1313,14 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       let terrainStrokeActive = false;
       let terrainStrokeBaseline: SceneTerrain | null = null;
       let terrainLatestWorking: SceneTerrain | null = null;
+      let pathDrawDragging = false;
+      let pathDrawLastPt: [number, number] | null = null;
+      const pathPreviewGroup = new THREE.Group();
+      pathPreviewGroup.name = '__path_draw_preview';
+      scene.add(pathPreviewGroup);
+      const pathPreviewLineMat = new THREE.LineBasicMaterial({ color: 0x2563eb });
+      const pathPreviewDotGeo = new THREE.SphereGeometry(0.32, 10, 8);
+      const pathPreviewDotMat = new THREE.MeshBasicMaterial({ color: 0x2563eb });
       let terrainFlattenTargetY: number | null = null;
       let isLookDragging = false;
       let lookDragStart = { x: 0, y: 0, yaw: 0, pitch: 0 };
@@ -2725,8 +2753,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
 
         const activeTerrainForNature = terrainRef.current;
+        const needsTerrainSig = list.some(
+          (o) => o.type === 'nature' || o.type === 'road' || o.type === 'fence',
+        );
         const natureContextSig = (() => {
-          if (!list.some((o) => o.type === 'nature')) return '';
+          if (!needsTerrainSig) return '';
           const tPart = activeTerrainForNature?.enabled
             ? `${activeTerrainForNature.preset}:${activeTerrainForNature.seed}:${activeTerrainForNature.heightsB64?.length ?? 0}:${activeTerrainForNature.heightsB64?.slice(0, 16) ?? ''}`
             : 'noterr';
@@ -2740,7 +2771,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         for (const item of list) {
           aliveIds.add(item.id);
-          const isWaterItem = item.type === 'water' || item.material === 'water';
+          const isWaterItem =
+            item.type === 'water' ||
+            item.material === 'water' ||
+            (item.type === 'castle' && item.castleParams?.hasMoat !== false);
           if (isWaterItem) sawWater = true;
           if (item.type === 'tree' || item.type === 'nature') sawNature = true;
 
@@ -2755,7 +2789,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             activeQuality,
             gMods,
             customTexId ? matLib.hasCustomTexture(customTexId) : false,
-            item.type === 'nature' ? natureContextSig : undefined,
+            item.type === 'nature' || item.type === 'road' || item.type === 'fence'
+              ? natureContextSig
+              : undefined,
           );
           const existing = objectMap.get(item.id);
           const currentSig = signatureMap.get(item.id);
@@ -2788,6 +2824,57 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
               if (handle) {
                 handle.setWaterParams(item.color, item.materialOverride, item.waterParams);
               }
+            }
+          } else if (isSmartBuilderType(item.type)) {
+            if (!existing || currentSig !== signature) {
+              if (existing) {
+                if (transformControls.object === existing) transformControls.detach();
+                if (existing.parent) existing.parent.remove(existing);
+                waterHandles.get(item.id)?.dispose();
+                waterHandles.delete(item.id);
+                disposeObjectSubtree(existing);
+              }
+              let builtObj: THREE.Object3D;
+              if (item.editableMesh) {
+                const emGeo = buildGeometryFromEditableMesh(item.editableMesh);
+                const emMat = matLib.createMaterial(
+                  item.material ?? 'concrete',
+                  item.color,
+                  THREE.FrontSide,
+                  activeQuality,
+                  { override: item.materialOverride },
+                );
+                const emMesh = new THREE.Mesh(emGeo, emMat);
+                tagObjectSubtree(emMesh, item.id, true);
+                builtObj = emMesh;
+              } else {
+                const waterFps = extractWaterFootprints(list);
+                const res = buildSmartBuilderObject(
+                  item,
+                  matLib,
+                  activeQuality,
+                  activeTerrainForNature,
+                  waterFps,
+                  (colorHex, opacity) => {
+                    const wh = createRealisticWaterMaterial(
+                      colorHex,
+                      activeQuality,
+                      waterSharedUniforms,
+                      { opacity },
+                    );
+                    waterHandles.set(item.id, wh);
+                    sawWater = true;
+                    return wh;
+                  },
+                );
+                res.group.traverse((node) => {
+                  node.userData.id = item.id;
+                });
+                builtObj = res.group;
+              }
+              scene.add(builtObj);
+              objectMap.set(item.id, builtObj);
+              signatureMap.set(item.id, signature);
             }
           } else {
             if (!existing || currentSig !== signature) {
@@ -3477,6 +3564,39 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         requestRender();
       }
 
+      function syncPathDraw() {
+        while (pathPreviewGroup.children.length > 0) {
+          const child = pathPreviewGroup.children[0];
+          pathPreviewGroup.remove(child);
+          if (child instanceof THREE.Line) child.geometry.dispose();
+        }
+        const pd = pathDrawRef.current;
+        if (!pd?.active || pd.points.length === 0) {
+          pathPreviewGroup.visible = false;
+          requestRender();
+          return;
+        }
+        pathPreviewGroup.visible = true;
+        const pts3: THREE.Vector3[] = [];
+        const activeTerr = terrainRef.current;
+        const wFps = extractWaterFootprints(objectsRef.current);
+        for (const [x, z] of pd.points) {
+          const y = activeTerr?.enabled
+            ? sampleTerrainHeightAt(activeTerr, x, z, wFps) + 0.25
+            : 0.25;
+          pts3.push(new THREE.Vector3(x, y, z));
+          const dot = new THREE.Mesh(pathPreviewDotGeo, pathPreviewDotMat);
+          dot.position.set(x, y, z);
+          pathPreviewGroup.add(dot);
+        }
+        if (pts3.length >= 2) {
+          const lineGeo = new THREE.BufferGeometry().setFromPoints(pts3);
+          const line = new THREE.Line(lineGeo, pathPreviewLineMat);
+          pathPreviewGroup.add(line);
+        }
+        requestRender();
+      }
+
       function syncTerrain() {
         const t = terrainRef.current;
         const enabled = Boolean(t?.enabled);
@@ -3665,6 +3785,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const prevCamHelpers = cameraHelpersGroup.visible;
         const prevEditOverlay = editOverlayGroup.visible;
         const prevBrushVis = brushCursorGroup.visible;
+        const prevPathPreviewVis = pathPreviewGroup.visible;
 
         try {
           // Temporarily elevate to High quality with tight 2048 shadows & MSAA AO for crisp export
@@ -3693,6 +3814,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           cameraHelpersGroup.visible = false;
           editOverlayGroup.visible = false;
           brushCursorGroup.visible = false;
+          pathPreviewGroup.visible = false;
 
           applyCoplanarOffsets();
           updateContactShadows();
@@ -3754,6 +3876,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           cameraHelpersGroup.visible = prevCamHelpers;
           editOverlayGroup.visible = prevEditOverlay;
           brushCursorGroup.visible = prevBrushVis;
+          pathPreviewGroup.visible = prevPathPreviewVis;
 
           if (!isSoftwareGl && activeQuality !== prevQuality) {
             applyQualityLevel(prevQuality);
@@ -4189,6 +4312,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         syncSavedCameras,
         syncEditOverlay,
         syncTerrain,
+        syncPathDraw,
         syncNavMode,
         resetCamera,
         focusSelected,
@@ -4436,6 +4560,18 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         return hits.length > 0 ? hits[0].point : null;
       };
 
+      const groundDrawPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+      const groundDrawHit = new THREE.Vector3();
+      const raycastDrawGroundPoint = (clientX: number, clientY: number): THREE.Vector3 | null => {
+        const terrainHit = raycastTerrainPoint(clientX, clientY);
+        if (terrainHit) return terrainHit;
+        if (!updateRayFromClient(clientX, clientY)) return null;
+        if (!raycaster.ray.intersectPlane(groundDrawPlane, groundDrawHit)) return null;
+        groundDrawHit.x = Math.max(-WORLD_HALF, Math.min(WORLD_HALF, groundDrawHit.x));
+        groundDrawHit.z = Math.max(-WORLD_HALF, Math.min(WORLD_HALF, groundDrawHit.z));
+        return groundDrawHit;
+      };
+
       const applyBrushAtPoint = (pt: THREE.Vector3) => {
         const working = terrainLatestWorking ?? terrainRef.current;
         const brush = terrainBrushRef.current;
@@ -4500,6 +4636,26 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           id: e.pointerId,
         };
 
+        // Interactive finger/mouse path drawing for Smart Road & Fence
+        const pd = pathDrawRef.current;
+        if (pd?.active && e.button === 0 && !isGizmoDragging) {
+          const hitPt = raycastDrawGroundPoint(e.clientX, e.clientY);
+          if (hitPt) {
+            orbitControls.enabled = false;
+            pathDrawDragging = true;
+            const wx = Math.round(hitPt.x * 100) / 100;
+            const wz = Math.round(hitPt.z * 100) / 100;
+            if (
+              !pathDrawLastPt ||
+              Math.hypot(wx - pathDrawLastPt[0], wz - pathDrawLastPt[1]) >= 1.2
+            ) {
+              pathDrawLastPt = [wx, wz];
+              onPathDrawAppendRef.current?.([wx, wz]);
+            }
+            return;
+          }
+        }
+
         // Terrain Brush active on primary click / 1-finger touch
         const brush = terrainBrushRef.current;
         if (
@@ -4535,6 +4691,22 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
       const handlePointerMove = (e: PointerEvent) => {
         if (!e.isPrimary || multiTouchActive) return;
+
+        if (pathDrawDragging && pathDrawRef.current?.active) {
+          const hitPt = raycastDrawGroundPoint(e.clientX, e.clientY);
+          if (hitPt) {
+            const wx = Math.round(hitPt.x * 100) / 100;
+            const wz = Math.round(hitPt.z * 100) / 100;
+            if (
+              !pathDrawLastPt ||
+              Math.hypot(wx - pathDrawLastPt[0], wz - pathDrawLastPt[1]) >= 1.5
+            ) {
+              pathDrawLastPt = [wx, wz];
+              onPathDrawAppendRef.current?.([wx, wz]);
+            }
+          }
+          return;
+        }
 
         if (terrainStrokeActive) {
           const hitPt = raycastTerrainPoint(e.clientX, e.clientY);
@@ -4581,6 +4753,13 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       };
 
       const handlePointerUp = (e: PointerEvent) => {
+        if (pathDrawDragging && e.isPrimary) {
+          pathDrawDragging = false;
+          pathDrawLastPt = null;
+          orbitControls.enabled = cameraNavModeRef.current === 'orbit' && !isGizmoDragging;
+          return;
+        }
+
         if (terrainStrokeActive && e.isPrimary) {
           const committed = terrainLatestWorking;
           const baseline = terrainStrokeBaseline;
@@ -4823,6 +5002,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
         waterHandles.clear();
         waterNormalSet.dispose();
+        pathPreviewLineMat.dispose();
+        pathPreviewDotGeo.dispose();
+        pathPreviewDotMat.dispose();
         depthOverrideMat.dispose();
         matLib.dispose();
         for (const target of hdriEnvTargets.values()) {
@@ -4875,6 +5057,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     useEffect(() => {
       apiRef.current?.syncTerrain();
     }, [terrain, terrainBrush]);
+
+    useEffect(() => {
+      apiRef.current?.syncPathDraw();
+    }, [pathDraw]);
 
     useEffect(() => {
       apiRef.current?.syncNavMode();
