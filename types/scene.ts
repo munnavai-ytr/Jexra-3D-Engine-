@@ -226,6 +226,8 @@ export interface EditableMeshData {
   positions: number[];
   /** Polygon faces referencing vertex indices (triangles, quads, or convex n-gons). */
   faces: number[][];
+  /** Optional crease angle (degrees) for smooth normals on curved surfaces while preserving sharp creases. */
+  smoothCreaseAngle?: number;
 }
 
 export type EditSubMode = 'vertex' | 'edge' | 'face';
@@ -418,6 +420,7 @@ export interface GeneratedBuilderPartRef {
   scale: Vec3Tuple;
   color: string;
   material?: MaterialPresetId;
+  editableMeshSig?: string;
 }
 
 export interface ObjectBuilderGroupMeta {

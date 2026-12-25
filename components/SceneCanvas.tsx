@@ -2761,7 +2761,6 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           for (const item of members) {
             if (hiddenNow.has(item.id)) continue;
             if (!isPrimitiveType(item.type)) continue;
-            if (item.editableMesh) continue;
             if (item.modifiers?.some((m) => m.enabled)) continue;
             const liveObj = objectMap.get(item.id);
             if (!(liveObj instanceof THREE.Mesh)) continue;

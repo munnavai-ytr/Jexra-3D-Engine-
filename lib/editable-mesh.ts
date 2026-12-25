@@ -79,6 +79,7 @@ export function cloneEditableMesh(mesh: EditableMeshData | undefined): EditableM
   return {
     positions: [...mesh.positions],
     faces: mesh.faces.map((f) => [...f]),
+    ...(typeof mesh.smoothCreaseAngle === 'number' ? { smoothCreaseAngle: mesh.smoothCreaseAngle } : {}),
   };
 }
 
@@ -99,7 +100,8 @@ export function serializeEditableMeshSignature(mesh: EditableMeshData | undefine
       hash = Math.imul(hash, 16777619);
     }
   }
-  return `${mesh.positions.length / 3}v_${mesh.faces.length}f_${hash >>> 0}`;
+  const smoothKey = typeof mesh.smoothCreaseAngle === 'number' ? `_s${mesh.smoothCreaseAngle}` : '';
+  return `${mesh.positions.length / 3}v_${mesh.faces.length}f_${hash >>> 0}${smoothKey}`;
 }
 
 export function getVertexCount(mesh: EditableMeshData): number {
@@ -404,37 +406,122 @@ export function convertObjectToEditableMesh(
 
 /**
  * Builds a Three.js BufferGeometry from EditableMeshData with crisp per-face normals
+ * (or area-weighted smooth normals with sharp creases when smoothCreaseAngle is set)
  * and clean box-projected UVs so PBR textures/overrides map properly.
  */
 export function buildGeometryFromEditableMesh(mesh: EditableMeshData): THREE.BufferGeometry {
   const posList: number[] = [];
   const normList: number[] = [];
   const uvList: number[] = [];
+  const useSmooth =
+    typeof mesh.smoothCreaseAngle === 'number' &&
+    Number.isFinite(mesh.smoothCreaseAngle) &&
+    mesh.smoothCreaseAngle > 0;
 
-  for (const face of mesh.faces) {
-    if (face.length < 3) continue;
-    const normal = computeFaceNormal(mesh, face);
-    const ax = Math.abs(normal.x);
-    const ay = Math.abs(normal.y);
-    const az = Math.abs(normal.z);
+  if (!useSmooth) {
+    for (const face of mesh.faces) {
+      if (face.length < 3) continue;
+      const normal = computeFaceNormal(mesh, face);
+      const ax = Math.abs(normal.x);
+      const ay = Math.abs(normal.y);
+      const az = Math.abs(normal.z);
 
-    // Fan-triangulate convex polygon faces
-    for (let i = 1; i < face.length - 1; i++) {
-      const tri = [face[0], face[i], face[i + 1]];
-      for (const vi of tri) {
-        const vx = mesh.positions[vi * 3] ?? 0;
-        const vy = mesh.positions[vi * 3 + 1] ?? 0;
-        const vz = mesh.positions[vi * 3 + 2] ?? 0;
-        posList.push(vx, vy, vz);
-        normList.push(normal.x, normal.y, normal.z);
+      // Fan-triangulate convex polygon faces
+      for (let i = 1; i < face.length - 1; i++) {
+        const tri = [face[0], face[i], face[i + 1]];
+        for (const vi of tri) {
+          const vx = mesh.positions[vi * 3] ?? 0;
+          const vy = mesh.positions[vi * 3 + 1] ?? 0;
+          const vz = mesh.positions[vi * 3 + 2] ?? 0;
+          posList.push(vx, vy, vz);
+          normList.push(normal.x, normal.y, normal.z);
 
-        // Simple triplanar UVs matching 1x1 world scale
-        if (ay >= ax && ay >= az) {
-          uvList.push(vx + 0.5, vz + 0.5);
-        } else if (ax >= ay && ax >= az) {
-          uvList.push(vz + 0.5, vy + 0.5);
-        } else {
-          uvList.push(vx + 0.5, vy + 0.5);
+          // Simple triplanar UVs matching 1x1 world scale
+          if (ay >= ax && ay >= az) {
+            uvList.push(vx + 0.5, vz + 0.5);
+          } else if (ax >= ay && ax >= az) {
+            uvList.push(vz + 0.5, vy + 0.5);
+          } else {
+            uvList.push(vx + 0.5, vy + 0.5);
+          }
+        }
+      }
+    }
+  } else {
+    const faceCount = mesh.faces.length;
+    const faceNormals: THREE.Vector3[] = new Array(faceCount);
+    const faceAreaNormals: THREE.Vector3[] = new Array(faceCount);
+    const vertCount = getVertexCount(mesh);
+    const vertexFaces: number[][] = Array.from({ length: vertCount }, () => []);
+    const e1 = new THREE.Vector3();
+    const e2 = new THREE.Vector3();
+    const triCross = new THREE.Vector3();
+
+    for (let fi = 0; fi < faceCount; fi++) {
+      const face = mesh.faces[fi];
+      const areaVec = new THREE.Vector3();
+      if (face.length >= 3) {
+        const v0 = getVertexPos(mesh, face[0]);
+        for (let i = 1; i < face.length - 1; i++) {
+          e1.copy(getVertexPos(mesh, face[i])).sub(v0);
+          e2.copy(getVertexPos(mesh, face[i + 1])).sub(v0);
+          triCross.crossVectors(e1, e2);
+          areaVec.add(triCross);
+        }
+        for (const vi of face) {
+          if (vi >= 0 && vi < vertCount) vertexFaces[vi].push(fi);
+        }
+      }
+      faceAreaNormals[fi] = areaVec;
+      faceNormals[fi] =
+        areaVec.lengthSq() > 1e-12 ? areaVec.clone().normalize() : new THREE.Vector3(0, 1, 0);
+    }
+
+    const cosCrease = Math.cos(
+      THREE.MathUtils.degToRad(Math.max(1, Math.min(179, mesh.smoothCreaseAngle!))),
+    );
+    const accum = new THREE.Vector3();
+
+    for (let fi = 0; fi < faceCount; fi++) {
+      const face = mesh.faces[fi];
+      if (face.length < 3) continue;
+      const fn = faceNormals[fi];
+      const ax = Math.abs(fn.x);
+      const ay = Math.abs(fn.y);
+      const az = Math.abs(fn.z);
+
+      for (let i = 1; i < face.length - 1; i++) {
+        const tri = [face[0], face[i], face[i + 1]];
+        for (const vi of tri) {
+          const vx = mesh.positions[vi * 3] ?? 0;
+          const vy = mesh.positions[vi * 3 + 1] ?? 0;
+          const vz = mesh.positions[vi * 3 + 2] ?? 0;
+          posList.push(vx, vy, vz);
+
+          accum.set(0, 0, 0);
+          const adj = vi >= 0 && vi < vertCount ? vertexFaces[vi] : undefined;
+          if (adj) {
+            for (let k = 0; k < adj.length; k++) {
+              const fj = adj[k];
+              if (fj === fi || fn.dot(faceNormals[fj]) >= cosCrease) {
+                accum.add(faceAreaNormals[fj]);
+              }
+            }
+          }
+          if (accum.lengthSq() > 1e-12) {
+            accum.normalize();
+          } else {
+            accum.copy(fn);
+          }
+          normList.push(accum.x, accum.y, accum.z);
+
+          if (ay >= ax && ay >= az) {
+            uvList.push(vx + 0.5, vz + 0.5);
+          } else if (ax >= ay && ax >= az) {
+            uvList.push(vz + 0.5, vy + 0.5);
+          } else {
+            uvList.push(vx + 0.5, vy + 0.5);
+          }
         }
       }
     }
