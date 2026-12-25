@@ -22,6 +22,7 @@ import {
   EditSubMode,
   EditableMeshData,
   EnvironmentPresetId,
+  EnvironmentSettings,
   GroupBuildersMap,
   GroupModifiersMap,
   MaterialOverride,
@@ -83,6 +84,7 @@ import {
   AiMemoryTask,
   GLB_WARN_BYTES,
   MAX_GLB_BYTES,
+  MAX_HDR_BYTES,
   MAX_IMAGE_BYTES,
   MAX_SVG_BYTES,
   getAiMemory,
@@ -97,6 +99,10 @@ import {
   loadStudioSettings,
   saveStudioSettings,
 } from '@/lib/settings';
+import {
+  cloneEnvironmentSettings,
+  sanitizeEnvironmentSettingsPatch,
+} from '@/lib/environment-presets';
 import {
   cloneSceneObjects,
   createId,
@@ -215,6 +221,7 @@ interface SceneSnapshot {
   activeCameraId: string | null;
   animation: SceneAnimation;
   environment: EnvironmentPresetId;
+  environmentSettings?: EnvironmentSettings;
   terrain?: SceneTerrain;
 }
 
@@ -247,6 +254,10 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const [myLibraryItems, setMyLibraryItems] = useState<MyLibraryItem[]>([]);
   const [animation, setAnimation] = useState<SceneAnimation>(() => createEmptyAnimation());
   const [environment, setEnvironment] = useState<EnvironmentPresetId>('day');
+  const [environmentSettings, setEnvironmentSettings] = useState<EnvironmentSettings | undefined>(
+    undefined,
+  );
+  const [hdrUploading, setHdrUploading] = useState(false);
   const [terrain, setTerrain] = useState<SceneTerrain | undefined>(undefined);
   const [past, setPast] = useState<SceneSnapshot[]>([]);
   const [future, setFuture] = useState<SceneSnapshot[]>([]);
@@ -340,6 +351,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   const activeCameraIdRef = useRef<string | null>(activeCameraId);
   const animationRef = useRef<SceneAnimation>(animation);
   const environmentRef = useRef<EnvironmentPresetId>(environment);
+  const environmentSettingsRef = useRef<EnvironmentSettings | undefined>(environmentSettings);
   const terrainRef = useRef<SceneTerrain | undefined>(terrain);
   const playheadRef = useRef<number>(playheadTime);
   const selectedIdRef = useRef<string | null>(selectedId);
@@ -389,6 +401,10 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   useEffect(() => {
     environmentRef.current = environment;
   }, [environment]);
+
+  useEffect(() => {
+    environmentSettingsRef.current = environmentSettings;
+  }, [environmentSettings]);
 
   useEffect(() => {
     terrainRef.current = terrain;
@@ -548,6 +564,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
             : null;
         const loadedAnim = cloneAnimation(found.animation);
         const loadedEnv: EnvironmentPresetId = found.environment ?? 'day';
+        const loadedEnvSettings = cloneEnvironmentSettings(found.environmentSettings);
         const loadedTerrain = cloneTerrain(found.terrain);
         setObjects(loadedObjects);
         setGroupModifiers(loadedGroupMods);
@@ -557,6 +574,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         setActiveCameraId(loadedActiveCamId);
         setAnimation(loadedAnim);
         setEnvironment(loadedEnv);
+        setEnvironmentSettings(loadedEnvSettings);
         setTerrain(loadedTerrain);
         objectsRef.current = loadedObjects;
         groupModifiersRef.current = loadedGroupMods;
@@ -566,6 +584,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         activeCameraIdRef.current = loadedActiveCamId;
         animationRef.current = loadedAnim;
         environmentRef.current = loadedEnv;
+        environmentSettingsRef.current = loadedEnvSettings;
         terrainRef.current = loadedTerrain;
         previewStartSnapshotRef.current = null;
         setTerrainBrush({ ...DEFAULT_TERRAIN_BRUSH });
@@ -633,6 +652,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       nextActiveCameraId?: string | null,
       nextTerrain?: SceneTerrain | null,
       nextGroupBuilders?: GroupBuildersMap,
+      nextEnvironmentSettings?: EnvironmentSettings | null,
     ) => {
       const prevSnapshot: SceneSnapshot = {
         objects: cloneSceneObjects(objectsRef.current),
@@ -643,6 +663,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
+        environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
         terrain: cloneTerrain(terrainRef.current),
       };
       setPast((h) => {
@@ -683,6 +704,12 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           : nextTerrain === null
             ? undefined
             : cloneTerrain(nextTerrain);
+      const resolvedEnvSettings =
+        nextEnvironmentSettings === undefined
+          ? cloneEnvironmentSettings(environmentSettingsRef.current)
+          : nextEnvironmentSettings === null
+            ? undefined
+            : cloneEnvironmentSettings(nextEnvironmentSettings);
       objectsRef.current = nextObjects;
       groupModifiersRef.current = resolvedGroupMods;
       groupBuildersRef.current = resolvedGroupBuilders;
@@ -691,6 +718,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       activeCameraIdRef.current = resolvedActiveCam;
       animationRef.current = resolvedAnim;
       environmentRef.current = resolvedEnv;
+      environmentSettingsRef.current = resolvedEnvSettings;
       terrainRef.current = resolvedTerrain;
       setObjects(nextObjects);
       setGroupModifiers(resolvedGroupMods);
@@ -700,6 +728,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       setActiveCameraId(resolvedActiveCam);
       setAnimation(resolvedAnim);
       setEnvironment(resolvedEnv);
+      setEnvironmentSettings(resolvedEnvSettings);
       setTerrain(resolvedTerrain);
       setFuture([]);
       setIsDirty(true);
@@ -974,6 +1003,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           activeCameraId: activeCameraIdRef.current,
           animation: cloneAnimation(animationRef.current),
           environment: environmentRef.current,
+          environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
           terrain: cloneTerrain(terrainRef.current),
         };
       }
@@ -1238,6 +1268,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           activeCameraId: activeCameraIdRef.current,
           animation: cloneAnimation(animationRef.current),
           environment: environmentRef.current,
+          environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
           terrain: cloneTerrain(terrainRef.current),
         };
       }
@@ -1260,6 +1291,69 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     });
     setFuture([]);
   }, []);
+
+  const handlePreviewGroupShading = useCallback(
+    (groupId: string, patch: { smoothShading: boolean; creaseAngle?: number }) => {
+      if (!previewStartSnapshotRef.current) {
+        previewStartSnapshotRef.current = {
+          objects: cloneSceneObjects(objectsRef.current),
+          groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+          groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
+          lights: cloneLights(lightsRef.current),
+          cameras: cloneCameras(camerasRef.current),
+          activeCameraId: activeCameraIdRef.current,
+          animation: cloneAnimation(animationRef.current),
+          environment: environmentRef.current,
+          environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
+          terrain: cloneTerrain(terrainRef.current),
+        };
+      }
+      const next = objectsRef.current.map((obj) => {
+        if (
+          obj.groupId !== groupId ||
+          obj.type === 'tree' ||
+          obj.type === 'nature' ||
+          obj.type === 'water' ||
+          obj.type === 'image'
+        ) {
+          return obj;
+        }
+        return {
+          ...obj,
+          smoothShading: patch.smoothShading,
+          ...(patch.creaseAngle !== undefined ? { creaseAngle: patch.creaseAngle } : {}),
+        };
+      });
+      objectsRef.current = next;
+      setObjects(next);
+      setIsDirty(true);
+      setSaveStatus('idle');
+    },
+    [],
+  );
+
+  const handleCommitGroupShading = useCallback(
+    (groupId: string, patch: { smoothShading: boolean; creaseAngle?: number }) => {
+      const next = objectsRef.current.map((obj) => {
+        if (
+          obj.groupId !== groupId ||
+          obj.type === 'tree' ||
+          obj.type === 'nature' ||
+          obj.type === 'water' ||
+          obj.type === 'image'
+        ) {
+          return obj;
+        }
+        return {
+          ...obj,
+          smoothShading: patch.smoothShading,
+          ...(patch.creaseAngle !== undefined ? { creaseAngle: patch.creaseAngle } : {}),
+        };
+      });
+      commitObjects(next);
+    },
+    [commitObjects],
+  );
 
   const handleRenameObject = useCallback(
     (id: string, name: string) => {
@@ -1659,6 +1753,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           activeCameraId: activeCameraIdRef.current,
           animation: cloneAnimation(animationRef.current),
           environment: environmentRef.current,
+          environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
           terrain: cloneTerrain(terrainRef.current),
         };
       }
@@ -1946,6 +2041,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           activeCameraId: activeCameraIdRef.current,
           animation: cloneAnimation(animationRef.current),
           environment: environmentRef.current,
+          environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
           terrain: cloneTerrain(terrainRef.current),
         };
       }
@@ -2089,6 +2185,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           activeCameraId: activeCameraIdRef.current,
           animation: cloneAnimation(animationRef.current),
           environment: environmentRef.current,
+          environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
           terrain: cloneTerrain(terrainRef.current),
         };
       }
@@ -2195,7 +2292,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       if (!mod || !mod.enabled) return;
 
       const anchor = computeGroupRestCentroid(targetObjs);
-      const { nextObjects, createdIds } = bakeModifierOnObjects(
+      const { nextObjects, createdIds, warning } = bakeModifierOnObjects(
         list,
         targetObjs,
         mod,
@@ -2222,9 +2319,11 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
       }
       showNotice(
         'info',
-        createdIds.length > 0
-          ? `Applied ${mod.type} (${createdIds.length} permanent ${createdIds.length === 1 ? 'copy' : 'copies'}).`
-          : `Applied ${mod.type} permanently.`,
+        warning
+          ? `Applied ${mod.type}. ${warning}`
+          : createdIds.length > 0
+            ? `Applied ${mod.type} (${createdIds.length} permanent ${createdIds.length === 1 ? 'copy' : 'copies'}).`
+            : `Applied ${mod.type} permanently.`,
       );
     },
     [selectionInfo.primary, selectionInfo.selectedGroupId, selectionInfo.selectedIds, commitSceneState, commitObjects, showNotice],
@@ -2232,10 +2331,148 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
 
   const handleChangeEnvironment = useCallback(
     (nextEnv: EnvironmentPresetId) => {
-      if (nextEnv === environmentRef.current) return;
-      commitSceneState(objectsRef.current, animationRef.current, nextEnv);
+      if (nextEnv === environmentRef.current && !environmentSettingsRef.current) return;
+      commitSceneState(
+        objectsRef.current,
+        animationRef.current,
+        nextEnv,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        null,
+      );
     },
     [commitSceneState],
+  );
+
+  const handlePreviewEnvironmentSettings = useCallback(
+    (patch: Partial<EnvironmentSettings>) => {
+      if (!previewStartSnapshotRef.current) {
+        previewStartSnapshotRef.current = {
+          objects: cloneSceneObjects(objectsRef.current),
+          groupModifiers: cloneGroupModifiers(groupModifiersRef.current),
+          groupBuilders: cloneGroupBuilders(groupBuildersRef.current),
+          lights: cloneLights(lightsRef.current),
+          cameras: cloneCameras(camerasRef.current),
+          activeCameraId: activeCameraIdRef.current,
+          animation: cloneAnimation(animationRef.current),
+          environment: environmentRef.current,
+          environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
+          terrain: cloneTerrain(terrainRef.current),
+        };
+      }
+      const clean = sanitizeEnvironmentSettingsPatch(patch);
+      const next: EnvironmentSettings = {
+        ...(environmentSettingsRef.current ?? {}),
+        ...clean,
+      };
+      if ('customHdrAssetId' in patch && patch.customHdrAssetId === undefined) {
+        delete next.customHdrAssetId;
+      }
+      if ('customHdrName' in patch && patch.customHdrName === undefined) {
+        delete next.customHdrName;
+      }
+      const cleaned = Object.values(next).some((v) => v !== undefined) ? next : undefined;
+      environmentSettingsRef.current = cleaned;
+      setEnvironmentSettings(cleaned);
+      setIsDirty(true);
+      setSaveStatus('idle');
+    },
+    [],
+  );
+
+  const handleCommitEnvironmentSettings = useCallback(
+    (patch: Partial<EnvironmentSettings>) => {
+      const clean = sanitizeEnvironmentSettingsPatch(patch);
+      const next: EnvironmentSettings = {
+        ...(environmentSettingsRef.current ?? {}),
+        ...clean,
+      };
+      if ('customHdrAssetId' in patch && patch.customHdrAssetId === undefined) {
+        delete next.customHdrAssetId;
+      }
+      if ('customHdrName' in patch && patch.customHdrName === undefined) {
+        delete next.customHdrName;
+      }
+      const hasAny = Object.values(next).some((v) => v !== undefined);
+      commitSceneState(
+        objectsRef.current,
+        animationRef.current,
+        environmentRef.current,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        hasAny ? next : null,
+      );
+    },
+    [commitSceneState],
+  );
+
+  const handleResetEnvironmentSettings = useCallback(() => {
+    if (!environmentSettingsRef.current) return;
+    commitSceneState(
+      objectsRef.current,
+      animationRef.current,
+      environmentRef.current,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      null,
+    );
+  }, [commitSceneState]);
+
+  const handleUploadCustomHdr = useCallback(
+    async (file: File) => {
+      const lower = file.name.toLowerCase();
+      if (!lower.endsWith('.hdr')) {
+        showNotice('error', 'Please choose a .hdr image file.');
+        return;
+      }
+      if (file.size > MAX_HDR_BYTES) {
+        const mb = Math.round(MAX_HDR_BYTES / (1024 * 1024));
+        showNotice('error', `HDR file is too large. Max size is ${mb} MB.`);
+        return;
+      }
+      const activeMeta = projectMetaRef.current;
+      if (!activeMeta) return;
+      setHdrUploading(true);
+      try {
+        const data = await file.arrayBuffer();
+        const assetId = createId('hdr');
+        await saveAsset({
+          id: assetId,
+          projectId: activeMeta.id,
+          kind: 'hdr',
+          name: file.name,
+          mimeType: 'application/octet-stream',
+          data,
+          createdAt: Date.now(),
+        });
+        handleCommitEnvironmentSettings({
+          backgroundMode: 'customHdr',
+          customHdrAssetId: assetId,
+          customHdrName: file.name,
+        });
+        showNotice('info', `Loaded sky: ${file.name}`);
+      } catch (err) {
+        showNotice(
+          'error',
+          err instanceof Error ? err.message : 'Could not save the .hdr file.',
+        );
+      } finally {
+        setHdrUploading(false);
+      }
+    },
+    [handleCommitEnvironmentSettings, showNotice],
   );
 
   const handleDuplicate = useCallback(() => {
@@ -2341,6 +2578,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
+        environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
         terrain: cloneTerrain(terrainRef.current),
       },
       ...prevFuture,
@@ -2356,6 +2594,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         : null;
     const restoredAnim = cloneAnimation(previous.animation);
     const restoredEnv = previous.environment ?? 'day';
+    const restoredEnvSettings = cloneEnvironmentSettings(previous.environmentSettings);
     const restoredTerrain = cloneTerrain(previous.terrain);
     objectsRef.current = restoredObjs;
     groupModifiersRef.current = restoredGroupMods;
@@ -2365,6 +2604,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     activeCameraIdRef.current = restoredActiveCam;
     animationRef.current = restoredAnim;
     environmentRef.current = restoredEnv;
+    environmentSettingsRef.current = restoredEnvSettings;
     terrainRef.current = restoredTerrain;
     setObjects(restoredObjs);
     setGroupModifiers(restoredGroupMods);
@@ -2374,6 +2614,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     setActiveCameraId(restoredActiveCam);
     setAnimation(restoredAnim);
     setEnvironment(restoredEnv);
+    setEnvironmentSettings(restoredEnvSettings);
     setTerrain(restoredTerrain);
     setSelectedId((curr) =>
       curr && restoredObjs.some((o) => o.id === curr) ? curr : null,
@@ -2413,6 +2654,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
+        environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
         terrain: cloneTerrain(terrainRef.current),
       },
     ]);
@@ -2427,6 +2669,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         : null;
     const restoredAnim = cloneAnimation(nextState.animation);
     const restoredEnv = nextState.environment ?? 'day';
+    const restoredEnvSettings = cloneEnvironmentSettings(nextState.environmentSettings);
     const restoredTerrain = cloneTerrain(nextState.terrain);
     objectsRef.current = restoredObjs;
     groupModifiersRef.current = restoredGroupMods;
@@ -2436,6 +2679,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     activeCameraIdRef.current = restoredActiveCam;
     animationRef.current = restoredAnim;
     environmentRef.current = restoredEnv;
+    environmentSettingsRef.current = restoredEnvSettings;
     terrainRef.current = restoredTerrain;
     setObjects(restoredObjs);
     setGroupModifiers(restoredGroupMods);
@@ -2445,6 +2689,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
     setActiveCameraId(restoredActiveCam);
     setAnimation(restoredAnim);
     setEnvironment(restoredEnv);
+    setEnvironmentSettings(restoredEnvSettings);
     setTerrain(restoredTerrain);
     setSelectedId((curr) =>
       curr && restoredObjs.some((o) => o.id === curr) ? curr : null,
@@ -2528,6 +2773,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
+        environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
         terrain: cloneTerrain(terrainRef.current),
       };
     }
@@ -2572,6 +2818,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
+        environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
         terrain: cloneTerrain(baselineBeforeStroke),
       };
       setPast((h) => {
@@ -2724,6 +2971,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
             activeCameraId: activeCameraIdRef.current,
             animation: cloneAnimation(animationRef.current),
             environment: environmentRef.current,
+            environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
             terrain: cloneTerrain(terrainRef.current),
           };
         }
@@ -2876,6 +3124,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
+        environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
         terrain: cloneTerrain(terrainRef.current),
       };
     }
@@ -2996,6 +3245,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
+        environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
         terrain: cloneTerrain(terrainRef.current),
       };
     }
@@ -3215,6 +3465,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           activeCameraId: activeCameraIdRef.current,
           animation: cloneAnimation(animationRef.current),
           environment: environmentRef.current,
+          environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
           terrain: cloneTerrain(terrainRef.current),
           thumbnail,
         };
@@ -3732,9 +3983,22 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         },
         getAnimation: () => animationRef.current,
         getEnvironment: () => environmentRef.current,
+        getEnvironmentSettings: () => environmentSettingsRef.current,
         setEnvironment: (nextEnv) => {
           environmentRef.current = nextEnv;
+          environmentSettingsRef.current = undefined;
           setEnvironment(nextEnv);
+          setEnvironmentSettings(undefined);
+          setIsDirty(true);
+          setSaveStatus('idle');
+          aiTaskMutatedRef.current = true;
+        },
+        setEnvironmentSettings: (nextEnv, nextSettings) => {
+          const cloned = cloneEnvironmentSettings(nextSettings);
+          environmentRef.current = nextEnv;
+          environmentSettingsRef.current = cloned;
+          setEnvironment(nextEnv);
+          setEnvironmentSettings(cloned);
           setIsDirty(true);
           setSaveStatus('idle');
           aiTaskMutatedRef.current = true;
@@ -3977,6 +4241,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         activeCameraId: activeCameraIdRef.current,
         animation: cloneAnimation(animationRef.current),
         environment: environmentRef.current,
+        environmentSettings: cloneEnvironmentSettings(environmentSettingsRef.current),
         terrain: cloneTerrain(terrainRef.current),
       };
       aiTaskMutatedRef.current = false;
@@ -4007,6 +4272,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         getTerrain: () => terrainRef.current,
         getAnimation: () => animationRef.current,
         getEnvironment: () => environmentRef.current,
+        getEnvironmentSettings: () => environmentSettingsRef.current,
         getCameraPose: () =>
           canvasRef.current?.getCameraPose() ?? {
             position: [7, 5.5, 9],
@@ -4292,6 +4558,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           }
           settings={settings}
           environment={environment}
+          environmentSettings={environmentSettings}
           animateMode={animateMode}
           animation={animation}
           playheadTime={playheadTime}
@@ -4772,6 +5039,13 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                   onDeleteCamera={handleDeleteCamera}
                   onAddSwitchToAnimation={handleAddSwitchToAnimationFromSheet}
                   onChangeEnvironment={handleChangeEnvironment}
+                  environmentSettings={environmentSettings}
+                  hdrUploading={hdrUploading}
+                  onPreviewEnvironmentSettings={handlePreviewEnvironmentSettings}
+                  onCommitEnvironmentSettingsPreview={handleCommitObjectPreview}
+                  onCommitEnvironmentSettings={handleCommitEnvironmentSettings}
+                  onResetEnvironmentSettings={handleResetEnvironmentSettings}
+                  onUploadCustomHdr={handleUploadCustomHdr}
                   onChangeSettings={(next: StudioSettings) => {
                     setSettings(next);
                     saveStudioSettings(next);
@@ -4842,6 +5116,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                   onStartRedrawPath={handleStartRedrawPath}
                   onSelectGroupPart={handleSelectSinglePartFromList}
                   onPreviewGroupTransform={handlePreviewGroupTransform}
+                  onPreviewGroupShading={handlePreviewGroupShading}
+                  onCommitGroupShading={handleCommitGroupShading}
                   groupBuilder={
                     selectionInfo.selectedGroupId && !editPartMode
                       ? (groupBuilders[selectionInfo.selectedGroupId] ?? null)
@@ -5051,6 +5327,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               onStartRedrawPath={handleStartRedrawPath}
               onSelectGroupPart={handleSelectSinglePartFromList}
               onPreviewGroupTransform={handlePreviewGroupTransform}
+              onPreviewGroupShading={handlePreviewGroupShading}
+              onCommitGroupShading={handleCommitGroupShading}
               groupBuilder={
                 selectionInfo.selectedGroupId && !editPartMode
                   ? (groupBuilders[selectionInfo.selectedGroupId] ?? null)
@@ -5140,6 +5418,13 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               onDeleteCamera={handleDeleteCamera}
               onAddSwitchToAnimation={handleAddSwitchToAnimationFromSheet}
               onChangeEnvironment={handleChangeEnvironment}
+              environmentSettings={environmentSettings}
+              hdrUploading={hdrUploading}
+              onPreviewEnvironmentSettings={handlePreviewEnvironmentSettings}
+              onCommitEnvironmentSettingsPreview={handleCommitObjectPreview}
+              onCommitEnvironmentSettings={handleCommitEnvironmentSettings}
+              onResetEnvironmentSettings={handleResetEnvironmentSettings}
+              onUploadCustomHdr={handleUploadCustomHdr}
               onChangeSettings={(next: StudioSettings) => {
                 setSettings(next);
                 saveStudioSettings(next);

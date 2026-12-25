@@ -277,6 +277,7 @@ const _envSkyPresetMap: Record<
   sunset: { zenith: '#3a3570', horizon: '#f6a868', sunGlow: 1.25 },
   night: { zenith: '#081022', horizon: '#1e3050', sunGlow: 0.48 },
   studio: { zenith: '#c9d6e8', horizon: '#eef3f9', sunGlow: 0.65 },
+  blender: { zenith: '#3f3f3f', horizon: '#525252', sunGlow: 0.4 },
 };
 
 /**

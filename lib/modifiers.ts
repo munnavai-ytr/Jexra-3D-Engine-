@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { mergeVertices, toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
+import { LoopSubdivision } from 'three-subdivide';
 import {
   ArrayModifier,
   BevelModifier,
@@ -7,11 +9,24 @@ import {
   MirrorModifier,
   ModifierAxis,
   ModifierItem,
+  PrimitiveShapeType,
   QualityLevel,
   SceneObject,
+  SubdivisionModifier,
   Vec3Tuple,
 } from '@/types/scene';
-import { createId, duplicateSceneObject, roundNum, roundVec3 } from '@/lib/scene-helpers';
+import {
+  createId,
+  duplicateSceneObject,
+  isPrimitiveType,
+  roundNum,
+  roundVec3,
+} from '@/lib/scene-helpers';
+import { createProceduralGeometry } from '@/lib/procedural-shapes';
+import { buildGeometryFromEditableMesh, weldBufferGeometry } from '@/lib/editable-mesh';
+
+export const SUBDIVISION_MAX_TRIANGLES = 24000;
+export const DEFAULT_CREASE_ANGLE = 35;
 
 export interface ModifierSupportInfo {
   supported: boolean;
@@ -19,6 +34,12 @@ export interface ModifierSupportInfo {
 }
 
 const BEVELABLE_TYPES = new Set<string>(['cube', 'roundedBox', 'wedge']);
+
+export function canSubdivideObject(obj: SceneObject): boolean {
+  if (obj.editableMesh) return true;
+  if (obj.type === 'ground' || obj.type === 'water') return false;
+  return isPrimitiveType(obj.type);
+}
 
 export function getModifierSupport(
   type: ModifierItem['type'],
@@ -33,6 +54,16 @@ export function getModifierSupport(
       return {
         supported: false,
         reason: 'Bevel works on Cube, Round Box, and Wedge shapes.',
+      };
+    }
+    return { supported: true };
+  }
+  if (type === 'subdivision') {
+    const hasCompatible = objects.some(canSubdivideObject);
+    if (!hasCompatible) {
+      return {
+        supported: false,
+        reason: 'Subdivision works on basic shapes and editable meshes.',
       };
     }
     return { supported: true };
@@ -66,6 +97,14 @@ export function createDefaultModifier(
       radius: 2.2,
       angle: 360,
       axis: 'y',
+    };
+  }
+  if (type === 'subdivision') {
+    return {
+      id: createId('mod_sub'),
+      type: 'subdivision',
+      enabled: true,
+      levels: 1,
     };
   }
   return {
@@ -111,6 +150,9 @@ export function serializeModifiersSignature(list: ModifierItem[] | undefined): s
       if (m.type === 'array') {
         return `arr:${m.id}:${m.enabled ? 1 : 0}:${m.mode}:${m.count}:${m.offset.join(',')}:${m.radius}:${m.angle}:${m.axis}`;
       }
+      if (m.type === 'subdivision') {
+        return `sub:${m.id}:${m.enabled ? 1 : 0}:${m.levels}`;
+      }
       return `bev:${m.id}:${m.enabled ? 1 : 0}:${m.radius}:${m.segments}`;
     })
     .join(';');
@@ -124,6 +166,282 @@ export function getActiveBevelModifier(list: ModifierItem[] | undefined): BevelM
     if (m.type === 'bevel' && m.enabled) return m;
   }
   return null;
+}
+
+export function getActiveSubdivisionModifier(
+  list: ModifierItem[] | undefined,
+): SubdivisionModifier | null {
+  if (!list || list.length === 0) return null;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (m.type === 'subdivision' && m.enabled) return m;
+  }
+  return null;
+}
+
+export function getGeometryModifiersInOrder(
+  list: ModifierItem[] | undefined,
+): Array<BevelModifier | SubdivisionModifier> {
+  if (!list || list.length === 0) return [];
+  const out: Array<BevelModifier | SubdivisionModifier> = [];
+  for (const m of list) {
+    if (!m.enabled) continue;
+    if (m.type === 'bevel' || m.type === 'subdivision') {
+      out.push(m);
+    }
+  }
+  return out;
+}
+
+export function countGeometryTriangles(geo: THREE.BufferGeometry): number {
+  const idx = geo.getIndex();
+  if (idx) return Math.floor(idx.count / 3);
+  const pos = geo.getAttribute('position');
+  return pos ? Math.floor(pos.count / 3) : 0;
+}
+
+function ensureTriplanarUvs(geo: THREE.BufferGeometry): void {
+  if (geo.getAttribute('uv')) return;
+  const pos = geo.getAttribute('position');
+  if (!pos) return;
+  let norm = geo.getAttribute('normal');
+  if (!norm) {
+    geo.computeVertexNormals();
+    norm = geo.getAttribute('normal');
+  }
+  const uvs = new Float32Array(pos.count * 2);
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const ax = norm ? Math.abs(norm.getX(i)) : 0;
+    const ay = norm ? Math.abs(norm.getY(i)) : 1;
+    const az = norm ? Math.abs(norm.getZ(i)) : 0;
+    if (ay >= ax && ay >= az) {
+      uvs[i * 2] = x + 0.5;
+      uvs[i * 2 + 1] = z + 0.5;
+    } else if (ax >= ay && ax >= az) {
+      uvs[i * 2] = z + 0.5;
+      uvs[i * 2 + 1] = y + 0.5;
+    } else {
+      uvs[i * 2] = x + 0.5;
+      uvs[i * 2 + 1] = y + 0.5;
+    }
+  }
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+}
+
+export interface SubdivisionResult {
+  geometry: THREE.BufferGeometry;
+  capped: boolean;
+  appliedLevels: number;
+  requestedLevels: number;
+  triangles: number;
+  message?: string;
+}
+
+/**
+ * Applies Loop subdivision (levels 1..3) with seam welding so primitives and editable meshes
+ * smooth organically like Blender's Subdivision Surface modifier.
+ * Stops before exceeding maxTriangles to keep mid-range Android phones responsive.
+ */
+export function applySubdivisionToGeometry(
+  sourceGeo: THREE.BufferGeometry,
+  levels: number,
+  maxTriangles = SUBDIVISION_MAX_TRIANGLES,
+): SubdivisionResult {
+  const requestedLevels = Math.max(1, Math.min(3, Math.round(levels)));
+  const startTris = countGeometryTriangles(sourceGeo);
+
+  if (startTris === 0 || startTris * 4 > maxTriangles) {
+    const fallback = sourceGeo.clone();
+    return {
+      geometry: fallback,
+      capped: true,
+      appliedLevels: 0,
+      requestedLevels,
+      triangles: startTris,
+      message: 'Triangle limit reached — kept base detail for smooth mobile speed.',
+    };
+  }
+
+  // Strip normal & UV before welding so split face corners (cube, cylinder, cone, editable mesh)
+  // join into a true closed manifold and subdivide smoothly without cracking open.
+  const nonIndexed = sourceGeo.index ? sourceGeo.toNonIndexed() : sourceGeo.clone();
+  nonIndexed.deleteAttribute('normal');
+  nonIndexed.deleteAttribute('uv');
+  nonIndexed.deleteAttribute('color');
+  let working: THREE.BufferGeometry = mergeVertices(nonIndexed, 1e-4);
+  nonIndexed.dispose();
+
+  let appliedLevels = 0;
+  let capped = false;
+
+  for (let i = 0; i < requestedLevels; i++) {
+    const currentTris = countGeometryTriangles(working);
+    if (currentTris * 4 > maxTriangles) {
+      capped = true;
+      break;
+    }
+    const next = LoopSubdivision.modify(working, 1, {
+      split: false,
+      uvSmooth: false,
+      preserveEdges: false,
+      flatOnly: false,
+      maxTriangles,
+    });
+    const nextTris = countGeometryTriangles(next);
+    if (next === working) {
+      capped = true;
+      break;
+    }
+    if (nextTris > maxTriangles) {
+      next.dispose();
+      capped = true;
+      break;
+    }
+    working.dispose();
+    working = next;
+    appliedLevels++;
+  }
+
+  working.computeVertexNormals();
+  ensureTriplanarUvs(working);
+  working.computeBoundingBox();
+  working.computeBoundingSphere();
+
+  const triangles = countGeometryTriangles(working);
+  const message = capped
+    ? appliedLevels === 0
+      ? 'Triangle limit reached — kept base detail for smooth mobile speed.'
+      : `Triangle limit reached — capped at level ${appliedLevels} for smooth mobile speed.`
+    : undefined;
+
+  return {
+    geometry: working,
+    capped,
+    appliedLevels,
+    requestedLevels,
+    triangles,
+    message,
+  };
+}
+
+/**
+ * Applies Blender-like Flat or Smooth (creased normals) shading to a BufferGeometry.
+ * When smoothShading is undefined, returns the geometry untouched so existing objects stay unchanged.
+ */
+export function applySmoothShadingToGeometry(
+  geo: THREE.BufferGeometry,
+  smoothShading: boolean | undefined,
+  creaseAngleDeg = DEFAULT_CREASE_ANGLE,
+): THREE.BufferGeometry {
+  if (smoothShading === undefined) return geo;
+
+  if (!smoothShading) {
+    const flatGeo = geo.index ? geo.toNonIndexed() : geo;
+    flatGeo.computeVertexNormals();
+    flatGeo.computeBoundingBox();
+    flatGeo.computeBoundingSphere();
+    return flatGeo;
+  }
+
+  const clampedDeg = Math.max(1, Math.min(180, Number.isFinite(creaseAngleDeg) ? creaseAngleDeg : DEFAULT_CREASE_ANGLE));
+  const creased = toCreasedNormals(geo, THREE.MathUtils.degToRad(clampedDeg));
+  creased.computeBoundingBox();
+  creased.computeBoundingSphere();
+  return creased;
+}
+
+/**
+ * Applies Flat / Smooth shading override across all non-water meshes in a 3D object or group.
+ */
+export function applySmoothShadingToObject(
+  obj: THREE.Object3D,
+  smoothShading: boolean | undefined,
+  creaseAngleDeg = DEFAULT_CREASE_ANGLE,
+): void {
+  if (smoothShading === undefined) return;
+  obj.traverse((node) => {
+    if (!(node instanceof THREE.Mesh)) return;
+    if (node.userData.isWaterShader) return;
+    const prev = node.geometry;
+    if (!(prev instanceof THREE.BufferGeometry)) return;
+    const next = applySmoothShadingToGeometry(prev, smoothShading, creaseAngleDeg);
+    if (next !== prev) {
+      node.geometry = next;
+      prev.dispose();
+    }
+  });
+}
+
+export interface SubdivisionCapStatus {
+  capped: boolean;
+  appliedLevels: number;
+  requestedLevels: number;
+  triangles: number;
+  message?: string;
+}
+
+/**
+ * Estimates whether a subdivision modifier hits the Android-safe triangle cap on targetObjects.
+ */
+export function estimateSubdivisionStatus(
+  targetObjects: SceneObject[],
+  levels: number,
+  quality: QualityLevel = 'low',
+  maxTriangles = SUBDIVISION_MAX_TRIANGLES,
+): SubdivisionCapStatus {
+  const requestedLevels = Math.max(1, Math.min(3, Math.round(levels)));
+  let worstCapped = false;
+  let minApplied = requestedLevels;
+  let maxTris = 0;
+  let message: string | undefined;
+
+  for (const obj of targetObjects) {
+    if (!canSubdivideObject(obj)) continue;
+    let baseTris = 0;
+    if (obj.editableMesh) {
+      for (const face of obj.editableMesh.faces) {
+        if (face.length >= 3) baseTris += face.length - 2;
+      }
+    } else if (isPrimitiveType(obj.type)) {
+      const geo = createProceduralGeometry(obj.type as PrimitiveShapeType, quality, obj.shapeParams);
+      baseTris = countGeometryTriangles(geo);
+      geo.dispose();
+    }
+    let projected = baseTris;
+    let applied = 0;
+    let capped = false;
+    for (let i = 0; i < requestedLevels; i++) {
+      if (projected === 0 || projected * 4 > maxTriangles) {
+        capped = true;
+        break;
+      }
+      projected *= 4;
+      applied++;
+    }
+    if (projected > maxTris) maxTris = projected;
+    if (capped) {
+      worstCapped = true;
+      if (applied < minApplied) minApplied = applied;
+    }
+  }
+
+  if (worstCapped) {
+    message =
+      minApplied === 0
+        ? 'Triangle limit reached — kept base detail for smooth mobile speed.'
+        : `Triangle limit reached — capped at level ${minApplied} for smooth mobile speed.`;
+  }
+
+  return {
+    capped: worstCapped,
+    appliedLevels: worstCapped ? minApplied : requestedLevels,
+    requestedLevels,
+    triangles: maxTris,
+    message,
+  };
 }
 
 /**
@@ -217,7 +535,7 @@ export function evaluateModifierInstances(
   const MAX_INSTANCES = 48;
 
   for (const mod of modifiers) {
-    if (!mod.enabled || mod.type === 'bevel') continue;
+    if (!mod.enabled || mod.type === 'bevel' || mod.type === 'subdivision') continue;
 
     if (mod.type === 'mirror') {
       const next: ModifierTransformInstance[] = [];
@@ -376,7 +694,8 @@ export function bakeModifierOnObjects(
   anchorWorldPos: Vec3Tuple,
   isGroup: boolean,
   groupId?: string,
-): { nextObjects: SceneObject[]; createdIds: string[] } {
+  quality: QualityLevel = 'low',
+): { nextObjects: SceneObject[]; createdIds: string[]; warning?: string } {
   if (!modifier.enabled) {
     return { nextObjects: allObjects, createdIds: [] };
   }
@@ -393,6 +712,32 @@ export function bakeModifierOnObjects(
       return obj;
     });
     return { nextObjects, createdIds };
+  }
+
+  if (modifier.type === 'subdivision') {
+    const targetIds = new Set(targetObjects.map((o) => o.id));
+    let warning: string | undefined;
+    const nextObjects = allObjects.map((obj) => {
+      if (!targetIds.has(obj.id) || !canSubdivideObject(obj)) return obj;
+      const baseGeo = obj.editableMesh
+        ? buildGeometryFromEditableMesh(obj.editableMesh)
+        : createProceduralGeometry(obj.type as PrimitiveShapeType, quality, obj.shapeParams);
+      const subRes = applySubdivisionToGeometry(baseGeo, modifier.levels, SUBDIVISION_MAX_TRIANGLES);
+      baseGeo.dispose();
+      if (subRes.capped && subRes.message) {
+        warning = subRes.message;
+      }
+      const welded = weldBufferGeometry(subRes.geometry);
+      subRes.geometry.dispose();
+      if (obj.editableMesh?.smoothCreaseAngle !== undefined) {
+        welded.smoothCreaseAngle = obj.editableMesh.smoothCreaseAngle;
+      }
+      return {
+        ...obj,
+        editableMesh: welded,
+      };
+    });
+    return { nextObjects, createdIds, ...(warning ? { warning } : {}) };
   }
 
   const instances = evaluateModifierInstances([modifier], anchorWorldPos);
@@ -457,6 +802,9 @@ export function formatModifierSummary(mod: ModifierItem): string {
       return `Linear ×${mod.count}`;
     }
     return `Circular ×${mod.count} · r=${roundNum(mod.radius, 1)}m`;
+  }
+  if (mod.type === 'subdivision') {
+    return `Level ${Math.max(1, Math.min(3, Math.round(mod.levels)))}`;
   }
   return `r=${roundNum(mod.radius, 2)} · ${mod.segments} seg`;
 }
@@ -545,6 +893,19 @@ export function sanitizeBevelPatch(
       : {}),
     ...(typeof patch.segments === 'number' && Number.isFinite(patch.segments)
       ? { segments: Math.max(1, Math.min(5, Math.round(patch.segments))) }
+      : {}),
+  };
+}
+
+export function sanitizeSubdivisionPatch(
+  mod: SubdivisionModifier,
+  patch: Partial<SubdivisionModifier>,
+): SubdivisionModifier {
+  return {
+    ...mod,
+    ...(patch.enabled !== undefined ? { enabled: Boolean(patch.enabled) } : {}),
+    ...(typeof patch.levels === 'number' && Number.isFinite(patch.levels)
+      ? { levels: Math.max(1, Math.min(3, Math.round(patch.levels))) }
       : {}),
   };
 }

@@ -12,12 +12,14 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   CameraNavMode,
   EditModeState,
   EditableMeshData,
   EnvironmentPresetId,
+  EnvironmentSettings,
   GroupBuildersMap,
   GroupModifiersMap,
   MaterialOverride,
@@ -82,15 +84,22 @@ import {
   serializeMaterialOverrideKey,
 } from '@/lib/materials-library';
 import {
+  DEFAULT_CREASE_ANGLE,
+  SUBDIVISION_MAX_TRIANGLES,
+  applySmoothShadingToGeometry,
+  applySmoothShadingToObject,
+  applySubdivisionToGeometry,
   createBeveledGeometry,
   evaluateModifierInstances,
-  getActiveBevelModifier,
+  getGeometryModifiersInOrder,
   serializeModifiersSignature,
 } from '@/lib/modifiers';
 import { createProceduralGeometry } from '@/lib/procedural-shapes';
 import {
+  createCustomGradientSkyTexture,
   createGradientSkyTexture,
   getEnvironmentPreset,
+  resolveEnvironmentConfig,
 } from '@/lib/environment-presets';
 import {
   CC0HdriKey,
@@ -197,6 +206,7 @@ interface SceneCanvasProps {
   transformMode: TransformMode | null;
   settings: StudioSettings;
   environment?: EnvironmentPresetId;
+  environmentSettings?: EnvironmentSettings;
   animateMode?: boolean;
   animation?: SceneAnimation | null;
   playheadTime?: number;
@@ -332,12 +342,35 @@ function createPrimitiveMesh(
   const ov = item.materialOverride;
   const isWaterSurface = item.type === 'water' || matPreset === 'water';
   const isGroundSurface = item.type === 'ground';
-  const activeBevel = getActiveBevelModifier(getCombinedModifiersForItem(item, groupModifiers));
-  const geo = item.editableMesh
-    ? buildGeometryFromEditableMesh(item.editableMesh)
-    : activeBevel && (item.type === 'cube' || item.type === 'roundedBox' || item.type === 'wedge')
-      ? createBeveledGeometry(item.type, activeBevel, quality)
-      : createProceduralGeometry(item.type as PrimitiveShapeType, quality, item.shapeParams);
+  const geoMods = isWaterSurface || isGroundSurface
+    ? []
+    : getGeometryModifiersInOrder(getCombinedModifiersForItem(item, groupModifiers));
+  const overrideShading =
+    item.smoothShading === undefined ? undefined : item.smoothShading ? 'smooth' : 'flat';
+
+  let geo = item.editableMesh
+    ? buildGeometryFromEditableMesh(item.editableMesh, overrideShading, item.creaseAngle)
+    : createProceduralGeometry(item.type as PrimitiveShapeType, quality, item.shapeParams);
+  let didSubdivide = false;
+
+  for (const gMod of geoMods) {
+    if (gMod.type === 'bevel') {
+      if (
+        !item.editableMesh &&
+        !didSubdivide &&
+        (item.type === 'cube' || item.type === 'roundedBox' || item.type === 'wedge')
+      ) {
+        const bevGeo = createBeveledGeometry(item.type, gMod, quality);
+        geo.dispose();
+        geo = bevGeo;
+      }
+    } else if (gMod.type === 'subdivision') {
+      const subRes = applySubdivisionToGeometry(geo, gMod.levels, SUBDIVISION_MAX_TRIANGLES);
+      geo.dispose();
+      geo = subRes.geometry;
+      didSubdivide = true;
+    }
+  }
 
   if (
     !item.editableMesh &&
@@ -351,6 +384,14 @@ function createPrimitiveMesh(
       item.scale,
       getMaterialTileSize(matPreset),
     );
+  }
+
+  if (!isWaterSurface && (!item.editableMesh || didSubdivide) && item.smoothShading !== undefined) {
+    const shadedGeo = applySmoothShadingToGeometry(geo, item.smoothShading, item.creaseAngle);
+    if (shadedGeo !== geo) {
+      geo.dispose();
+      geo = shadedGeo;
+    }
   }
 
   let mat: THREE.Material;
@@ -459,8 +500,22 @@ function getBuildSignature(
     const matPreset: MaterialPresetId = item.material ?? 'matte';
     const isWaterSurface = item.type === 'water' || matPreset === 'water';
     const isGroundSurface = item.type === 'ground';
-    const bevel = getActiveBevelModifier(getCombinedModifiersForItem(item, groupModifiers));
-    const bevelKey = bevel ? `b:${bevel.radius}:${bevel.segments}` : '';
+    const geoMods = isWaterSurface || isGroundSurface
+      ? []
+      : getGeometryModifiersInOrder(getCombinedModifiersForItem(item, groupModifiers));
+    const geoModsKey = geoMods
+      .map((m) =>
+        m.type === 'bevel'
+          ? `b:${m.radius}:${m.segments}`
+          : `s:${m.levels}`,
+      )
+      .join('|');
+    const smoothKey =
+      item.smoothShading === undefined
+        ? ''
+        : item.smoothShading
+          ? `sm:${Math.round(item.creaseAngle ?? DEFAULT_CREASE_ANGLE)}`
+          : 'fl';
     const meshKey = item.editableMesh
       ? `em:${serializeEditableMeshSignature(item.editableMesh)}`
       : '';
@@ -475,7 +530,7 @@ function getBuildSignature(
         ? `${Math.round(item.scale[0] * 10)}_${Math.round(item.scale[1] * 10)}_${Math.round(item.scale[2] * 10)}`
         : '';
     const spKey = serializeShapeParamsKey(item.shapeParams);
-    return `prim:${item.type}:${matPreset}:${item.color.trim().toLowerCase()}:${quality}:${scaleKey}:${ovKey}:${customTexLoaded ? '1' : '0'}:${bevelKey}:${meshKey}:${spKey}`;
+    return `prim:${item.type}:${matPreset}:${item.color.trim().toLowerCase()}:${quality}:${scaleKey}:${ovKey}:${customTexLoaded ? '1' : '0'}:${geoModsKey}:${smoothKey}:${meshKey}:${spKey}`;
   }
   if (item.type === 'text') {
     const bangla = Boolean(item.isBangla || (item.text && hasBanglaText(item.text)));
@@ -496,8 +551,20 @@ function getBuildSignature(
   }
   if (isSmartBuilderType(item.type)) {
     const meshKey = item.editableMesh ? serializeEditableMeshSignature(item.editableMesh) : '';
+    const geoModsKey = item.editableMesh
+      ? getGeometryModifiersInOrder(getCombinedModifiersForItem(item, groupModifiers))
+          .filter((m) => m.type === 'subdivision')
+          .map((m) => `s:${m.levels}`)
+          .join('|')
+      : '';
+    const smoothKey =
+      item.smoothShading === undefined
+        ? ''
+        : item.smoothShading
+          ? `sm:${Math.round(item.creaseAngle ?? DEFAULT_CREASE_ANGLE)}`
+          : 'fl';
     const isTerrainBound = item.type === 'road' || item.type === 'fence';
-    return `sb:${item.type}:${quality}:${meshKey}:${serializeSmartBuilderSignature(item)}:${isTerrainBound ? (terrainWaterSig ?? '') : ''}:${Math.round(item.position[0] * 4)}_${Math.round(item.position[1] * 4)}_${Math.round(item.position[2] * 4)}_${Math.round((item.rotation[1] || 0) * 100)}`;
+    return `sb:${item.type}:${quality}:${meshKey}:${geoModsKey}:${smoothKey}:${serializeSmartBuilderSignature(item)}:${isTerrainBound ? (terrainWaterSig ?? '') : ''}:${Math.round(item.position[0] * 4)}_${Math.round(item.position[1] * 4)}_${Math.round(item.position[2] * 4)}_${Math.round((item.rotation[1] || 0) * 100)}`;
   }
   return `glb:${item.assetId ?? ''}:${item.autoGrounded ? 'g' : 'c'}`;
 }
@@ -603,6 +670,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       transformMode,
       settings,
       environment = 'day',
+      environmentSettings,
       animateMode = false,
       animation = null,
       playheadTime = 0,
@@ -657,6 +725,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     const transformModeRef = useRef(transformMode);
     const settingsRef = useRef(settings);
     const environmentRef = useRef<EnvironmentPresetId>(environment);
+    const environmentSettingsRef = useRef<EnvironmentSettings | undefined>(environmentSettings);
     const animateModeRef = useRef(animateMode);
     const animationRef = useRef(animation);
     const playheadTimeRef = useRef(playheadTime);
@@ -691,6 +760,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
     transformModeRef.current = transformMode;
     settingsRef.current = settings;
     environmentRef.current = environment;
+    environmentSettingsRef.current = environmentSettings;
     animateModeRef.current = animateMode;
     animationRef.current = animation;
     playheadTimeRef.current = playheadTime;
@@ -824,6 +894,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       pmremGenerator.compileEquirectangularShader();
       const envTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
       const hdriEnvTargets = new Map<CC0HdriKey, THREE.WebGLRenderTarget>();
+      const customHdrLoader = new HDRLoader();
+      const customHdrCache = new Map<string, { tex: THREE.DataTexture; pmrem: THREE.WebGLRenderTarget }>();
+      const requestedCustomHdrs = new Set<string>();
       scene.environment = envTarget.texture;
       scene.environmentIntensity = initialEnv.envIntensity;
 
@@ -939,8 +1012,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       };
 
       const syncWaterEnvUniforms = () => {
-        const preset = getEnvironmentPreset(environmentRef.current);
-        const sky = getWaterSkyColorsForEnv(preset);
+        const resolved = resolveEnvironmentConfig(environmentRef.current, environmentSettingsRef.current);
+        const sky = getWaterSkyColorsForEnv(resolved.preset);
         waterSharedUniforms.uSkyZenith.value.copy(sky.zenith);
         if (scene.fog instanceof THREE.Fog) {
           waterSharedUniforms.uSkyHorizon.value.copy(scene.fog.color);
@@ -949,12 +1022,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           waterSharedUniforms.uFogFar.value = scene.fog.far;
         } else {
           waterSharedUniforms.uSkyHorizon.value.copy(sky.horizon);
-          waterSharedUniforms.uFogColor.value.set(preset.fogColor);
-          waterSharedUniforms.uFogNear.value = preset.fogNear;
-          waterSharedUniforms.uFogFar.value = preset.fogFar;
+          waterSharedUniforms.uFogColor.value.set(resolved.fogColor);
+          waterSharedUniforms.uFogNear.value = 9999;
+          waterSharedUniforms.uFogFar.value = 10000;
         }
-        waterSharedUniforms.uSunDir.value.set(...preset.sunPosition).normalize();
-        waterSharedUniforms.uSunColor.value.set(preset.sunColor);
+        waterSharedUniforms.uSunDir.value.set(...resolved.sunPosition).normalize();
+        waterSharedUniforms.uSunColor.value.set(resolved.sunColor);
         waterSharedUniforms.uSunIntensity.value = sky.sunIntensity;
         waterSharedUniforms.uEnvMap.value = activeWaterEnvTex;
         waterSharedUniforms.uUseEnvMap.value = activeWaterEnvTex ? 1.0 : 0.0;
@@ -1147,7 +1220,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       // Large circular anti-tiling ground disc (hidden when seamless 500x500 3D Terrain is enabled)
       const groundGeo = new THREE.CircleGeometry(620, 96);
       const terrainUniformsRef: { current: TerrainUniformRefs | null } = { current: null };
-      const groundPair = matLib.getGroundTexture(initialEnv.groundKind);
+      const groundPair = matLib.getGroundTexture(
+        initialEnv.groundKind === 'solid' ? 'concrete' : initialEnv.groundKind,
+      );
       let groundMat = createAntiTilingTerrainMaterial(initialEnv, groundPair, terrainUniformsRef);
       if (terrainUniformsRef.current) {
         terrainUniformsRef.current.fadeStart.value = 95.0;
@@ -1237,9 +1312,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       const contactShadowPool: THREE.Mesh[] = [];
 
       const shouldShowGrid = (): boolean =>
-        settingsRef.current.showGrid && environmentRef.current === 'studio';
+        settingsRef.current.showGrid &&
+        (environmentRef.current === 'studio' || environmentRef.current === 'blender');
 
-      // Clean studio reference grid (shown only in Studio environment)
+      // Clean reference grid (shown in Studio and Blender environments)
       let gridHelper = new THREE.GridHelper(24, 24, initialEnv.gridMain, initialEnv.gridSub);
       gridHelper.position.y = 0;
       const styleGrid = (gh: THREE.GridHelper) => {
@@ -1249,7 +1325,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           mat.polygonOffsetFactor = -1;
           mat.polygonOffsetUnits = -1;
           mat.transparent = true;
-          mat.opacity = 0.55;
+          mat.opacity = environmentRef.current === 'blender' ? 0.78 : 0.55;
         });
       };
       styleGrid(gridHelper);
@@ -1257,8 +1333,16 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       scene.add(gridHelper);
 
       const originGroup = new THREE.Group();
-      const xMat = new THREE.LineBasicMaterial({ color: '#93c5fd', transparent: true, opacity: 0.72 });
-      const zMat = new THREE.LineBasicMaterial({ color: '#60a5fa', transparent: true, opacity: 0.72 });
+      const xMat = new THREE.LineBasicMaterial({
+        color: initialEnv.axisXColor ?? '#93c5fd',
+        transparent: true,
+        opacity: initialEnv.id === 'blender' ? 0.95 : 0.72,
+      });
+      const zMat = new THREE.LineBasicMaterial({
+        color: initialEnv.axisZColor ?? '#60a5fa',
+        transparent: true,
+        opacity: initialEnv.id === 'blender' ? 0.95 : 0.72,
+      });
       const xGeo = new THREE.BufferGeometry().setFromPoints([
         new THREE.Vector3(-12, 0.003, 0),
         new THREE.Vector3(12, 0.003, 0),
@@ -1556,7 +1640,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       }
 
       function fitShadowCameraNow() {
-        const preset = getEnvironmentPreset(environmentRef.current);
+        const resolved = resolveEnvironmentConfig(environmentRef.current, environmentSettingsRef.current);
         if (cameraNavModeRef.current === 'orbit') {
           _shadowFocusVec.copy(orbitControls.target);
         } else {
@@ -1565,7 +1649,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
         fitShadowCameraToBounds(
           keyLight,
-          preset.sunPosition,
+          resolved.sunPosition,
           getShadowWorldBox() ?? getSceneWorldBox(),
           getShadowMapSize(activeQuality),
           _shadowFocusVec,
@@ -1573,13 +1657,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       }
 
       function updateContactShadows() {
-        const show = !isSoftwareGl && settingsRef.current.showShadows;
+        const resolved = resolveEnvironmentConfig(environmentRef.current, environmentSettingsRef.current);
+        const show = !isSoftwareGl && settingsRef.current.showShadows && resolved.shadowStrength > 0.01;
         contactShadowGroup.visible = show;
         if (!show) return;
 
-        const env = environmentRef.current;
-        const baseOpacity =
-          env === 'night' ? 0.34 : env === 'sunset' ? 0.32 : env === 'studio' ? 0.24 : 0.28;
+        const baseOpacity = resolved.shadowStrength;
 
         let usedCount = 0;
         const hiddenNow = getHiddenOrSuppressedIds(objectsRef.current);
@@ -2280,18 +2363,27 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             orbitControls.update();
           }
           if (terrainRef.current?.enabled) {
-            terrainManager.updateLodAndScatter(
-              terrainRef.current,
-              activeQuality,
-              camera.position,
-              objectsRef.current,
-            );
-            forestManager.update(
-              terrainRef.current,
-              activeQuality,
-              camera.position,
-              objectsRef.current,
-            );
+            const groundVisNow = resolveEnvironmentConfig(
+              environmentRef.current,
+              environmentSettingsRef.current,
+            ).groundVisible;
+            terrainManager.group.visible = groundVisNow;
+            forestManager.group.visible =
+              groundVisNow && (terrainRef.current?.forestItems?.length ?? 0) > 0;
+            if (groundVisNow) {
+              terrainManager.updateLodAndScatter(
+                terrainRef.current,
+                activeQuality,
+                camera.position,
+                objectsRef.current,
+              );
+              forestManager.update(
+                terrainRef.current,
+                activeQuality,
+                camera.position,
+                objectsRef.current,
+              );
+            }
           }
           if (selectionBox.visible) {
             updateSelectionBounds();
@@ -3029,17 +3121,58 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       }
 
       function syncEnvironmentGroundOnly() {
-        const preset = getEnvironmentPreset(environmentRef.current);
-        const gPair = matLib.getGroundTexture(preset.groundKind);
+        const resolved = resolveEnvironmentConfig(environmentRef.current, environmentSettingsRef.current);
         const prevGroundMat = groundMat;
-        groundMat = createAntiTilingTerrainMaterial(preset, gPair, terrainUniformsRef);
-        if (terrainUniformsRef.current) {
-          terrainUniformsRef.current.fadeStart.value = 95.0;
-          terrainUniformsRef.current.fadeEnd.value = 340.0;
+        if (resolved.groundKind === 'solid') {
+          groundMat = new THREE.MeshStandardMaterial({
+            color: new THREE.Color(resolved.groundColor),
+            roughness: 0.92,
+            metalness: 0.0,
+            polygonOffset: true,
+            polygonOffsetFactor: 2,
+            polygonOffsetUnits: 2,
+          });
+          terrainUniformsRef.current = null;
+        } else {
+          const gPair = matLib.getGroundTexture(resolved.groundKind);
+          groundMat = createAntiTilingTerrainMaterial(
+            {
+              ...resolved.preset,
+              groundKind: resolved.groundKind,
+              groundTint: resolved.groundColor,
+              fogColor: resolved.fogColor,
+            },
+            gPair,
+            terrainUniformsRef,
+          );
+          if (terrainUniformsRef.current) {
+            if (resolved.fogEnabled) {
+              terrainUniformsRef.current.fadeStart.value = Math.max(20, resolved.fogFar * 0.35);
+              terrainUniformsRef.current.fadeEnd.value = Math.max(40, resolved.fogFar * 1.05);
+            } else {
+              terrainUniformsRef.current.fadeStart.value = 9999.0;
+              terrainUniformsRef.current.fadeEnd.value = 10000.0;
+            }
+          }
         }
         groundMesh.material = groundMat;
-        groundMesh.visible = !(terrainRef.current?.enabled);
+        const terrainEnabled = Boolean(terrainRef.current?.enabled);
+        groundMesh.visible = resolved.groundVisible && !terrainEnabled;
+        terrainManager.group.visible = resolved.groundVisible && terrainEnabled;
+        forestManager.group.visible =
+          resolved.groundVisible &&
+          terrainEnabled &&
+          Boolean(terrainRef.current?.forestItems?.length);
         groundMesh.receiveShadow = settingsRef.current.showShadows;
+        // Shadow catcher on Blender/hidden-ground floor so objects stay grounded on the grid
+        const showShadowCatcher =
+          !resolved.groundVisible &&
+          settingsRef.current.showShadows &&
+          resolved.shadowStrength > 0.01;
+        floorMesh.visible = showShadowCatcher;
+        floorMesh.receiveShadow = showShadowCatcher;
+        floorMat.opacity = resolved.shadowStrength;
+
         prevGroundMat.map?.dispose();
         prevGroundMat.normalMap?.dispose();
         prevGroundMat.roughnessMap?.dispose();
@@ -3057,7 +3190,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           }
           externalTextureCache.set(cc0Key, maps);
           matLib.applyExternalTextureSet(cc0Key, maps);
-          const activeGround = getEnvironmentPreset(environmentRef.current).groundKind;
+          const activeGround = resolveEnvironmentConfig(
+            environmentRef.current,
+            environmentSettingsRef.current,
+          ).groundKind;
           if (
             (activeGround === 'grass' && cc0Key === 'grass') ||
             (activeGround === 'concrete' && cc0Key === 'concrete')
@@ -3068,28 +3204,113 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         });
       }
 
-      function ensureEnvironmentHdri(envId: EnvironmentPresetId) {
-        const preset = getEnvironmentPreset(envId);
-        if (!preset.hdriKey) {
-          activeWaterEnvTex = null;
-          scene.environment = envTarget.texture;
-          scene.background = currentSkyTex;
-          horizonHaze.mesh.visible = false;
-          applyHorizonColor(new THREE.Color(preset.fogColor));
+      function ensureCustomHdr(assetId: string) {
+        const cached = customHdrCache.get(assetId);
+        if (cached) {
+          const resolved = resolveEnvironmentConfig(environmentRef.current, environmentSettingsRef.current);
+          if (resolved.backgroundMode === 'customHdr' && resolved.customHdrAssetId === assetId) {
+            const rotRad = THREE.MathUtils.degToRad(resolved.backgroundRotation);
+            activeWaterEnvTex = cached.tex;
+            scene.background = cached.tex;
+            scene.backgroundBlurriness = resolved.backgroundBlur;
+            scene.backgroundRotation.set(0, rotRad, 0);
+            scene.environment = cached.pmrem.texture;
+            scene.environmentRotation.set(0, rotRad, 0);
+            scene.environmentIntensity = resolved.preset.envIntensity * resolved.lightStrength;
+            horizonHaze.mesh.visible = resolved.fogEnabled;
+            const sampled = sampleHdriHorizonColor(cached.tex, scene.backgroundIntensity || 1.0);
+            if (sampled && !environmentSettingsRef.current?.fogColor) applyHorizonColor(sampled);
+            else syncWaterEnvUniforms();
+          }
           return;
         }
-        const hdriKey = preset.hdriKey;
+        if (requestedCustomHdrs.has(assetId)) return;
+        requestedCustomHdrs.add(assetId);
+        void getAsset(assetId)
+          .then((asset) => {
+            if (disposed || !asset || !(asset.data instanceof ArrayBuffer)) {
+              requestedCustomHdrs.delete(assetId);
+              return;
+            }
+            const parsed = customHdrLoader.parse(asset.data.slice(0));
+            const tex = new THREE.DataTexture(
+              parsed.data,
+              parsed.width,
+              parsed.height,
+              THREE.RGBAFormat,
+              parsed.type,
+            );
+            tex.mapping = THREE.EquirectangularReflectionMapping;
+            tex.colorSpace = THREE.LinearSRGBColorSpace;
+            tex.minFilter = THREE.LinearFilter;
+            tex.magFilter = THREE.LinearFilter;
+            tex.generateMipmaps = false;
+            tex.flipY = true;
+            tex.needsUpdate = true;
+            const pmrem = pmremGenerator.fromEquirectangular(tex);
+            if (disposed) {
+              tex.dispose();
+              pmrem.dispose();
+              return;
+            }
+            customHdrCache.set(assetId, { tex, pmrem });
+            const resolved = resolveEnvironmentConfig(environmentRef.current, environmentSettingsRef.current);
+            if (resolved.backgroundMode === 'customHdr' && resolved.customHdrAssetId === assetId) {
+              syncEnvironment();
+            }
+          })
+          .catch(() => {
+            requestedCustomHdrs.delete(assetId);
+          });
+      }
+
+      function ensureEnvironmentHdri(envId: EnvironmentPresetId) {
+        const resolved = resolveEnvironmentConfig(envId, environmentSettingsRef.current);
+        const preset = resolved.preset;
+        const rotRad = THREE.MathUtils.degToRad(resolved.backgroundRotation);
+
+        if (resolved.backgroundMode === 'solid') {
+          activeWaterEnvTex = null;
+          scene.environment = envTarget.texture;
+          scene.environmentRotation.set(0, rotRad, 0);
+          scene.background = new THREE.Color(resolved.backgroundColor);
+          scene.backgroundBlurriness = 0;
+          scene.backgroundRotation.set(0, 0, 0);
+          horizonHaze.mesh.visible = false;
+          syncWaterEnvUniforms();
+          return;
+        }
+        if (resolved.backgroundMode === 'gradient') {
+          activeWaterEnvTex = null;
+          scene.environment = envTarget.texture;
+          scene.environmentRotation.set(0, rotRad, 0);
+          scene.background = currentSkyTex;
+          scene.backgroundBlurriness = resolved.backgroundBlur;
+          scene.backgroundRotation.set(0, rotRad, 0);
+          horizonHaze.mesh.visible = false;
+          syncWaterEnvUniforms();
+          return;
+        }
+        if (resolved.backgroundMode === 'customHdr' && resolved.customHdrAssetId) {
+          ensureCustomHdr(resolved.customHdrAssetId);
+          return;
+        }
+
+        const hdriKey: CC0HdriKey = preset.hdriKey ?? 'day';
         const cachedTex = cc0Assets.getLoadedHdri(hdriKey);
         const cachedPmrem = hdriEnvTargets.get(hdriKey);
         if (cachedTex && cachedPmrem) {
           if (environmentRef.current === envId) {
             activeWaterEnvTex = cachedTex;
             scene.background = cachedTex;
+            scene.backgroundBlurriness = resolved.backgroundBlur;
+            scene.backgroundRotation.set(0, rotRad, 0);
             scene.environment = cachedPmrem.texture;
-            scene.environmentIntensity = preset.envIntensity;
-            horizonHaze.mesh.visible = true;
+            scene.environmentRotation.set(0, rotRad, 0);
+            scene.environmentIntensity = preset.envIntensity * resolved.lightStrength;
+            horizonHaze.mesh.visible = resolved.fogEnabled;
             const sampled = sampleHdriHorizonColor(cachedTex, scene.backgroundIntensity || 1.0);
-            if (sampled) applyHorizonColor(sampled);
+            if (sampled && !environmentSettingsRef.current?.fogColor) applyHorizonColor(sampled);
             else syncWaterEnvUniforms();
           }
           return;
@@ -3101,14 +3322,19 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             target = pmremGenerator.fromEquirectangular(tex);
             hdriEnvTargets.set(hdriKey, target);
           }
-          if (environmentRef.current === envId) {
+          const latest = resolveEnvironmentConfig(environmentRef.current, environmentSettingsRef.current);
+          if (environmentRef.current === envId && latest.backgroundMode === 'hdri') {
+            const latestRot = THREE.MathUtils.degToRad(latest.backgroundRotation);
             activeWaterEnvTex = tex;
             scene.background = tex;
+            scene.backgroundBlurriness = latest.backgroundBlur;
+            scene.backgroundRotation.set(0, latestRot, 0);
             scene.environment = target.texture;
-            scene.environmentIntensity = getEnvironmentPreset(envId).envIntensity;
-            horizonHaze.mesh.visible = true;
+            scene.environmentRotation.set(0, latestRot, 0);
+            scene.environmentIntensity = latest.preset.envIntensity * latest.lightStrength;
+            horizonHaze.mesh.visible = latest.fogEnabled;
             const sampled = sampleHdriHorizonColor(tex, scene.backgroundIntensity || 1.0);
-            if (sampled) applyHorizonColor(sampled);
+            if (sampled && !environmentSettingsRef.current?.fogColor) applyHorizonColor(sampled);
             else syncWaterEnvUniforms();
             requestRender();
           }
@@ -3241,7 +3467,42 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
               }
               let builtObj: THREE.Object3D;
               if (item.editableMesh) {
-                const emGeo = buildGeometryFromEditableMesh(item.editableMesh);
+                const overrideShading =
+                  item.smoothShading === undefined
+                    ? undefined
+                    : item.smoothShading
+                      ? 'smooth'
+                      : 'flat';
+                let emGeo = buildGeometryFromEditableMesh(
+                  item.editableMesh,
+                  overrideShading,
+                  item.creaseAngle,
+                );
+                const subMods = getGeometryModifiersInOrder(
+                  getCombinedModifiersForItem(item, gMods),
+                ).filter((m) => m.type === 'subdivision');
+                let didSubdivide = false;
+                for (const sMod of subMods) {
+                  const subRes = applySubdivisionToGeometry(
+                    emGeo,
+                    sMod.levels,
+                    SUBDIVISION_MAX_TRIANGLES,
+                  );
+                  emGeo.dispose();
+                  emGeo = subRes.geometry;
+                  didSubdivide = true;
+                }
+                if (didSubdivide && item.smoothShading !== undefined) {
+                  const shadedGeo = applySmoothShadingToGeometry(
+                    emGeo,
+                    item.smoothShading,
+                    item.creaseAngle,
+                  );
+                  if (shadedGeo !== emGeo) {
+                    emGeo.dispose();
+                    emGeo = shadedGeo;
+                  }
+                }
                 const emMat = matLib.createMaterial(
                   item.material ?? 'concrete',
                   item.color,
@@ -3283,6 +3544,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
                 res.group.traverse((node) => {
                   node.userData.id = item.id;
                 });
+                if (item.smoothShading !== undefined) {
+                  applySmoothShadingToObject(res.group, item.smoothShading, item.creaseAngle);
+                }
                 builtObj = res.group;
               }
               scene.add(builtObj);
@@ -3892,47 +4156,77 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       }
 
       function syncEnvironment() {
-        const preset = getEnvironmentPreset(environmentRef.current);
+        const resolved = resolveEnvironmentConfig(environmentRef.current, environmentSettingsRef.current);
+        const preset = resolved.preset;
+        const hasCustomGrad =
+          environmentSettingsRef.current?.gradientTop !== undefined ||
+          environmentSettingsRef.current?.gradientHorizon !== undefined ||
+          environmentSettingsRef.current?.gradientBottom !== undefined ||
+          (resolved.backgroundMode === 'gradient' && preset.id !== 'studio');
 
-        const nextSky = createGradientSkyTexture(preset);
+        const nextSky = hasCustomGrad
+          ? createCustomGradientSkyTexture(
+              resolved.gradientTop,
+              resolved.gradientHorizon,
+              resolved.gradientBottom,
+              preset.showStars,
+            )
+          : createGradientSkyTexture(preset);
         currentSkyTex?.dispose();
         currentSkyTex = nextSky;
-        // Start with instant gradient sky fallback, then swap smoothly to Poly Haven 1K HDRI when loaded/cached
-        scene.background = currentSkyTex;
-        scene.fog = new THREE.Fog(
-          preset.fogColor,
-          preset.fogNear,
-          preset.fogFar,
-        );
-        horizonHaze.mesh.visible = environmentRef.current !== 'studio';
-        applyHorizonColor(new THREE.Color(preset.fogColor));
 
-        renderer.toneMappingExposure = preset.exposure;
-        scene.environmentIntensity = preset.envIntensity;
+        // Instant background fallback before async HDRI swap
+        const rotRad = THREE.MathUtils.degToRad(resolved.backgroundRotation);
+        if (resolved.backgroundMode === 'solid') {
+          scene.background = new THREE.Color(resolved.backgroundColor);
+          scene.backgroundBlurriness = 0;
+          scene.backgroundRotation.set(0, 0, 0);
+        } else {
+          scene.background = currentSkyTex;
+          scene.backgroundBlurriness = resolved.backgroundBlur;
+          scene.backgroundRotation.set(0, rotRad, 0);
+        }
+
+        if (resolved.fogEnabled) {
+          scene.fog = new THREE.Fog(resolved.fogColor, resolved.fogNear, resolved.fogFar);
+          applyHorizonColor(new THREE.Color(resolved.fogColor));
+        } else {
+          scene.fog = null;
+          horizonHaze.mesh.visible = false;
+        }
+        horizonHaze.mesh.visible =
+          resolved.fogEnabled &&
+          (resolved.backgroundMode === 'hdri' || resolved.backgroundMode === 'customHdr');
+
+        renderer.toneMappingExposure = resolved.exposure;
+        scene.environmentIntensity = preset.envIntensity * resolved.lightStrength;
+        scene.environmentRotation.set(0, rotRad, 0);
         syncWaterEnvUniforms();
         ensureEnvironmentHdri(environmentRef.current);
 
         hemiLight.color.set(preset.hemiSky);
         hemiLight.groundColor.set(preset.hemiGround);
-        hemiLight.intensity = preset.hemiIntensity;
+        hemiLight.intensity = preset.hemiIntensity * resolved.lightStrength;
 
-        keyLight.color.set(preset.sunColor);
-        keyLight.intensity = preset.sunIntensity;
-        keyLight.position.set(...preset.sunPosition);
+        keyLight.color.set(resolved.sunColor);
+        keyLight.intensity = resolved.sunStrength;
+        keyLight.position.set(...resolved.sunPosition);
+        // Scale directional shadow darkness cleanly with Shadow Strength slider
+        keyLight.shadow.intensity = Math.max(0, Math.min(1, resolved.shadowStrength / 0.55));
 
         rimLight.color.set(preset.rimColor);
-        rimLight.intensity = preset.rimIntensity;
+        rimLight.intensity = preset.rimIntensity * resolved.lightStrength;
         rimLight.position.set(...preset.rimPosition);
 
-        floorMat.opacity = preset.shadowOpacity;
+        floorMat.opacity = resolved.shadowStrength;
 
         // Lazily load ground CC0 PBR texture only when needed (grass or concrete)
-        if (preset.groundKind === 'grass') ensureCC0Texture('grass');
-        else if (preset.groundKind === 'concrete') ensureCC0Texture('concrete');
+        if (resolved.groundKind === 'grass') ensureCC0Texture('grass');
+        else if (resolved.groundKind === 'concrete') ensureCC0Texture('concrete');
 
         syncEnvironmentGroundOnly();
 
-        // Rebuild reference grid colors and show grid ONLY inside Studio environment
+        // Update reference grid & X/Z axis colors (red X / green Z in Blender preset)
         scene.remove(gridHelper);
         gridHelper.geometry.dispose();
         (Array.isArray(gridHelper.material) ? gridHelper.material : [gridHelper.material]).forEach(
@@ -3941,6 +4235,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         gridHelper = new THREE.GridHelper(24, 24, preset.gridMain, preset.gridSub);
         gridHelper.position.y = 0;
         styleGrid(gridHelper);
+        xMat.color.set(preset.axisXColor ?? '#93c5fd');
+        zMat.color.set(preset.axisZColor ?? '#60a5fa');
+        xMat.opacity = preset.id === 'blender' ? 0.95 : 0.72;
+        zMat.opacity = preset.id === 'blender' ? 0.95 : 0.72;
         const showGridNow = shouldShowGrid();
         gridHelper.visible = showGridNow;
         originGroup.visible = showGridNow;
@@ -3953,11 +4251,14 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
       function syncSettings() {
         const s = settingsRef.current;
+        const resolved = resolveEnvironmentConfig(environmentRef.current, environmentSettingsRef.current);
         const showGridNow = shouldShowGrid();
         gridHelper.visible = showGridNow;
         originGroup.visible = showGridNow;
-        floorMesh.receiveShadow = false;
-        floorMesh.visible = false;
+        const showShadowCatcher =
+          !resolved.groundVisible && s.showShadows && resolved.shadowStrength > 0.01;
+        floorMesh.visible = showShadowCatcher;
+        floorMesh.receiveShadow = showShadowCatcher;
         groundMesh.receiveShadow = s.showShadows;
         renderer.shadowMap.enabled = !isSoftwareGl && s.showShadows;
         keyLight.castShadow = !isSoftwareGl && s.showShadows;
@@ -4026,7 +4327,14 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       function syncTerrain() {
         const t = terrainRef.current;
         const enabled = Boolean(t?.enabled);
-        groundMesh.visible = !enabled;
+        const groundVisNow = resolveEnvironmentConfig(
+          environmentRef.current,
+          environmentSettingsRef.current,
+        ).groundVisible;
+        groundMesh.visible = groundVisNow && !enabled;
+        terrainManager.group.visible = groundVisNow && enabled;
+        forestManager.group.visible =
+          groundVisNow && enabled && Boolean(t?.forestItems?.length);
         const list = objectsRef.current;
         lastSyncedWaterCarveSig = computeWaterCarveSignature(
           extractWaterFootprints(list),
@@ -4237,10 +4545,13 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           }
 
           // Hide only editor overlays so PNG matches the editor's sky, ground, lighting, shadows, water, AO & DoF
+          // Keep the floor grid in Blender preset so exports match the viewport.
           selectionBox.visible = false;
           transformHelper.visible = false;
-          gridHelper.visible = false;
-          originGroup.visible = false;
+          const keepGridInExport =
+            environmentRef.current === 'blender' && settingsRef.current.showGrid;
+          gridHelper.visible = keepGridInExport;
+          originGroup.visible = keepGridInExport;
           lightHelpersGroup.visible = false;
           cameraHelpersGroup.visible = false;
           editOverlayGroup.visible = false;
@@ -4515,8 +4826,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         selectionBox.visible = false;
         transformHelper.visible = false;
-        gridHelper.visible = false;
-        originGroup.visible = false;
+        const keepGridInExport =
+          environmentRef.current === 'blender' && settingsRef.current.showGrid;
+        gridHelper.visible = keepGridInExport;
+        originGroup.visible = keepGridInExport;
         lightHelpersGroup.visible = false;
         cameraHelpersGroup.visible = false;
         editOverlayGroup.visible = false;
@@ -5453,6 +5766,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           (m) => m.dispose(),
         );
         currentSkyTex?.dispose();
+        for (const entry of customHdrCache.values()) {
+          entry.tex.dispose();
+          entry.pmrem.dispose();
+        }
+        customHdrCache.clear();
+        requestedCustomHdrs.clear();
         disposeAoPipeline();
         disposeWaterDepthTarget();
         disposeWaterReflectTarget();
@@ -5501,7 +5820,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
     useEffect(() => {
       apiRef.current?.syncEnvironment();
-    }, [environment]);
+    }, [environment, environmentSettings]);
 
     useEffect(() => {
       apiRef.current?.syncCustomLights();

@@ -223,6 +223,8 @@ export function cloneSceneObject(obj: SceneObject): SceneObject {
     ...(obj.editableMesh !== undefined
       ? { editableMesh: cloneEditableMesh(obj.editableMesh) }
       : {}),
+    ...(obj.smoothShading !== undefined ? { smoothShading: obj.smoothShading } : {}),
+    ...(obj.creaseAngle !== undefined ? { creaseAngle: obj.creaseAngle } : {}),
     ...(obj.shapeParams !== undefined
       ? { shapeParams: { ...obj.shapeParams } }
       : {}),
@@ -357,6 +359,8 @@ export function serializeForAi(objects: SceneObject[]) {
     ...(obj.materialOverride ? { materialOverride: obj.materialOverride } : {}),
     ...(obj.modifiers && obj.modifiers.length > 0 ? { modifiers: obj.modifiers } : {}),
     ...(obj.editableMesh ? { editableMesh: summarizeEditableMesh(obj.editableMesh) } : {}),
+    ...(obj.smoothShading !== undefined ? { smoothShading: obj.smoothShading } : {}),
+    ...(obj.creaseAngle !== undefined ? { creaseAngle: obj.creaseAngle } : {}),
     ...(obj.shapeParams && Object.keys(obj.shapeParams).length > 0 ? { shapeParams: obj.shapeParams } : {}),
     ...(obj.waterParams && Object.keys(obj.waterParams).length > 0 ? { waterParams: obj.waterParams } : {}),
     ...(obj.buildingParams ? { buildingParams: obj.buildingParams } : {}),

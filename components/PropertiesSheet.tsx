@@ -157,6 +157,8 @@ export interface PropertiesSheetProps {
     groupId: string,
     opts: { sizeMultiplier?: number; deltaRotationDegY?: number; targetCentroid?: Vec3Tuple },
   ) => void;
+  onPreviewGroupShading?: (groupId: string, patch: { smoothShading: boolean; creaseAngle?: number }) => void;
+  onCommitGroupShading?: (groupId: string, patch: { smoothShading: boolean; creaseAngle?: number }) => void;
   groupBuilder?: ObjectBuilderGroupMeta | null;
   onPreviewVehicleBuilder?: (groupId: string, nextSettings: Partial<VehicleBuilderSettings>) => void;
   onCommitVehicleBuilder?: (groupId: string, nextSettings: Partial<VehicleBuilderSettings>) => void;
@@ -478,6 +480,8 @@ export function CustomizeSheet({
   onStartRedrawPath,
   onSelectGroupPart,
   onPreviewGroupTransform,
+  onPreviewGroupShading,
+  onCommitGroupShading,
   groupBuilder = null,
   onPreviewVehicleBuilder,
   onCommitVehicleBuilder,
@@ -1751,6 +1755,96 @@ export function CustomizeSheet({
             {!groupBuilder && groupMembers.some((m) => getObjectCapabilities(m).canEditMaterial) &&
               renderMaterialStrip(primary.material ?? 'matte', isLocked)}
 
+            {/* Shading (Flat / Smooth + Crease Angle) for whole group */}
+            {onCommitGroupShading &&
+              onPreviewGroupShading &&
+              groupMembers.some(
+                (m) =>
+                  m.type !== 'tree' &&
+                  m.type !== 'nature' &&
+                  m.type !== 'water' &&
+                  m.type !== 'image',
+              ) && (() => {
+                const shadingMembers = groupMembers.filter(
+                  (m) =>
+                    m.type !== 'tree' &&
+                    m.type !== 'nature' &&
+                    m.type !== 'water' &&
+                    m.type !== 'image',
+                );
+                const ref = shadingMembers[0] ?? primary;
+                const isSmooth = ref.smoothShading === true;
+                const isFlat = ref.smoothShading === false;
+                const angleVal = ref.creaseAngle ?? 35;
+                return (
+                  <div className="space-y-2 border-t border-slate-100 pt-3">
+                    <span className="text-xs font-semibold text-slate-700">Shading</span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isLocked}
+                        onClick={() =>
+                          onCommitGroupShading(selectedGroupId, { smoothShading: false })
+                        }
+                        className={`${btnHeight} rounded-xl border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 ${
+                          isFlat
+                            ? 'border-blue-600 bg-blue-50 text-blue-700'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        Flat
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isLocked}
+                        onClick={() =>
+                          onCommitGroupShading(selectedGroupId, {
+                            smoothShading: true,
+                            creaseAngle: angleVal,
+                          })
+                        }
+                        className={`${btnHeight} rounded-xl border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 ${
+                          isSmooth
+                            ? 'border-blue-600 bg-blue-50 text-blue-700'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        Smooth
+                      </button>
+                    </div>
+                    {isSmooth && (
+                      <label className="block space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-medium text-slate-700">Crease angle</span>
+                          <span className="font-mono text-slate-500 tabular-nums">
+                            {Math.round(angleVal)}°
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={1}
+                          max={180}
+                          step={1}
+                          disabled={isLocked}
+                          value={angleVal}
+                          onChange={(e) =>
+                            onPreviewGroupShading(selectedGroupId, {
+                              smoothShading: true,
+                              creaseAngle: Number(e.target.value),
+                            })
+                          }
+                          onPointerUp={onCommitObjectPreview}
+                          onMouseUp={onCommitObjectPreview}
+                          onTouchEnd={onCommitObjectPreview}
+                          onBlur={onCommitObjectPreview}
+                          className="h-3 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600 disabled:opacity-40"
+                        />
+                      </label>
+                    )}
+                  </div>
+                );
+              })()}
+
             {/* Clickable Parts list */}
             <div className="space-y-1.5 border-t border-slate-100 pt-3">
               <p className="text-xs font-semibold text-slate-700">
@@ -2597,6 +2691,75 @@ export function CustomizeSheet({
                       : undefined,
                   )}
 
+                {/* Shading (Flat / Smooth + Crease Angle) */}
+                {!caps.isGround && !caps.isWater && !caps.isTree && !caps.isNature && !caps.isImage && (
+                  <div className="space-y-2 border-t border-slate-100 pt-3">
+                    <span className="text-xs font-semibold text-slate-700">Shading</span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isLocked}
+                        onClick={() =>
+                          onCommitObjectPatch(primary.id, { smoothShading: false })
+                        }
+                        className={`${btnHeight} rounded-xl border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 ${
+                          primary.smoothShading === false
+                            ? 'border-blue-600 bg-blue-50 text-blue-700'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        Flat
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isLocked}
+                        onClick={() =>
+                          onCommitObjectPatch(primary.id, {
+                            smoothShading: true,
+                            creaseAngle: primary.creaseAngle ?? 35,
+                          })
+                        }
+                        className={`${btnHeight} rounded-xl border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 ${
+                          primary.smoothShading === true
+                            ? 'border-blue-600 bg-blue-50 text-blue-700'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        Smooth
+                      </button>
+                    </div>
+                    {primary.smoothShading === true && (
+                      <label className="block space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-medium text-slate-700">Crease angle</span>
+                          <span className="font-mono text-slate-500 tabular-nums">
+                            {Math.round(primary.creaseAngle ?? 35)}°
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={1}
+                          max={180}
+                          step={1}
+                          disabled={isLocked}
+                          value={primary.creaseAngle ?? 35}
+                          onChange={(e) =>
+                            onPreviewObjectPatch(primary.id, {
+                              smoothShading: true,
+                              creaseAngle: Number(e.target.value),
+                            })
+                          }
+                          onPointerUp={onCommitObjectPreview}
+                          onMouseUp={onCommitObjectPreview}
+                          onTouchEnd={onCommitObjectPreview}
+                          onBlur={onCommitObjectPreview}
+                          className="h-3 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600 disabled:opacity-40"
+                        />
+                      </label>
+                    )}
+                  </div>
+                )}
+
                 {/* Convert to Mesh / Edit Mode */}
                 {onEnterEditMode &&
                   (caps.canConvertToMesh ? (
@@ -2618,19 +2781,86 @@ export function CustomizeSheet({
 
             {/* SMART BUILDERS SIMPLE CONTROLS */}
             {caps.isSmartBuilder && (
-              <SmartBuilderCustomize
-                primary={primary}
-                section="simple"
-                isLocked={isLocked}
-                isEmbedded={isEmbedded}
-                btnHeight={btnHeight}
-                onPreviewPatch={onPreviewObjectPatch}
-                onCommitPreview={onCommitObjectPreview}
-                onCommitPatch={onCommitObjectPatch}
-                onStartRedrawPath={onStartRedrawPath}
-                onEnterEditMode={onEnterEditMode}
-                canConvertToMesh={caps.canConvertToMesh}
-              />
+              <>
+                <SmartBuilderCustomize
+                  primary={primary}
+                  section="simple"
+                  isLocked={isLocked}
+                  isEmbedded={isEmbedded}
+                  btnHeight={btnHeight}
+                  onPreviewPatch={onPreviewObjectPatch}
+                  onCommitPreview={onCommitObjectPreview}
+                  onCommitPatch={onCommitObjectPatch}
+                  onStartRedrawPath={onStartRedrawPath}
+                  onEnterEditMode={onEnterEditMode}
+                  canConvertToMesh={caps.canConvertToMesh}
+                />
+                <div className="space-y-2 border-t border-slate-100 pt-3">
+                  <span className="text-xs font-semibold text-slate-700">Shading</span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isLocked}
+                      onClick={() =>
+                        onCommitObjectPatch(primary.id, { smoothShading: false })
+                      }
+                      className={`${btnHeight} rounded-xl border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 ${
+                        primary.smoothShading === false
+                          ? 'border-blue-600 bg-blue-50 text-blue-700'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      Flat
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isLocked}
+                      onClick={() =>
+                        onCommitObjectPatch(primary.id, {
+                          smoothShading: true,
+                          creaseAngle: primary.creaseAngle ?? 35,
+                        })
+                      }
+                      className={`${btnHeight} rounded-xl border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 ${
+                        primary.smoothShading === true
+                          ? 'border-blue-600 bg-blue-50 text-blue-700'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      Smooth
+                    </button>
+                  </div>
+                  {primary.smoothShading === true && (
+                    <label className="block space-y-1">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-medium text-slate-700">Crease angle</span>
+                        <span className="font-mono text-slate-500 tabular-nums">
+                          {Math.round(primary.creaseAngle ?? 35)}°
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={1}
+                        max={180}
+                        step={1}
+                        disabled={isLocked}
+                        value={primary.creaseAngle ?? 35}
+                        onChange={(e) =>
+                          onPreviewObjectPatch(primary.id, {
+                            smoothShading: true,
+                            creaseAngle: Number(e.target.value),
+                          })
+                        }
+                        onPointerUp={onCommitObjectPreview}
+                        onMouseUp={onCommitObjectPreview}
+                        onTouchEnd={onCommitObjectPreview}
+                        onBlur={onCommitObjectPreview}
+                        className="h-3 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600 disabled:opacity-40"
+                      />
+                    </label>
+                  )}
+                </div>
+              </>
             )}
 
             {/* Save to My Library */}

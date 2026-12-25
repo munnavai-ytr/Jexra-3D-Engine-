@@ -1,6 +1,7 @@
 import {
   EditSubMode,
   EnvironmentPresetId,
+  EnvironmentSettings,
   ForestSpeciesId,
   GroupBuildersMap,
   GroupModifiersMap,
@@ -110,9 +111,18 @@ import {
   sanitizeArrayPatch,
   sanitizeBevelPatch,
   sanitizeMirrorPatch,
+  sanitizeSubdivisionPatch,
   updateModifierInList,
 } from '@/lib/modifiers';
-import { ALLOWED_ENVIRONMENTS, isValidEnvironment } from '@/lib/environment-presets';
+import {
+  ALLOWED_ENVIRONMENTS,
+  ENVIRONMENT_BG_MODES,
+  ENVIRONMENT_GROUND_KINDS,
+  cloneEnvironmentSettings,
+  isValidEnvironment,
+  resolveEnvironmentConfig,
+  sanitizeEnvironmentSettingsPatch,
+} from '@/lib/environment-presets';
 import {
   AnimationPresetId,
   AnimationTargetKind,
@@ -215,7 +225,12 @@ export interface AgentToolContext {
   onSavedMaterialsChanged?: () => void;
   getAnimation: () => SceneAnimation;
   getEnvironment?: () => EnvironmentPresetId;
+  getEnvironmentSettings?: () => EnvironmentSettings | undefined;
   setEnvironment?: (env: EnvironmentPresetId) => void;
+  setEnvironmentSettings?: (
+    env: EnvironmentPresetId,
+    settings?: EnvironmentSettings,
+  ) => void;
   getCameraPose: () => { position: Vec3Tuple; target: Vec3Tuple; fov?: number };
   getSceneBounds?: () => SceneBounds | null;
   applyObjectsAndAnimation: (nextObjects: SceneObject[], nextAnimation?: SceneAnimation) => void;
@@ -339,8 +354,9 @@ export const TOOL_GROUP_RULES: Record<ToolGroupName, string> = {
 - Water bodies ("water" shape/material) automatically carve natural smooth basins into terrain and stay perfectly level with soft shores — place rocks ONLY sparsely along dry shorelines, never underwater.`,
 
   world: `Tool group "world" rules:
-- Environments (call set_environment to switch CC0 HDRI sky lighting, matched sun direction, ground texture & fog):
-  * "day" (default sunlit pure sky HDRI + grass), "sunset" (golden hour HDRI), "night" (moonlit starry HDRI), "studio" (clean neutral product studio).
+- Environments (call set_environment to switch presets or customize World settings like Blender):
+  * Presets: "day" (default sunlit pure sky HDRI + grass), "sunset" (golden hour HDRI), "night" (moonlit starry HDRI), "studio" (clean neutral product studio), "blender" (plain dark grey background, floor grid with red X and green Z axis lines, no grass).
+  * Customizable World settings on top of any preset: backgroundMode (hdri, solid, gradient — customHdr is user-uploaded only), backgroundColor, gradientTop, gradientHorizon, gradientBottom, backgroundRotation (0..360), backgroundBlur (0..1), exposure (0.2..2.5), lightStrength (0..2.5), sunDirection (0..360), sunHeight (5..85), sunStrength (0..5), sunColor, shadowStrength (0..1), groundVisible (hiding ground keeps terrain safe), groundKind (grass, concrete, earth, solid), groundColor, fogEnabled, fogColor, fogDistance (25..500), resetToPreset (true to clear overrides).
 - Seamless 500x500 Open-World Terrain (create_or_update_terrain, sculpt_terrain, paint_forest, get_terrain_height):
   * For open worlds, hills, mountains, valleys, islands, villages, or natural landscapes, call create_or_update_terrain with preset (plains, hills, mountains, valley, island), seed, hillsHeight (0..60), hillsScale (0.3..3.0), valleyDepth (0..35), flatness (0..0.95), roughness (0..1), ridgeStrength (0..1 for sharp mountain ridges/cliffs), erosion (0..1 for hydraulic & thermal erosion), cliffAngle (20..70), snowHeight (5..90), scatterDensity (0..1), and colors (grassColor, dirtColor, sandColor, mudColor, rockColor, snowColor).
   * Use sculpt_terrain (tools: raise, lower, hills, valleys, flatten, smooth, paint with grass/dirt/sand/mud/rock/snow) to carve beds, flatten plateaus, raise peaks, or paint blended surfaces!
@@ -350,7 +366,8 @@ export const TOOL_GROUP_RULES: Record<ToolGroupName, string> = {
 
   editing: `Tool group "editing" rules:
 - Material Editor & Saved Materials: use set_material (color, preset, roughness, metalness, opacity, emissive, emissiveIntensity, textureScale, textureRotation, savedMaterialName, resetOverrides), list_saved_materials, and save_material to craft glowing lamps, tinted glass, brushed metals, or reusable looks.
-- Non-destructive Modifiers (single objects & groups): use add_modifier (mirror, array linear/circular, bevel), update_modifier, toggle_modifier, reorder_modifier, remove_modifier, and apply_modifier. Prefer Array/Mirror for repeated posts, fence pickets, pillars, circular chairs, or symmetric wings instead of manually placing duplicates. Bevel works on cube, roundedBox, and wedge.
+- Non-destructive Modifiers (single objects & groups): use add_modifier (mirror, array linear/circular, bevel, subdivision), update_modifier, toggle_modifier, reorder_modifier, remove_modifier, and apply_modifier. Prefer Array/Mirror for repeated posts, fence pickets, pillars, circular chairs, or symmetric wings instead of manually placing duplicates. Bevel works on cube, roundedBox, and wedge. Subdivision (levels 1..3) smooths basic shapes and editable meshes (capped automatically for mobile performance).
+- Smooth Shading: update_objects accepts smoothShading (boolean: true for smooth, false for flat) and creaseAngle (degrees 1..180).
 - Edit Mode (basic shapes only — blocked on trees and imported GLB): use convert_to_editable_mesh and edit_mesh (transform/extrude/inset/delete on vertex, edge, or face indices).`,
 
   assets: `Tool group "assets" rules:
@@ -425,6 +442,9 @@ export function buildCompactSceneSummary(ctx: AgentToolContext) {
     ...(ctx.getSelectedCameraId?.() ? { selectedCameraId: ctx.getSelectedCameraId() } : {}),
     ...(ctx.getTerrainSelected?.() ? { terrainSelected: true } : {}),
     environment: ctx.getEnvironment?.() ?? 'day',
+    ...(ctx.getEnvironmentSettings?.()
+      ? { environmentSettings: ctx.getEnvironmentSettings() }
+      : {}),
     terrain: terrainSummary,
     lights: lights.map((l) => ({
       id: l.id,
@@ -697,6 +717,8 @@ export const AGENT_FUNCTION_DECLARATIONS = [
               groupId: { type: 'STRING' },
               hidden: { type: 'BOOLEAN' },
               locked: { type: 'BOOLEAN' },
+              smoothShading: { type: 'BOOLEAN', description: 'Optional Flat (false) or Smooth creased-normal shading (true).' },
+              creaseAngle: { type: 'NUMBER', description: 'Optional crease angle in degrees (1..180) when smoothShading is true.' },
               species: { type: 'STRING', enum: ['oak', 'pine', 'ash', 'aspen', 'bush'] },
               seed: { type: 'NUMBER' },
               height: { type: 'NUMBER' },
@@ -718,13 +740,36 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'set_environment',
     description:
-      'Change the scene lighting, sky gradient, ground texture, and fog preset. Choose day, sunset, night, or studio.',
+      'Change the scene lighting preset (day, sunset, night, studio, or blender) and/or customize Blender-like World settings on top of the active preset (background, light, sun, ground, fog, or resetToPreset). Note: custom .hdr file upload is manual only.',
     parameters: {
       type: 'OBJECT',
       properties: {
         environment: { type: 'STRING', enum: [...ALLOWED_ENVIRONMENTS] },
+        resetToPreset: { type: 'BOOLEAN' },
+        backgroundMode: {
+          type: 'STRING',
+          enum: ENVIRONMENT_BG_MODES.filter((m) => m !== 'customHdr'),
+        },
+        backgroundColor: { type: 'STRING' },
+        gradientTop: { type: 'STRING' },
+        gradientHorizon: { type: 'STRING' },
+        gradientBottom: { type: 'STRING' },
+        backgroundRotation: { type: 'NUMBER' },
+        backgroundBlur: { type: 'NUMBER' },
+        exposure: { type: 'NUMBER' },
+        lightStrength: { type: 'NUMBER' },
+        sunDirection: { type: 'NUMBER' },
+        sunHeight: { type: 'NUMBER' },
+        sunStrength: { type: 'NUMBER' },
+        sunColor: { type: 'STRING' },
+        shadowStrength: { type: 'NUMBER' },
+        groundVisible: { type: 'BOOLEAN' },
+        groundKind: { type: 'STRING', enum: [...ENVIRONMENT_GROUND_KINDS] },
+        groundColor: { type: 'STRING' },
+        fogEnabled: { type: 'BOOLEAN' },
+        fogColor: { type: 'STRING' },
+        fogDistance: { type: 'NUMBER' },
       },
-      required: ['environment'],
     },
   },
   {
@@ -962,13 +1007,13 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'add_modifier',
     description:
-      'Add a non-destructive modifier (mirror, array, or bevel) to a single object or an entire group. Mirror supports axis (x/y/z), offset, pivot (local/world). Array supports mode (linear/circular), count (2..12), offset [x,y,z] (linear), radius, angle (15..360), axis (circular). Bevel works on cube, roundedBox, and wedge with radius (0.01..0.42) and segments (1..5).',
+      'Add a non-destructive modifier (mirror, array, bevel, or subdivision) to a single object or an entire group. Mirror supports axis (x/y/z), offset, pivot (local/world). Array supports mode (linear/circular), count (2..12), offset [x,y,z] (linear), radius, angle (15..360), axis (circular). Bevel works on cube, roundedBox, and wedge with radius (0.01..0.42) and segments (1..5). Subdivision smooths basic shapes and editable meshes with levels (1..3).',
     parameters: {
       type: 'OBJECT',
       properties: {
         targetKind: { type: 'STRING', enum: ['object', 'group'] },
         targetId: { type: 'STRING' },
-        type: { type: 'STRING', enum: ['mirror', 'array', 'bevel'] },
+        type: { type: 'STRING', enum: ['mirror', 'array', 'bevel', 'subdivision'] },
         axis: { type: 'STRING', enum: ['x', 'y', 'z'] },
         offset: { type: 'NUMBER', description: 'Mirror plane offset in meters.' },
         pivot: { type: 'STRING', enum: ['local', 'world'] },
@@ -978,6 +1023,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
         radius: { type: 'NUMBER' },
         angle: { type: 'NUMBER' },
         segments: { type: 'NUMBER' },
+        levels: { type: 'NUMBER', description: 'Subdivision levels (1..3).' },
       },
       required: ['targetKind', 'targetId', 'type'],
     },
@@ -1001,6 +1047,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
         radius: { type: 'NUMBER' },
         angle: { type: 'NUMBER' },
         segments: { type: 'NUMBER' },
+        levels: { type: 'NUMBER', description: 'Subdivision levels (1..3).' },
       },
       required: ['targetKind', 'targetId', 'modifierId'],
     },
@@ -1992,6 +2039,7 @@ export async function executeAgentTool(
             selectedCameraId: ctx.getSelectedCameraId?.() ?? null,
             terrainSelected: ctx.getTerrainSelected?.() ?? false,
             environment: ctx.getEnvironment?.() ?? 'day',
+            environmentSettings: ctx.getEnvironmentSettings?.() ?? null,
             terrain: terrainState
               ? {
                   enabled: terrainState.enabled,
@@ -2416,6 +2464,25 @@ export async function executeAgentTool(
           if (typeof patch.locked === 'boolean') {
             target.locked = patch.locked;
           }
+          if (
+            typeof patch.smoothShading === 'boolean' &&
+            target.type !== 'tree' &&
+            target.type !== 'nature' &&
+            target.type !== 'water' &&
+            target.type !== 'image'
+          ) {
+            target.smoothShading = patch.smoothShading;
+          }
+          if (
+            typeof patch.creaseAngle === 'number' &&
+            Number.isFinite(patch.creaseAngle) &&
+            target.type !== 'tree' &&
+            target.type !== 'nature' &&
+            target.type !== 'water' &&
+            target.type !== 'image'
+          ) {
+            target.creaseAngle = roundNum(Math.max(1, Math.min(180, patch.creaseAngle)), 1);
+          }
           if (target.type === 'tree') {
             const spAllowed: TreeSpeciesId[] = ['oak', 'pine', 'ash', 'aspen', 'bush'];
             const barkAllowed: TreeBarkId[] = ['oak', 'pine', 'birch', 'willow'];
@@ -2744,18 +2811,23 @@ export async function executeAgentTool(
       }
 
       case 'set_environment': {
-        const env = args.environment;
-        if (!isValidEnvironment(env)) {
-          return {
-            ok: false,
-            toolName: name,
-            label,
-            response: {
-              error: `Invalid environment "${String(env ?? '')}". Use one of: ${ALLOWED_ENVIRONMENTS.join(', ')}.`,
-            },
-          };
+        const currentEnv = ctx.getEnvironment?.() ?? 'day';
+        let nextEnv: EnvironmentPresetId = currentEnv;
+        if (args.environment !== undefined) {
+          if (!isValidEnvironment(args.environment)) {
+            return {
+              ok: false,
+              toolName: name,
+              label,
+              response: {
+                error: `Invalid environment "${String(args.environment ?? '')}". Use one of: ${ALLOWED_ENVIRONMENTS.join(', ')}.`,
+              },
+            };
+          }
+          nextEnv = args.environment;
         }
-        if (!ctx.setEnvironment) {
+
+        if (!ctx.setEnvironmentSettings && !ctx.setEnvironment) {
           return {
             ok: false,
             toolName: name,
@@ -2763,13 +2835,104 @@ export async function executeAgentTool(
             response: { error: 'Environment switching is unavailable right now.' },
           };
         }
-        ctx.setEnvironment(env);
+
+        const rawPatch: Partial<EnvironmentSettings> = {
+          backgroundMode:
+            args.backgroundMode === 'hdri' ||
+            args.backgroundMode === 'solid' ||
+            args.backgroundMode === 'gradient'
+              ? args.backgroundMode
+              : undefined,
+          backgroundColor:
+            typeof args.backgroundColor === 'string' ? args.backgroundColor : undefined,
+          gradientTop: typeof args.gradientTop === 'string' ? args.gradientTop : undefined,
+          gradientHorizon:
+            typeof args.gradientHorizon === 'string' ? args.gradientHorizon : undefined,
+          gradientBottom:
+            typeof args.gradientBottom === 'string' ? args.gradientBottom : undefined,
+          backgroundRotation:
+            typeof args.backgroundRotation === 'number' ? args.backgroundRotation : undefined,
+          backgroundBlur:
+            typeof args.backgroundBlur === 'number' ? args.backgroundBlur : undefined,
+          exposure: typeof args.exposure === 'number' ? args.exposure : undefined,
+          lightStrength:
+            typeof args.lightStrength === 'number' ? args.lightStrength : undefined,
+          sunDirection:
+            typeof args.sunDirection === 'number' ? args.sunDirection : undefined,
+          sunHeight: typeof args.sunHeight === 'number' ? args.sunHeight : undefined,
+          sunStrength: typeof args.sunStrength === 'number' ? args.sunStrength : undefined,
+          sunColor: typeof args.sunColor === 'string' ? args.sunColor : undefined,
+          shadowStrength:
+            typeof args.shadowStrength === 'number' ? args.shadowStrength : undefined,
+          groundVisible:
+            typeof args.groundVisible === 'boolean' ? args.groundVisible : undefined,
+          groundKind:
+            args.groundKind === 'grass' ||
+            args.groundKind === 'concrete' ||
+            args.groundKind === 'earth' ||
+            args.groundKind === 'solid'
+              ? args.groundKind
+              : undefined,
+          groundColor: typeof args.groundColor === 'string' ? args.groundColor : undefined,
+          fogEnabled: typeof args.fogEnabled === 'boolean' ? args.fogEnabled : undefined,
+          fogColor: typeof args.fogColor === 'string' ? args.fogColor : undefined,
+          fogDistance: typeof args.fogDistance === 'number' ? args.fogDistance : undefined,
+        };
+        const cleanPatch = sanitizeEnvironmentSettingsPatch(rawPatch);
+        const hasPatch = Object.keys(cleanPatch).length > 0;
+        const resetToPreset = args.resetToPreset === true;
+
+        let nextSettings: EnvironmentSettings | undefined;
+        if (resetToPreset) {
+          nextSettings = undefined;
+        } else if (args.environment !== undefined && args.environment !== currentEnv && !hasPatch) {
+          nextSettings = undefined;
+        } else {
+          const base =
+            args.environment !== undefined && args.environment !== currentEnv
+              ? {}
+              : cloneEnvironmentSettings(ctx.getEnvironmentSettings?.()) ?? {};
+          const merged = { ...base, ...cleanPatch };
+          nextSettings = Object.values(merged).some((v) => v !== undefined) ? merged : undefined;
+        }
+
+        if (ctx.setEnvironmentSettings) {
+          ctx.setEnvironmentSettings(nextEnv, nextSettings);
+        } else {
+          ctx.setEnvironment?.(nextEnv);
+        }
+
+        const resolved = resolveEnvironmentConfig(nextEnv, nextSettings);
         return {
           ok: true,
           toolName: name,
-          label: `Set lighting: ${env}`,
+          label: hasPatch
+            ? `Updated world (${nextEnv})`
+            : resetToPreset
+              ? `Reset world to ${nextEnv}`
+              : `Set lighting: ${nextEnv}`,
           mutated: true,
-          response: { environment: env },
+          response: {
+            environment: nextEnv,
+            hasCustomOverrides: resolved.hasCustomOverrides,
+            backgroundMode: resolved.backgroundMode,
+            backgroundColor: resolved.backgroundColor,
+            backgroundRotation: resolved.backgroundRotation,
+            backgroundBlur: resolved.backgroundBlur,
+            exposure: resolved.exposure,
+            lightStrength: resolved.lightStrength,
+            sunDirection: resolved.sunDirection,
+            sunHeight: resolved.sunHeight,
+            sunStrength: resolved.sunStrength,
+            sunColor: resolved.sunColor,
+            shadowStrength: resolved.shadowStrength,
+            groundVisible: resolved.groundVisible,
+            groundKind: resolved.groundKind,
+            groundColor: resolved.groundColor,
+            fogEnabled: resolved.fogEnabled,
+            fogColor: resolved.fogColor,
+            fogDistance: resolved.fogFar,
+          },
         };
       }
 
@@ -3098,6 +3261,16 @@ export async function executeAgentTool(
               availableLogos: assets
                 .filter((a) => a.kind === 'svg' || a.kind === 'image')
                 .map((a) => ({ assetId: a.id, kind: a.kind, name: a.name })),
+            },
+          };
+        }
+        if (asset.kind !== 'svg' && asset.kind !== 'image') {
+          return {
+            ok: false,
+            toolName: name,
+            label,
+            response: {
+              error: `Asset "${asset.name}" is a ${asset.kind} file, not an SVG or PNG/JPG logo.`,
             },
           };
         }
@@ -3621,12 +3794,20 @@ export async function executeAgentTool(
         const targetKind = args.targetKind === 'group' ? 'group' : 'object';
         const targetId = sanitizeText(args.targetId, 60);
         const modType = args.type;
-        if (!targetId || (modType !== 'mirror' && modType !== 'array' && modType !== 'bevel')) {
+        if (
+          !targetId ||
+          (modType !== 'mirror' &&
+            modType !== 'array' &&
+            modType !== 'bevel' &&
+            modType !== 'subdivision')
+        ) {
           return {
             ok: false,
             toolName: name,
             label,
-            response: { error: 'targetId and valid type (mirror, array, bevel) are required.' },
+            response: {
+              error: 'targetId and valid type (mirror, array, bevel, subdivision) are required.',
+            },
           };
         }
         const current = ctx.getObjects();
@@ -3671,6 +3852,10 @@ export async function executeAgentTool(
             ...(typeof args.radius === 'number' ? { radius: args.radius } : {}),
             ...(typeof args.angle === 'number' ? { angle: args.angle } : {}),
             ...(args.axis === 'x' || args.axis === 'y' || args.axis === 'z' ? { axis: args.axis } : {}),
+          });
+        } else if (mod.type === 'subdivision') {
+          mod = sanitizeSubdivisionPatch(mod, {
+            ...(typeof args.levels === 'number' ? { levels: args.levels } : {}),
           });
         } else if (mod.type === 'bevel') {
           mod = sanitizeBevelPatch(mod, {
@@ -3753,7 +3938,7 @@ export async function executeAgentTool(
             };
           }
           const anchor = computeGroupRestCentroid(targets);
-          const { nextObjects, createdIds } = bakeModifierOnObjects(
+          const { nextObjects, createdIds, warning } = bakeModifierOnObjects(
             cloneSceneObjects(current),
             targets,
             existingMod,
@@ -3782,7 +3967,12 @@ export async function executeAgentTool(
             toolName: name,
             label,
             mutated: true,
-            response: { applied: existingMod.type, createdCount: createdIds.length, createdIds },
+            response: {
+              applied: existingMod.type,
+              createdCount: createdIds.length,
+              createdIds,
+              ...(warning ? { warning } : {}),
+            },
           };
         }
 
@@ -3817,6 +4007,12 @@ export async function executeAgentTool(
                 ...(typeof args.radius === 'number' ? { radius: args.radius } : {}),
                 ...(typeof args.angle === 'number' ? { angle: args.angle } : {}),
                 ...(args.axis === 'x' || args.axis === 'y' || args.axis === 'z' ? { axis: args.axis } : {}),
+              });
+            }
+            if (m.type === 'subdivision') {
+              return sanitizeSubdivisionPatch(m, {
+                ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
+                ...(typeof args.levels === 'number' ? { levels: args.levels } : {}),
               });
             }
             return sanitizeBevelPatch(m, {

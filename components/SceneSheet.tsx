@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Check,
@@ -11,6 +11,7 @@ import {
   Eye,
   EyeOff,
   Folder,
+  Grid3x3,
   Lock,
   Moon,
   Mountain,
@@ -21,10 +22,14 @@ import {
   Sunset,
   Trash2,
   Unlock,
+  Upload,
   X,
 } from 'lucide-react';
 import {
+  EnvironmentBackgroundMode,
+  EnvironmentGroundKind,
   EnvironmentPresetId,
+  EnvironmentSettings,
   QualityLevel,
   SceneCamera,
   SceneLight,
@@ -36,7 +41,8 @@ import {
   TerrainPresetId,
 } from '@/types/scene';
 import { exportSceneJson, getObjectDisplayName } from '@/lib/scene-helpers';
-import { ENVIRONMENT_PRESETS } from '@/lib/environment-presets';
+import { ENVIRONMENT_PRESETS, resolveEnvironmentConfig } from '@/lib/environment-presets';
+import { MAX_HDR_BYTES } from '@/lib/db';
 import { QUALITY_LEVELS } from '@/lib/settings';
 import { ShapeIcon } from '@/components/ShapeIcon';
 import {
@@ -72,6 +78,8 @@ interface SceneSheetProps {
   onStartRiverDraw?: () => void;
   onAddWaterfall?: () => void;
   environment: EnvironmentPresetId;
+  environmentSettings?: EnvironmentSettings;
+  hdrUploading?: boolean;
   settings: StudioSettings;
   saveStatus: 'idle' | 'saving' | 'saved' | 'error';
   isDirty: boolean;
@@ -100,10 +108,34 @@ interface SceneSheetProps {
   terrainSelected?: boolean;
   onSelectTerrain?: () => void;
   onChangeEnvironment: (env: EnvironmentPresetId) => void;
+  onPreviewEnvironmentSettings?: (patch: Partial<EnvironmentSettings>) => void;
+  onCommitEnvironmentSettingsPreview?: () => void;
+  onCommitEnvironmentSettings?: (patch: Partial<EnvironmentSettings>) => void;
+  onResetEnvironmentSettings?: () => void;
+  onUploadCustomHdr?: (file: File) => Promise<void> | void;
   onChangeSettings: (next: StudioSettings) => void;
   onResetCamera: () => void;
   onSave: () => void;
 }
+
+const BG_SWATCHES = ['#3f3f3f', '#1e293b', '#0f172a', '#cbd5e1', '#f8fafc', '#93c5fd', '#fdba74', '#000000'];
+const SUN_SWATCHES = ['#ffffff', '#fff6e5', '#ffd8a8', '#ffac66', '#dbeafe', '#cbd5ff'];
+const GROUND_SWATCHES = ['#7c9b57', '#9c8064', '#cbd5e1', '#eaeef3', '#3f3f3f', '#475569'];
+const FOG_SWATCHES = ['#dcebf7', '#e9ae87', '#0f1b2e', '#eef2f6', '#3f3f3f', '#cbd5e1'];
+
+const BG_MODE_OPTIONS: { id: EnvironmentBackgroundMode; label: string }[] = [
+  { id: 'hdri', label: 'HDRI' },
+  { id: 'solid', label: 'Solid' },
+  { id: 'gradient', label: 'Gradient' },
+  { id: 'customHdr', label: 'My .hdr' },
+];
+
+const GROUND_KIND_OPTIONS: { id: EnvironmentGroundKind; label: string }[] = [
+  { id: 'grass', label: 'Grass' },
+  { id: 'concrete', label: 'Concrete' },
+  { id: 'earth', label: 'Earth' },
+  { id: 'solid', label: 'Plain' },
+];
 
 type ListEntry =
   | { kind: 'group'; groupId: string; members: SceneObject[] }
@@ -134,6 +166,8 @@ export function SceneSheet({
   onStartRiverDraw,
   onAddWaterfall,
   environment,
+  environmentSettings,
+  hdrUploading = false,
   settings,
   saveStatus,
   isDirty,
@@ -162,6 +196,11 @@ export function SceneSheet({
   terrainSelected = false,
   onSelectTerrain,
   onChangeEnvironment,
+  onPreviewEnvironmentSettings,
+  onCommitEnvironmentSettingsPreview,
+  onCommitEnvironmentSettings,
+  onResetEnvironmentSettings,
+  onUploadCustomHdr,
   onChangeSettings,
   onResetCamera,
   onSave,
@@ -176,6 +215,16 @@ export function SceneSheet({
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
   const [editingId, setEditingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [openWorldSection, setOpenWorldSection] = useState<
+    'background' | 'light' | 'ground' | 'fog' | null
+  >('background');
+  const hdrInputRef = useRef<HTMLInputElement>(null);
+
+  const resolvedWorld = useMemo(
+    () => resolveEnvironmentConfig(environment, environmentSettings),
+    [environment, environmentSettings],
+  );
+  const maxHdrMb = Math.round(MAX_HDR_BYTES / (1024 * 1024));
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
@@ -581,9 +630,21 @@ export function SceneSheet({
               )}
 
             {tab === 'environment' && (
-              <div className="space-y-4 px-1 py-1">
+              <div className="space-y-3 px-1 py-1">
                 <div>
-                  <p className="mb-2 text-xs font-semibold text-slate-600">Environment</p>
+                  <div className="mb-2 flex items-center justify-between">
+                    <p className="text-xs font-semibold text-slate-600">Preset</p>
+                    {onResetEnvironmentSettings && resolvedWorld.hasCustomOverrides && (
+                      <button
+                        type="button"
+                        onClick={onResetEnvironmentSettings}
+                        className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>Reset to preset</span>
+                      </button>
+                    )}
+                  </div>
                   <div className="grid grid-cols-2 gap-2">
                     {ENVIRONMENT_PRESETS.map((preset) => {
                       const active = environment === preset.id;
@@ -594,7 +655,9 @@ export function SceneSheet({
                             ? Moon
                             : preset.id === 'studio'
                               ? CloudSun
-                              : Sun;
+                              : preset.id === 'blender'
+                                ? Grid3x3
+                                : Sun;
                       return (
                         <button
                           key={preset.id}
@@ -611,6 +674,675 @@ export function SceneSheet({
                         </button>
                       );
                     })}
+                  </div>
+                </div>
+
+                {/* Hidden .hdr file picker */}
+                <input
+                  ref={hdrInputRef}
+                  type="file"
+                  accept=".hdr"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (file && onUploadCustomHdr) {
+                      void onUploadCustomHdr(file);
+                    }
+                  }}
+                />
+
+                {/* Collapsible World Customization Sections */}
+                <div className="space-y-1.5 border-t border-slate-100 pt-3">
+                  {/* BACKGROUND */}
+                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenWorldSection((curr) =>
+                          curr === 'background' ? null : 'background',
+                        )
+                      }
+                      className="flex h-11 w-full items-center justify-between px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                    >
+                      <span>Background</span>
+                      <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500">
+                        <span className="capitalize">
+                          {resolvedWorld.backgroundMode === 'customHdr'
+                            ? 'My .hdr'
+                            : resolvedWorld.backgroundMode === 'hdri'
+                              ? 'HDRI'
+                              : resolvedWorld.backgroundMode}
+                        </span>
+                        {openWorldSection === 'background' ? (
+                          <ChevronDown className="h-4 w-4" />
+                        ) : (
+                          <ChevronRight className="h-4 w-4" />
+                        )}
+                      </span>
+                    </button>
+                    {openWorldSection === 'background' && (
+                      <div className="space-y-3 border-t border-slate-100 px-3 py-3">
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {BG_MODE_OPTIONS.map((opt) => {
+                            const active = resolvedWorld.backgroundMode === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => {
+                                  if (opt.id === 'customHdr' && !resolvedWorld.customHdrAssetId) {
+                                    hdrInputRef.current?.click();
+                                    return;
+                                  }
+                                  onCommitEnvironmentSettings?.({ backgroundMode: opt.id });
+                                }}
+                                className={`h-9 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer ${
+                                  active
+                                    ? 'border-blue-600 bg-blue-600 text-white'
+                                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {resolvedWorld.backgroundMode === 'customHdr' && (
+                          <div className="space-y-2 rounded-lg bg-slate-50 p-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate text-[11px] font-medium text-slate-700">
+                                {hdrUploading
+                                  ? 'Uploading...'
+                                  : resolvedWorld.customHdrName ?? 'No .hdr file'}
+                              </span>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={hdrUploading}
+                                  onClick={() => hdrInputRef.current?.click()}
+                                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer disabled:opacity-50"
+                                >
+                                  <Upload className="h-3 w-3" />
+                                  <span>{resolvedWorld.customHdrAssetId ? 'Replace' : 'Upload'}</span>
+                                </button>
+                                {resolvedWorld.customHdrAssetId && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onCommitEnvironmentSettings?.({
+                                        backgroundMode: 'hdri',
+                                        customHdrAssetId: undefined,
+                                        customHdrName: undefined,
+                                      })
+                                    }
+                                    aria-label="Clear custom HDR"
+                                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 hover:bg-slate-100 cursor-pointer"
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <p className="text-[10px] text-slate-500">
+                              Saved in this project (.hdr, max {maxHdrMb} MB)
+                            </p>
+                          </div>
+                        )}
+
+                        {resolvedWorld.backgroundMode === 'solid' && (
+                          <div className="space-y-1.5">
+                            <span className="text-[11px] font-medium text-slate-600">Color</span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {BG_SWATCHES.map((hex) => {
+                                const selected =
+                                  resolvedWorld.backgroundColor.toLowerCase() === hex.toLowerCase();
+                                return (
+                                  <button
+                                    key={hex}
+                                    type="button"
+                                    aria-label={`Background color ${hex}`}
+                                    onClick={() =>
+                                      onCommitEnvironmentSettings?.({ backgroundColor: hex })
+                                    }
+                                    className={`h-7 w-7 rounded-full border cursor-pointer ${
+                                      selected
+                                        ? 'border-blue-600 ring-2 ring-blue-200'
+                                        : 'border-slate-300'
+                                    }`}
+                                    style={{ backgroundColor: hex }}
+                                  />
+                                );
+                              })}
+                              <input
+                                type="color"
+                                aria-label="Custom background color"
+                                value={resolvedWorld.backgroundColor}
+                                onChange={(e) =>
+                                  onPreviewEnvironmentSettings?.({ backgroundColor: e.target.value })
+                                }
+                                onBlur={() => onCommitEnvironmentSettingsPreview?.()}
+                                className="h-7 w-9 cursor-pointer rounded-md border border-slate-300 bg-white p-0.5"
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {resolvedWorld.backgroundMode === 'gradient' && (
+                          <div className="grid grid-cols-3 gap-2">
+                            {(
+                              [
+                                { key: 'gradientTop', label: 'Top', val: resolvedWorld.gradientTop },
+                                {
+                                  key: 'gradientHorizon',
+                                  label: 'Horizon',
+                                  val: resolvedWorld.gradientHorizon,
+                                },
+                                {
+                                  key: 'gradientBottom',
+                                  label: 'Bottom',
+                                  val: resolvedWorld.gradientBottom,
+                                },
+                              ] as const
+                            ).map((stop) => (
+                              <label
+                                key={stop.key}
+                                className="flex flex-col gap-1 text-[11px] font-medium text-slate-600"
+                              >
+                                <span>{stop.label}</span>
+                                <input
+                                  type="color"
+                                  value={stop.val}
+                                  onChange={(e) =>
+                                    onPreviewEnvironmentSettings?.({ [stop.key]: e.target.value })
+                                  }
+                                  onBlur={() => onCommitEnvironmentSettingsPreview?.()}
+                                  className="h-9 w-full cursor-pointer rounded-lg border border-slate-200 bg-white p-0.5"
+                                />
+                              </label>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* Rotation, Blur, Exposure */}
+                        <div className="space-y-2.5 pt-1">
+                          <div>
+                            <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-600">
+                              <span>Rotation</span>
+                              <span className="tabular-nums text-slate-800">
+                                {Math.round(resolvedWorld.backgroundRotation)}°
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={360}
+                              step={1}
+                              value={resolvedWorld.backgroundRotation}
+                              onChange={(e) =>
+                                onPreviewEnvironmentSettings?.({
+                                  backgroundRotation: Number(e.target.value),
+                                })
+                              }
+                              onPointerUp={() => onCommitEnvironmentSettingsPreview?.()}
+                              onKeyUp={() => onCommitEnvironmentSettingsPreview?.()}
+                              className="h-3 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
+                            />
+                          </div>
+
+                          <div>
+                            <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-600">
+                              <span>Blur</span>
+                              <span className="tabular-nums text-slate-800">
+                                {Math.round(resolvedWorld.backgroundBlur * 100)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={100}
+                              step={1}
+                              value={Math.round(resolvedWorld.backgroundBlur * 100)}
+                              onChange={(e) =>
+                                onPreviewEnvironmentSettings?.({
+                                  backgroundBlur: Number(e.target.value) / 100,
+                                })
+                              }
+                              onPointerUp={() => onCommitEnvironmentSettingsPreview?.()}
+                              onKeyUp={() => onCommitEnvironmentSettingsPreview?.()}
+                              className="h-3 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
+                            />
+                          </div>
+
+                          <div>
+                            <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-600">
+                              <span>Exposure</span>
+                              <span className="tabular-nums text-slate-800">
+                                {resolvedWorld.exposure.toFixed(2)}
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={20}
+                              max={250}
+                              step={5}
+                              value={Math.round(resolvedWorld.exposure * 100)}
+                              onChange={(e) =>
+                                onPreviewEnvironmentSettings?.({
+                                  exposure: Number(e.target.value) / 100,
+                                })
+                              }
+                              onPointerUp={() => onCommitEnvironmentSettingsPreview?.()}
+                              onKeyUp={() => onCommitEnvironmentSettingsPreview?.()}
+                              className="h-3 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* LIGHT */}
+                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenWorldSection((curr) => (curr === 'light' ? null : 'light'))
+                      }
+                      className="flex h-11 w-full items-center justify-between px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                    >
+                      <span>Light</span>
+                      <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500">
+                        <span className="tabular-nums">
+                          {Math.round(resolvedWorld.lightStrength * 100)}%
+                        </span>
+                        {openWorldSection === 'light' ? (
+                          <ChevronDown className="h-4 w-4" />
+                        ) : (
+                          <ChevronRight className="h-4 w-4" />
+                        )}
+                      </span>
+                    </button>
+                    {openWorldSection === 'light' && (
+                      <div className="space-y-2.5 border-t border-slate-100 px-3 py-3">
+                        <div>
+                          <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-600">
+                            <span>Overall strength</span>
+                            <span className="tabular-nums text-slate-800">
+                              {Math.round(resolvedWorld.lightStrength * 100)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={250}
+                            step={5}
+                            value={Math.round(resolvedWorld.lightStrength * 100)}
+                            onChange={(e) =>
+                              onPreviewEnvironmentSettings?.({
+                                lightStrength: Number(e.target.value) / 100,
+                              })
+                            }
+                            onPointerUp={() => onCommitEnvironmentSettingsPreview?.()}
+                            onKeyUp={() => onCommitEnvironmentSettingsPreview?.()}
+                            className="h-3 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
+                          />
+                        </div>
+
+                        <div>
+                          <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-600">
+                            <span>Sun direction</span>
+                            <span className="tabular-nums text-slate-800">
+                              {Math.round(resolvedWorld.sunDirection)}°
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={360}
+                            step={1}
+                            value={resolvedWorld.sunDirection}
+                            onChange={(e) =>
+                              onPreviewEnvironmentSettings?.({
+                                sunDirection: Number(e.target.value),
+                              })
+                            }
+                            onPointerUp={() => onCommitEnvironmentSettingsPreview?.()}
+                            onKeyUp={() => onCommitEnvironmentSettingsPreview?.()}
+                            className="h-3 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
+                          />
+                        </div>
+
+                        <div>
+                          <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-600">
+                            <span>Sun height</span>
+                            <span className="tabular-nums text-slate-800">
+                              {Math.round(resolvedWorld.sunHeight)}°
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={5}
+                            max={85}
+                            step={1}
+                            value={resolvedWorld.sunHeight}
+                            onChange={(e) =>
+                              onPreviewEnvironmentSettings?.({
+                                sunHeight: Number(e.target.value),
+                              })
+                            }
+                            onPointerUp={() => onCommitEnvironmentSettingsPreview?.()}
+                            onKeyUp={() => onCommitEnvironmentSettingsPreview?.()}
+                            className="h-3 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
+                          />
+                        </div>
+
+                        <div>
+                          <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-600">
+                            <span>Sun strength</span>
+                            <span className="tabular-nums text-slate-800">
+                              {resolvedWorld.sunStrength.toFixed(2)}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={500}
+                            step={10}
+                            value={Math.round(resolvedWorld.sunStrength * 100)}
+                            onChange={(e) =>
+                              onPreviewEnvironmentSettings?.({
+                                sunStrength: Number(e.target.value) / 100,
+                              })
+                            }
+                            onPointerUp={() => onCommitEnvironmentSettingsPreview?.()}
+                            onKeyUp={() => onCommitEnvironmentSettingsPreview?.()}
+                            className="h-3 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
+                          />
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <span className="text-[11px] font-medium text-slate-600">Sun color</span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {SUN_SWATCHES.map((hex) => {
+                              const selected =
+                                resolvedWorld.sunColor.toLowerCase() === hex.toLowerCase();
+                              return (
+                                <button
+                                  key={hex}
+                                  type="button"
+                                  aria-label={`Sun color ${hex}`}
+                                  onClick={() => onCommitEnvironmentSettings?.({ sunColor: hex })}
+                                  className={`h-7 w-7 rounded-full border cursor-pointer ${
+                                    selected
+                                      ? 'border-blue-600 ring-2 ring-blue-200'
+                                      : 'border-slate-300'
+                                  }`}
+                                  style={{ backgroundColor: hex }}
+                                />
+                              );
+                            })}
+                            <input
+                              type="color"
+                              aria-label="Custom sun color"
+                              value={resolvedWorld.sunColor}
+                              onChange={(e) =>
+                                onPreviewEnvironmentSettings?.({ sunColor: e.target.value })
+                              }
+                              onBlur={() => onCommitEnvironmentSettingsPreview?.()}
+                              className="h-7 w-9 cursor-pointer rounded-md border border-slate-300 bg-white p-0.5"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-600">
+                            <span>Shadow strength</span>
+                            <span className="tabular-nums text-slate-800">
+                              {Math.round(resolvedWorld.shadowStrength * 100)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={2}
+                            value={Math.round(resolvedWorld.shadowStrength * 100)}
+                            onChange={(e) =>
+                              onPreviewEnvironmentSettings?.({
+                                shadowStrength: Number(e.target.value) / 100,
+                              })
+                            }
+                            onPointerUp={() => onCommitEnvironmentSettingsPreview?.()}
+                            onKeyUp={() => onCommitEnvironmentSettingsPreview?.()}
+                            className="h-3 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* GROUND */}
+                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenWorldSection((curr) => (curr === 'ground' ? null : 'ground'))
+                      }
+                      className="flex h-11 w-full items-center justify-between px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                    >
+                      <span>Ground</span>
+                      <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500">
+                        <span className="capitalize">
+                          {resolvedWorld.groundVisible
+                            ? resolvedWorld.groundKind === 'solid'
+                              ? 'Plain'
+                              : resolvedWorld.groundKind
+                            : 'Hidden'}
+                        </span>
+                        {openWorldSection === 'ground' ? (
+                          <ChevronDown className="h-4 w-4" />
+                        ) : (
+                          <ChevronRight className="h-4 w-4" />
+                        )}
+                      </span>
+                    </button>
+                    {openWorldSection === 'ground' && (
+                      <div className="space-y-3 border-t border-slate-100 px-3 py-3">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onCommitEnvironmentSettings?.({
+                              groundVisible: !resolvedWorld.groundVisible,
+                            })
+                          }
+                          className="flex h-10 w-full items-center justify-between rounded-lg bg-slate-50 px-2.5 text-xs font-medium text-slate-800 cursor-pointer"
+                        >
+                          <span>Show ground</span>
+                          <span
+                            className={`flex h-6 w-10 items-center rounded-full p-0.5 transition-colors ${
+                              resolvedWorld.groundVisible
+                                ? 'bg-blue-600 justify-end'
+                                : 'bg-slate-300 justify-start'
+                            }`}
+                          >
+                            <span className="h-5 w-5 rounded-full bg-white shadow-xs" />
+                          </span>
+                        </button>
+                        {!resolvedWorld.groundVisible && (
+                          <p className="text-[11px] text-slate-500">
+                            Hiding the ground keeps your terrain safe.
+                          </p>
+                        )}
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {GROUND_KIND_OPTIONS.map((opt) => {
+                            const active = resolvedWorld.groundKind === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() =>
+                                  onCommitEnvironmentSettings?.({
+                                    groundKind: opt.id,
+                                    groundVisible: true,
+                                  })
+                                }
+                                className={`h-9 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer ${
+                                  active
+                                    ? 'border-blue-600 bg-blue-600 text-white'
+                                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <div className="space-y-1.5">
+                          <span className="text-[11px] font-medium text-slate-600">
+                            Ground color
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {GROUND_SWATCHES.map((hex) => {
+                              const selected =
+                                resolvedWorld.groundColor.toLowerCase() === hex.toLowerCase();
+                              return (
+                                <button
+                                  key={hex}
+                                  type="button"
+                                  aria-label={`Ground color ${hex}`}
+                                  onClick={() =>
+                                    onCommitEnvironmentSettings?.({ groundColor: hex })
+                                  }
+                                  className={`h-7 w-7 rounded-full border cursor-pointer ${
+                                    selected
+                                      ? 'border-blue-600 ring-2 ring-blue-200'
+                                      : 'border-slate-300'
+                                  }`}
+                                  style={{ backgroundColor: hex }}
+                                />
+                              );
+                            })}
+                            <input
+                              type="color"
+                              aria-label="Custom ground color"
+                              value={resolvedWorld.groundColor}
+                              onChange={(e) =>
+                                onPreviewEnvironmentSettings?.({ groundColor: e.target.value })
+                              }
+                              onBlur={() => onCommitEnvironmentSettingsPreview?.()}
+                              className="h-7 w-9 cursor-pointer rounded-md border border-slate-300 bg-white p-0.5"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* FOG */}
+                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenWorldSection((curr) => (curr === 'fog' ? null : 'fog'))
+                      }
+                      className="flex h-11 w-full items-center justify-between px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                    >
+                      <span>Fog</span>
+                      <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500">
+                        <span>
+                          {resolvedWorld.fogEnabled
+                            ? `${Math.round(resolvedWorld.fogFar)} m`
+                            : 'Off'}
+                        </span>
+                        {openWorldSection === 'fog' ? (
+                          <ChevronDown className="h-4 w-4" />
+                        ) : (
+                          <ChevronRight className="h-4 w-4" />
+                        )}
+                      </span>
+                    </button>
+                    {openWorldSection === 'fog' && (
+                      <div className="space-y-3 border-t border-slate-100 px-3 py-3">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onCommitEnvironmentSettings?.({
+                              fogEnabled: !resolvedWorld.fogEnabled,
+                            })
+                          }
+                          className="flex h-10 w-full items-center justify-between rounded-lg bg-slate-50 px-2.5 text-xs font-medium text-slate-800 cursor-pointer"
+                        >
+                          <span>Enable fog</span>
+                          <span
+                            className={`flex h-6 w-10 items-center rounded-full p-0.5 transition-colors ${
+                              resolvedWorld.fogEnabled
+                                ? 'bg-blue-600 justify-end'
+                                : 'bg-slate-300 justify-start'
+                            }`}
+                          >
+                            <span className="h-5 w-5 rounded-full bg-white shadow-xs" />
+                          </span>
+                        </button>
+                        <div className="space-y-1.5">
+                          <span className="text-[11px] font-medium text-slate-600">Fog color</span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {FOG_SWATCHES.map((hex) => {
+                              const selected =
+                                resolvedWorld.fogColor.toLowerCase() === hex.toLowerCase();
+                              return (
+                                <button
+                                  key={hex}
+                                  type="button"
+                                  aria-label={`Fog color ${hex}`}
+                                  onClick={() => onCommitEnvironmentSettings?.({ fogColor: hex })}
+                                  className={`h-7 w-7 rounded-full border cursor-pointer ${
+                                    selected
+                                      ? 'border-blue-600 ring-2 ring-blue-200'
+                                      : 'border-slate-300'
+                                  }`}
+                                  style={{ backgroundColor: hex }}
+                                />
+                              );
+                            })}
+                            <input
+                              type="color"
+                              aria-label="Custom fog color"
+                              value={resolvedWorld.fogColor}
+                              onChange={(e) =>
+                                onPreviewEnvironmentSettings?.({ fogColor: e.target.value })
+                              }
+                              onBlur={() => onCommitEnvironmentSettingsPreview?.()}
+                              className="h-7 w-9 cursor-pointer rounded-md border border-slate-300 bg-white p-0.5"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-600">
+                            <span>Distance</span>
+                            <span className="tabular-nums text-slate-800">
+                              {Math.round(resolvedWorld.fogFar)} m
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={25}
+                            max={500}
+                            step={5}
+                            value={Math.round(resolvedWorld.fogFar)}
+                            onChange={(e) =>
+                              onPreviewEnvironmentSettings?.({
+                                fogDistance: Number(e.target.value),
+                              })
+                            }
+                            onPointerUp={() => onCommitEnvironmentSettingsPreview?.()}
+                            onKeyUp={() => onCommitEnvironmentSettingsPreview?.()}
+                            className="h-3 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
 

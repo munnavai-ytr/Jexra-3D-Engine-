@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   EditableMeshData,
   EditSubMode,
@@ -250,7 +251,7 @@ function buildCleanWedgeMesh(): EditableMeshData {
  * Welds vertices of any Three.js BufferGeometry into a clean EditableMeshData.
  * Keeps vertex counts compact so mobile touch editing feels crisp and effortless.
  */
-function weldBufferGeometry(geo: THREE.BufferGeometry): EditableMeshData {
+export function weldBufferGeometry(geo: THREE.BufferGeometry): EditableMeshData {
   const posAttr = geo.getAttribute('position');
   if (!posAttr || posAttr.count === 0) {
     return buildCleanCubeMesh();
@@ -409,14 +410,20 @@ export function convertObjectToEditableMesh(
  * (or area-weighted smooth normals with sharp creases when smoothCreaseAngle is set)
  * and clean box-projected UVs so PBR textures/overrides map properly.
  */
-export function buildGeometryFromEditableMesh(mesh: EditableMeshData): THREE.BufferGeometry {
+export function buildGeometryFromEditableMesh(
+  mesh: EditableMeshData,
+  overrideShading?: 'flat' | 'smooth',
+  overrideCreaseAngle?: number,
+): THREE.BufferGeometry {
   const posList: number[] = [];
   const normList: number[] = [];
   const uvList: number[] = [];
-  const useSmooth =
+  const useLegacySmooth =
+    overrideShading === undefined &&
     typeof mesh.smoothCreaseAngle === 'number' &&
     Number.isFinite(mesh.smoothCreaseAngle) &&
     mesh.smoothCreaseAngle > 0;
+  const useSmooth = useLegacySmooth;
 
   if (!useSmooth) {
     for (const face of mesh.faces) {
@@ -531,6 +538,22 @@ export function buildGeometryFromEditableMesh(mesh: EditableMeshData): THREE.Buf
   geo.setAttribute('position', new THREE.Float32BufferAttribute(posList, 3));
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(normList, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvList, 2));
+  if (overrideShading === 'smooth') {
+    const angleDeg =
+      typeof overrideCreaseAngle === 'number' && Number.isFinite(overrideCreaseAngle)
+        ? overrideCreaseAngle
+        : typeof mesh.smoothCreaseAngle === 'number' && Number.isFinite(mesh.smoothCreaseAngle)
+          ? mesh.smoothCreaseAngle
+          : 35;
+    const creased = toCreasedNormals(
+      geo,
+      THREE.MathUtils.degToRad(Math.max(1, Math.min(180, angleDeg))),
+    );
+    geo.dispose();
+    creased.computeBoundingBox();
+    creased.computeBoundingSphere();
+    return creased;
+  }
   geo.computeBoundingBox();
   geo.computeBoundingSphere();
   return geo;

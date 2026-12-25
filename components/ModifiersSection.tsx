@@ -1,8 +1,10 @@
 'use client';
 
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
+  CircleDot,
   Check,
   Eye,
   EyeOff,
@@ -18,13 +20,16 @@ import {
   ModifierAxis,
   ModifierItem,
   SceneObject,
+  SubdivisionModifier,
 } from '@/types/scene';
 import {
+  estimateSubdivisionStatus,
   formatModifierSummary,
   getModifierSupport,
   sanitizeArrayPatch,
   sanitizeBevelPatch,
   sanitizeMirrorPatch,
+  sanitizeSubdivisionPatch,
 } from '@/lib/modifiers';
 
 interface ModifiersSectionProps {
@@ -81,7 +86,7 @@ function ModSlider({
         onMouseUp={onCommit}
         onTouchEnd={onCommit}
         onBlur={onCommit}
-        className="h-2 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
+        className="h-3 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-blue-600"
       />
     </label>
   );
@@ -105,6 +110,7 @@ export function ModifiersSection({
   const mirrorSupport = getModifierSupport('mirror', targetObjects);
   const arraySupport = getModifierSupport('array', targetObjects);
   const bevelSupport = getModifierSupport('bevel', targetObjects);
+  const subdivisionSupport = getModifierSupport('subdivision', targetObjects);
 
   const btnHeight = isEmbedded ? 'h-9' : 'h-11';
   const iconBtnSize = isEmbedded ? 'h-8 w-8' : 'h-10 w-10';
@@ -137,6 +143,13 @@ export function ModifiersSection({
       supported: bevelSupport.supported,
       reason: bevelSupport.reason,
     },
+    {
+      type: 'subdivision',
+      label: 'Subdivide',
+      icon: CircleDot,
+      supported: subdivisionSupport.supported,
+      reason: subdivisionSupport.reason,
+    },
   ];
 
   return (
@@ -151,7 +164,7 @@ export function ModifiersSection({
           </p>
         </div>
 
-        <div className="grid grid-cols-3 gap-1.5">
+        <div className="grid grid-cols-4 gap-1.5">
           {modOptions.map((opt) => {
             const Icon = opt.icon;
             return (
@@ -161,7 +174,7 @@ export function ModifiersSection({
                 disabled={!opt.supported}
                 title={opt.reason ?? `Add ${opt.label} modifier`}
                 onClick={() => onAddModifier(opt.type)}
-                className={`flex flex-col items-center justify-center gap-0.5 rounded-xl border px-1 text-[11px] font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45 ${
+                className={`flex flex-col items-center justify-center gap-0.5 rounded-xl border px-1 text-[10px] font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45 ${
                   isEmbedded ? 'min-h-[48px]' : 'min-h-[52px]'
                 } border-slate-200 bg-white text-slate-700 hover:border-blue-400 hover:bg-blue-50 hover:text-blue-700`}
               >
@@ -177,6 +190,11 @@ export function ModifiersSection({
             {bevelSupport.reason}
           </p>
         )}
+        {!subdivisionSupport.supported && subdivisionSupport.reason && (
+          <p className="rounded-xl bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-500">
+            {subdivisionSupport.reason}
+          </p>
+        )}
       </div>
 
       {/* Stack */}
@@ -184,7 +202,7 @@ export function ModifiersSection({
         <div className="rounded-xl border border-dashed border-slate-200 px-3 py-5 text-center">
           <p className="text-xs font-medium text-slate-600">No modifiers yet</p>
           <p className="mt-1 text-[11px] text-slate-400">
-            Stack Mirror, Array, or Bevel non-destructively. Toggle, reorder, or Apply anytime.
+            Stack Mirror, Array, Bevel, or Subdivision. Toggle, reorder, or Apply anytime.
           </p>
         </div>
       ) : (
@@ -197,7 +215,13 @@ export function ModifiersSection({
                 ? FlipHorizontal2
                 : mod.type === 'array'
                   ? Grid2x2
-                  : Hexagon;
+                  : mod.type === 'subdivision'
+                    ? CircleDot
+                    : Hexagon;
+            const subCap =
+              mod.type === 'subdivision'
+                ? estimateSubdivisionStatus(targetObjects, mod.levels)
+                : null;
 
             return (
               <div
@@ -457,6 +481,32 @@ export function ModifiersSection({
                         }
                         onCommit={onCommitModifierPreview}
                       />
+                    </>
+                  )}
+
+                  {mod.type === 'subdivision' && (
+                    <>
+                      <ModSlider
+                        label="Levels"
+                        value={mod.levels}
+                        min={1}
+                        max={3}
+                        step={1}
+                        format={(v) => `Level ${Math.round(v)}`}
+                        onPreview={(v) =>
+                          onPreviewModifier(
+                            mod.id,
+                            sanitizeSubdivisionPatch(mod as SubdivisionModifier, { levels: v }),
+                          )
+                        }
+                        onCommit={onCommitModifierPreview}
+                      />
+                      {subCap?.capped && subCap.message && (
+                        <div className="flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-800">
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                          <span>{subCap.message}</span>
+                        </div>
+                      )}
                     </>
                   )}
 

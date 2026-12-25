@@ -189,7 +189,40 @@ export type MaterialPresetId =
   | 'roofTile'
   | 'concrete';
 
-export type EnvironmentPresetId = 'day' | 'sunset' | 'night' | 'studio';
+export type EnvironmentPresetId = 'day' | 'sunset' | 'night' | 'studio' | 'blender';
+
+export type EnvironmentBackgroundMode = 'hdri' | 'solid' | 'gradient' | 'customHdr';
+
+export type EnvironmentGroundKind = 'grass' | 'concrete' | 'earth' | 'solid';
+
+/**
+ * Optional per-project World/Environment customization layered on top of a preset.
+ * Old projects without this field render presets identically.
+ */
+export interface EnvironmentSettings {
+  backgroundMode?: EnvironmentBackgroundMode;
+  backgroundColor?: string;
+  gradientTop?: string;
+  gradientHorizon?: string;
+  gradientBottom?: string;
+  customHdrAssetId?: string;
+  customHdrName?: string;
+  backgroundRotation?: number; // 0..360 degrees
+  backgroundBlur?: number; // 0..1
+  exposure?: number; // 0.2..2.5
+  lightStrength?: number; // 0..2.5 overall multiplier
+  sunDirection?: number; // 0..360 azimuth degrees
+  sunHeight?: number; // 5..85 elevation degrees
+  sunStrength?: number; // 0..5
+  sunColor?: string;
+  shadowStrength?: number; // 0..1
+  groundVisible?: boolean;
+  groundKind?: EnvironmentGroundKind;
+  groundColor?: string;
+  fogEnabled?: boolean;
+  fogColor?: string;
+  fogDistance?: number; // 25..500 meters (fogFar)
+}
 
 export type QualityLevel = 'low' | 'medium' | 'high';
 
@@ -249,7 +282,14 @@ export interface BevelModifier {
   segments: number; // 1..5
 }
 
-export type ModifierItem = MirrorModifier | ArrayModifier | BevelModifier;
+export interface SubdivisionModifier {
+  id: string;
+  type: 'subdivision';
+  enabled: boolean;
+  levels: number; // 1..3
+}
+
+export type ModifierItem = MirrorModifier | ArrayModifier | BevelModifier | SubdivisionModifier;
 
 export type GroupModifiersMap = Record<string, ModifierItem[]>;
 
@@ -426,6 +466,10 @@ export interface SceneObject {
   materialOverride?: MaterialOverride;
   modifiers?: ModifierItem[];
   editableMesh?: EditableMeshData;
+  /** Optional Blender-like shading override: undefined keeps existing object shading unchanged. */
+  smoothShading?: boolean;
+  /** Optional crease angle in degrees (1..180) used when smoothShading is true. */
+  creaseAngle?: number;
   shapeParams?: ShapeParams;
   waterParams?: WaterParams;
   buildingParams?: BuildingBuilderParams;
@@ -520,7 +564,7 @@ export interface MyLibraryItem {
 export interface SceneAsset {
   id: string;
   projectId: string;
-  kind: 'svg' | 'image' | 'glb';
+  kind: 'svg' | 'image' | 'glb' | 'hdr';
   name: string;
   mimeType: string;
   data: ArrayBuffer | string;
@@ -542,6 +586,7 @@ export interface SceneProject {
   thumbnail?: string;
   animation?: SceneAnimation;
   environment?: EnvironmentPresetId;
+  environmentSettings?: EnvironmentSettings;
 }
 
 export interface StudioSettings {
