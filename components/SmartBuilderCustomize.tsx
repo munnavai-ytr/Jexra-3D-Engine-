@@ -9,9 +9,11 @@ import {
   CastleBuilderParams,
   FenceBuilderParams,
   FenceStyle,
+  RiverBuilderParams,
   RoadBuilderParams,
   RoadStyle,
   SceneObject,
+  WaterfallBuilderParams,
 } from '@/types/scene';
 import {
   BUILDING_PRESETS,
@@ -20,7 +22,9 @@ import {
   resolveBuildingParams,
   resolveCastleParams,
   resolveFenceParams,
+  resolveRiverParams,
   resolveRoadParams,
+  resolveWaterfallParams,
 } from '@/lib/smart-builders';
 
 interface SmartBuilderCustomizeProps {
@@ -32,7 +36,7 @@ interface SmartBuilderCustomizeProps {
   onPreviewPatch: (id: string, patch: Partial<SceneObject>) => void;
   onCommitPreview: () => void;
   onCommitPatch: (id: string, patch: Partial<SceneObject>) => void;
-  onStartRedrawPath?: (objectId: string, kind: 'road' | 'fence') => void;
+  onStartRedrawPath?: (objectId: string, kind: 'road' | 'fence' | 'river') => void;
   onEnterEditMode?: (obj: SceneObject) => void;
   canConvertToMesh: boolean;
 }
@@ -614,6 +618,96 @@ export function SmartBuilderCustomize({
           <ColorSwatchRow label="Main Color" value={fp.color} disabled={isLocked} onPreview={(c) => previewFp({ color: c })} onCommit={onCommitPreview} />
           <ColorSwatchRow label="Accent / Posts" value={fp.secondaryColor} disabled={isLocked} onPreview={(c) => previewFp({ secondaryColor: c })} onCommit={onCommitPreview} />
         </div>
+      </div>
+    );
+  }
+
+  if (primary.type === 'river') {
+    const rvp = resolveRiverParams(primary.riverParams);
+    const previewRvp = (patch: Partial<RiverBuilderParams>) => {
+      const next = resolveRiverParams({ ...rvp, ...patch });
+      onPreviewPatch(primary.id, { riverParams: next, color: next.waterColor });
+    };
+    const commitRvp = (patch: Partial<RiverBuilderParams>) => {
+      const next = resolveRiverParams({ ...rvp, ...patch });
+      onCommitPatch(primary.id, { riverParams: next, color: next.waterColor });
+    };
+
+    if (section === 'simple') {
+      return (
+        <div className="space-y-3">
+          {onStartRedrawPath && (
+            <button
+              type="button"
+              disabled={isLocked}
+              onClick={() => onStartRedrawPath(primary.id, 'river')}
+              className={`flex ${btnHeight} w-full items-center justify-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 text-xs font-semibold text-sky-700 hover:bg-sky-100 cursor-pointer disabled:opacity-45`}
+            >
+              <PenTool className="h-4 w-4" />
+              <span>Redraw River Path ({rvp.points.length} pts)</span>
+            </button>
+          )}
+
+          <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+            <SliderRow label="River Width" value={rvp.width} min={2} max={28} step={0.5} disabled={isLocked} format={(v) => `${v.toFixed(1)} m`} onPreview={(v) => previewRvp({ width: v })} onCommit={onCommitPreview} />
+            <SliderRow label="Channel Depth" value={rvp.depth} min={0.6} max={6} step={0.2} disabled={isLocked} format={(v) => `${v.toFixed(1)} m`} onPreview={(v) => previewRvp({ depth: v })} onCommit={onCommitPreview} />
+            <SliderRow label="Flow Speed" value={rvp.flowSpeed} min={0.05} max={3} step={0.05} disabled={isLocked} format={(v) => `${v.toFixed(2)}×`} onPreview={(v) => previewRvp({ flowSpeed: v })} onCommit={onCommitPreview} />
+            <SliderRow label="Foam" value={rvp.foam} min={0} max={1.5} step={0.05} disabled={isLocked} format={(v) => `${Math.round(v * 100)}%`} onPreview={(v) => previewRvp({ foam: v })} onCommit={onCommitPreview} />
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <ToggleRow label="Carve Terrain" checked={rvp.carveBank} disabled={isLocked} onChange={(v) => commitRvp({ carveBank: v })} />
+            <ToggleRow label="Auto Waterfalls" checked={rvp.hasWaterfall} disabled={isLocked} onChange={(v) => commitRvp({ hasWaterfall: v })} />
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div className="space-y-3">
+        <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+          River Details
+        </p>
+        <SliderRow label="Clarity" value={rvp.clarity} min={0} max={1} step={0.05} disabled={isLocked} format={(v) => `${Math.round(v * 100)}%`} onPreview={(v) => previewRvp({ clarity: v })} onCommit={onCommitPreview} />
+        <SliderRow label="Bank Slope Width" value={rvp.bankSlope} min={2} max={14} step={0.5} disabled={isLocked} format={(v) => `${v.toFixed(1)} m`} onPreview={(v) => previewRvp({ bankSlope: v })} onCommit={onCommitPreview} />
+        <SliderRow label="Waterfall Slope" value={rvp.waterfallThreshold} min={0.2} max={0.9} step={0.05} disabled={isLocked} format={(v) => `${Math.round(v * 100)}%`} onPreview={(v) => previewRvp({ waterfallThreshold: v })} onCommit={onCommitPreview} />
+        <ColorSwatchRow label="Water Color" value={rvp.waterColor} disabled={isLocked} onPreview={(c) => previewRvp({ waterColor: c })} onCommit={onCommitPreview} />
+      </div>
+    );
+  }
+
+  if (primary.type === 'waterfall') {
+    const wfp = resolveWaterfallParams(primary.waterfallParams);
+    const previewWfp = (patch: Partial<WaterfallBuilderParams>) => {
+      const next = resolveWaterfallParams({ ...wfp, ...patch });
+      onPreviewPatch(primary.id, { waterfallParams: next, color: next.waterColor });
+    };
+    const commitWfp = (patch: Partial<WaterfallBuilderParams>) => {
+      const next = resolveWaterfallParams({ ...wfp, ...patch });
+      onCommitPatch(primary.id, { waterfallParams: next, color: next.waterColor });
+    };
+
+    if (section === 'simple') {
+      return (
+        <div className="space-y-3">
+          <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+            <SliderRow label="Width" value={wfp.width} min={1.5} max={24} step={0.5} disabled={isLocked} format={(v) => `${v.toFixed(1)} m`} onPreview={(v) => previewWfp({ width: v })} onCommit={onCommitPreview} />
+            <SliderRow label="Height" value={wfp.height} min={2} max={40} step={0.5} disabled={isLocked} format={(v) => `${v.toFixed(1)} m`} onPreview={(v) => previewWfp({ height: v })} onCommit={onCommitPreview} />
+            <SliderRow label="Flow Speed" value={wfp.flowSpeed} min={0.2} max={3} step={0.05} disabled={isLocked} format={(v) => `${v.toFixed(2)}×`} onPreview={(v) => previewWfp({ flowSpeed: v })} onCommit={onCommitPreview} />
+            <SliderRow label="Foam" value={wfp.foam} min={0.1} max={1.8} step={0.05} disabled={isLocked} format={(v) => `${Math.round(v * 100)}%`} onPreview={(v) => previewWfp({ foam: v })} onCommit={onCommitPreview} />
+          </div>
+          <ToggleRow label="Plunge Pool" checked={wfp.hasPool} disabled={isLocked} onChange={(v) => commitWfp({ hasPool: v })} />
+        </div>
+      );
+    }
+
+    return (
+      <div className="space-y-3">
+        <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+          Waterfall Details
+        </p>
+        <SliderRow label="Forward Curve" value={wfp.curveOut} min={0.4} max={10} step={0.2} disabled={isLocked} format={(v) => `${v.toFixed(1)} m`} onPreview={(v) => previewWfp({ curveOut: v })} onCommit={onCommitPreview} />
+        <ColorSwatchRow label="Water Color" value={wfp.waterColor} disabled={isLocked} onPreview={(c) => previewWfp({ waterColor: c })} onCommit={onCommitPreview} />
       </div>
     );
   }

@@ -60,6 +60,8 @@ export const SHAPE_LABELS: Record<SceneObjectType, string> = {
   bridge: 'Bridge',
   road: 'Road',
   fence: 'Fence',
+  river: 'River',
+  waterfall: 'Waterfall',
 };
 
 export const BANGLA_CHAR_RE = /[\u0980-\u09FF]/;

@@ -12,16 +12,18 @@ import {
   FenceStyle,
   MaterialPresetId,
   QualityLevel,
+  RiverBuilderParams,
   RoadBuilderParams,
   RoadStyle,
   SceneObject,
   SceneTerrain,
   SmartBuilderType,
+  WaterfallBuilderParams,
 } from '@/types/scene';
 import { MaterialLibrary } from '@/lib/pbr-materials';
-import { sampleTerrainHeightAt, WaterFootprint } from '@/lib/terrain';
+import { getTerrainHeightGrid, sampleTerrainHeightAt, TERRAIN_GRID_RES, TERRAIN_HALF, TERRAIN_STEP, WaterFootprint } from '@/lib/terrain';
 import { roundNum } from '@/lib/scene-helpers';
-import { WaterMaterialHandle } from '@/lib/water-shader';
+import { createWaterGlbFallbackMaterial, WaterMaterialHandle } from '@/lib/water-shader';
 
 export function isSmartBuilderType(type: string): type is SmartBuilderType {
   return (
@@ -29,7 +31,9 @@ export function isSmartBuilderType(type: string): type is SmartBuilderType {
     type === 'castle' ||
     type === 'bridge' ||
     type === 'road' ||
-    type === 'fence'
+    type === 'fence' ||
+    type === 'river' ||
+    type === 'waterfall'
   );
 }
 
@@ -402,6 +406,10 @@ export function serializeSmartBuilderSignature(item: SceneObject): string {
       return JSON.stringify(resolveRoadParams(item.roadParams));
     case 'fence':
       return JSON.stringify(resolveFenceParams(item.fenceParams));
+    case 'river':
+      return JSON.stringify(resolveRiverParams(item.riverParams));
+    case 'waterfall':
+      return JSON.stringify(resolveWaterfallParams(item.waterfallParams));
     default:
       return '';
   }
@@ -1803,15 +1811,32 @@ export function buildSmartRoadGroup(
 
   const roadPreset: MaterialPresetId =
     p.style === 'dirt' ? 'grass' : p.style === 'cobblestone' ? 'concrete' : 'road';
-  const roadMat = makeBuilderMat(matLib, roadPreset, p.roadColor, {
-    roughness: p.style === 'asphalt' ? 0.92 : 0.88,
-    doubleSide: false,
-  });
-  const curbMat = makeBuilderMat(matLib, 'concrete', p.curbColor, { roughness: 0.78 });
-  const stripeMat = makeBuilderMat(matLib, 'matte', '#F8FAFC', {
-    roughness: 0.72,
+  // Ensure dark asphalt remains legible across day, sunset, night, and studio presets
+  let safeRoadColor = p.roadColor;
+  if (p.style === 'asphalt') {
+    const tc = new THREE.Color(p.roadColor || '#47505E');
+    if (Math.max(tc.r, tc.g, tc.b) < 0.24) {
+      safeRoadColor = '#4B5563';
+    }
+  }
+  const roadMat = makeBuilderMat(matLib, roadPreset, safeRoadColor, {
+    roughness: p.style === 'asphalt' ? 0.86 : 0.88,
+    doubleSide: true,
     polygonOffset: true,
-    polygonOffsetFactor: -5,
+    polygonOffsetFactor: -3,
+    quality,
+  });
+  const curbMat = makeBuilderMat(matLib, 'concrete', p.curbColor, {
+    roughness: 0.78,
+    doubleSide: false,
+    quality,
+  });
+  const stripeMat = makeBuilderMat(matLib, 'matte', '#F8FAFC', {
+    roughness: 0.68,
+    doubleSide: true,
+    polygonOffset: true,
+    polygonOffsetFactor: -6,
+    quality,
   });
 
   const ctrlPts = p.points.map(([x, z]) => new THREE.Vector3(x, 0, z));
@@ -1823,10 +1848,10 @@ export function buildSmartRoadGroup(
   );
   const hw = p.width * 0.5;
   const curbW = p.hasCurbs ? 0.34 : 0;
-  const skirtDrop = 0.85;
-  const surfaceLift = 0.24;
+  const skirtDrop = 0.95;
+  const surfaceLift = 0.3;
 
-  // Build watertight ribbon: left skirt -> left surface -> center -> right surface -> right skirt
+  // Build watertight ribbon: left skirt -> left edge -> right edge -> right skirt
   const positions: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
@@ -1853,19 +1878,25 @@ export function buildSmartRoadGroup(
     }
     samples.push({ x: pt.x, y: ty, z: pt.z, rx: nx, rz: nz, dist: accumDist });
 
-    // 4 vertices per cross-section: 0=left skirt, 1=left edge, 2=right edge, 3=right skirt
+    // Sample 5 points across road width so terrain crests never poke through asphalt
     const lx = pt.x - nx * hw;
     const lz = pt.z - nz * hw;
+    const qLx = pt.x - nx * hw * 0.5;
+    const qLz = pt.z - nz * hw * 0.5;
+    const qRx = pt.x + nx * hw * 0.5;
+    const qRz = pt.z + nz * hw * 0.5;
     const rxP = pt.x + nx * hw;
     const rzP = pt.z + nz * hw;
     const yL = sampleLocalTerrainY(lx, lz, obj.position, obj.rotation[1] || 0, terrain, waterFootprints);
+    const yQL = sampleLocalTerrainY(qLx, qLz, obj.position, obj.rotation[1] || 0, terrain, waterFootprints);
+    const yQR = sampleLocalTerrainY(qRx, qRz, obj.position, obj.rotation[1] || 0, terrain, waterFootprints);
     const yR = sampleLocalTerrainY(rxP, rzP, obj.position, obj.rotation[1] || 0, terrain, waterFootprints);
-    const topY = Math.max(ty, yL, yR) + surfaceLift;
+    const topY = Math.max(ty, yL, yQL, yQR, yR) + surfaceLift;
 
-    const sxL = pt.x - nx * (hw + 0.5);
-    const szL = pt.z - nz * (hw + 0.5);
-    const sxR = pt.x + nx * (hw + 0.5);
-    const szR = pt.z + nz * (hw + 0.5);
+    const sxL = pt.x - nx * (hw + 0.55);
+    const szL = pt.z - nz * (hw + 0.55);
+    const sxR = pt.x + nx * (hw + 0.55);
+    const szR = pt.z + nz * (hw + 0.55);
 
     positions.push(
       sxL, Math.min(yL, topY) - skirtDrop, szL,
@@ -1879,12 +1910,12 @@ export function buildSmartRoadGroup(
     if (i > 0) {
       const b = i * 4;
       const a = (i - 1) * 4;
-      // Left skirt
-      indices.push(a + 0, b + 0, a + 1, a + 1, b + 0, b + 1);
-      // Road top surface
-      indices.push(a + 1, b + 1, a + 2, a + 2, b + 1, b + 2);
-      // Right skirt
-      indices.push(a + 2, b + 2, a + 3, a + 3, b + 2, b + 3);
+      // Left skirt (outward normal)
+      indices.push(a + 0, a + 1, b + 0, a + 1, b + 1, b + 0);
+      // Road top surface (+Y upward normal)
+      indices.push(a + 1, a + 2, b + 1, a + 2, b + 2, b + 1);
+      // Right skirt (outward normal)
+      indices.push(a + 2, a + 3, b + 2, a + 3, b + 3, b + 2);
     }
 
     if (p.hasCurbs) {
@@ -1904,14 +1935,14 @@ export function buildSmartRoadGroup(
       if (i > 0) {
         const ca = (i - 1) * 8;
         const cb = i * 8;
-        // Left curb inner/top/outer
-        curbIdx.push(ca + 0, ca + 1, cb + 0, cb + 0, ca + 1, cb + 1);
-        curbIdx.push(ca + 1, ca + 2, cb + 1, cb + 1, ca + 2, cb + 2);
-        curbIdx.push(ca + 2, ca + 3, cb + 2, cb + 2, ca + 3, cb + 3);
-        // Right curb inner/top/outer
-        curbIdx.push(ca + 4, cb + 4, ca + 5, ca + 5, cb + 4, cb + 5);
-        curbIdx.push(ca + 5, cb + 5, ca + 6, ca + 6, cb + 5, cb + 6);
-        curbIdx.push(ca + 6, cb + 6, ca + 7, ca + 7, cb + 6, cb + 7);
+        // Left curb inner/top/outer (outward & +Y upward normals)
+        curbIdx.push(ca + 0, cb + 0, ca + 1, ca + 1, cb + 0, cb + 1);
+        curbIdx.push(ca + 1, cb + 1, ca + 2, ca + 2, cb + 1, cb + 2);
+        curbIdx.push(ca + 2, cb + 2, ca + 3, ca + 3, cb + 2, cb + 3);
+        // Right curb inner/top/outer (outward & +Y upward normals)
+        curbIdx.push(ca + 4, ca + 5, cb + 4, cb + 4, ca + 5, cb + 5);
+        curbIdx.push(ca + 5, ca + 6, cb + 5, cb + 5, ca + 6, cb + 6);
+        curbIdx.push(ca + 6, ca + 7, cb + 6, cb + 6, ca + 7, cb + 7);
       }
     }
   }
@@ -1922,9 +1953,10 @@ export function buildSmartRoadGroup(
   rGeo.setIndex(indices);
   rGeo.computeVertexNormals();
   const rMesh = new THREE.Mesh(rGeo, roadMat);
+  rMesh.name = 'road_asphalt';
   rMesh.receiveShadow = true;
   rMesh.castShadow = false;
-  rMesh.renderOrder = 1;
+  rMesh.renderOrder = 2;
   root.add(rMesh);
 
   if (p.hasCurbs && curbIdx.length > 0) {
@@ -1933,13 +1965,14 @@ export function buildSmartRoadGroup(
     cGeo.setIndex(curbIdx);
     cGeo.computeVertexNormals();
     const cMesh = new THREE.Mesh(cGeo, curbMat);
+    cMesh.name = 'road_curbs';
     cMesh.receiveShadow = true;
     cMesh.castShadow = true;
-    cMesh.renderOrder = 2;
+    cMesh.renderOrder = 3;
     root.add(cMesh);
   }
 
-  // Offset dashed centerline stripes strictly above roadbed
+  // Offset dashed centerline stripes strictly above roadbed (+Y upward normals)
   if (p.hasCenterLine) {
     const stripePos: number[] = [];
     const stripeIdx: number[] = [];
@@ -1948,8 +1981,8 @@ export function buildSmartRoadGroup(
       const s0 = samples[i];
       const s1 = samples[i + 1];
       if (Math.floor(s0.dist / 3.8) % 2 !== 0) continue;
-      const y0 = positions[i * 12 + 4] + 0.045;
-      const y1 = positions[(i + 1) * 12 + 4] + 0.045;
+      const y0 = positions[i * 12 + 4] + 0.055;
+      const y1 = positions[(i + 1) * 12 + 4] + 0.055;
       const sw = 0.14;
       const b = sCount * 4;
       stripePos.push(
@@ -1958,7 +1991,7 @@ export function buildSmartRoadGroup(
         s1.x + s1.rx * sw, y1, s1.z + s1.rz * sw,
         s1.x - s1.rx * sw, y1, s1.z - s1.rz * sw,
       );
-      stripeIdx.push(b, b + 3, b + 1, b + 1, b + 3, b + 2);
+      stripeIdx.push(b, b + 1, b + 3, b + 1, b + 2, b + 3);
       sCount++;
     }
     if (stripeIdx.length > 0) {
@@ -1967,9 +2000,10 @@ export function buildSmartRoadGroup(
       sGeo.setIndex(stripeIdx);
       sGeo.computeVertexNormals();
       const sMesh = new THREE.Mesh(sGeo, stripeMat);
+      sMesh.name = 'road_stripes';
       sMesh.receiveShadow = true;
       sMesh.castShadow = false;
-      sMesh.renderOrder = 4;
+      sMesh.renderOrder = 5;
       root.add(sMesh);
     }
   }
@@ -2114,6 +2148,283 @@ export function buildSmartFenceGroup(
 }
 
 /* -------------------------------------------------------------------------- */
+/*  6. SMART RIVER & WATERFALL BUILDERS                                       */
+/* -------------------------------------------------------------------------- */
+
+export function resolveRiverParams(raw?: Partial<RiverBuilderParams>): Required<RiverBuilderParams> {
+  const pts: [number, number][] =
+    raw?.points && raw.points.length >= 2
+      ? raw.points.map(([x, z]) => [clamp(x, -240, 240), clamp(z, -240, 240)])
+      : [
+          [-26, -10],
+          [-8, 0],
+          [8, 6],
+          [26, 2],
+        ];
+  return {
+    width: clamp(raw?.width ?? 6.5, 2, 28),
+    depth: clamp(raw?.depth ?? 2.2, 0.6, 6),
+    flowSpeed: clamp(raw?.flowSpeed ?? 1.0, 0.05, 3.0),
+    clarity: clamp(raw?.clarity ?? 0.62, 0, 1),
+    foam: clamp(raw?.foam ?? 0.9, 0, 1.5),
+    waterColor: raw?.waterColor || '#1E8FB5',
+    carveBank: raw?.carveBank !== false,
+    bankSlope: clamp(raw?.bankSlope ?? 5.5, 2, 14),
+    hasWaterfall: raw?.hasWaterfall !== false,
+    waterfallThreshold: clamp(raw?.waterfallThreshold ?? 0.42, 0.2, 0.9),
+    points: pts,
+  };
+}
+
+export function resolveWaterfallParams(raw?: Partial<WaterfallBuilderParams>): Required<WaterfallBuilderParams> {
+  return {
+    width: clamp(raw?.width ?? 6.0, 1.5, 24),
+    height: clamp(raw?.height ?? 10.0, 2, 40),
+    curveOut: clamp(raw?.curveOut ?? 2.4, 0.4, 10),
+    flowSpeed: clamp(raw?.flowSpeed ?? 1.25, 0.2, 3.0),
+    foam: clamp(raw?.foam ?? 1.0, 0.1, 1.8),
+    waterColor: raw?.waterColor || '#38BDF8',
+    hasPool: raw?.hasPool !== false,
+  };
+}
+
+function sampleRawTerrainY(
+  rawGrid: Float32Array | null,
+  lx: number,
+  lz: number,
+  pos: [number, number, number],
+  rotY: number,
+): number {
+  if (!rawGrid) return 0;
+  const cosR = Math.cos(rotY);
+  const sinR = Math.sin(rotY);
+  const wx = pos[0] + lx * cosR + lz * sinR;
+  const wz = pos[2] - lx * sinR + lz * cosR;
+  const fx = THREE.MathUtils.clamp((wx + TERRAIN_HALF) / TERRAIN_STEP, 0, TERRAIN_GRID_RES - 1);
+  const fz = THREE.MathUtils.clamp((wz + TERRAIN_HALF) / TERRAIN_STEP, 0, TERRAIN_GRID_RES - 1);
+  const x0 = Math.floor(fx);
+  const z0 = Math.floor(fz);
+  const x1 = Math.min(TERRAIN_GRID_RES - 1, x0 + 1);
+  const z1 = Math.min(TERRAIN_GRID_RES - 1, z0 + 1);
+  const tx = fx - x0;
+  const tz = fz - z0;
+  const a = rawGrid[z0 * TERRAIN_GRID_RES + x0] * (1 - tx) + rawGrid[z0 * TERRAIN_GRID_RES + x1] * tx;
+  const b = rawGrid[z1 * TERRAIN_GRID_RES + x0] * (1 - tx) + rawGrid[z1 * TERRAIN_GRID_RES + x1] * tx;
+  return (a * (1 - tz) + b * tz) - pos[1];
+}
+
+function createSplashRingMesh(radius: number, mat: THREE.Material): THREE.Mesh {
+  const geo = new THREE.RingGeometry(radius * 0.25, radius * 1.15, 22);
+  geo.rotateX(-Math.PI / 2);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.renderOrder = 12;
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.userData.isWaterShader = Boolean((mat as THREE.ShaderMaterial).userData?.isWaterShader);
+  return mesh;
+}
+
+export function buildSmartRiverGroup(
+  rawParams: RiverBuilderParams | undefined,
+  obj: Pick<SceneObject, 'position' | 'rotation'>,
+  terrain: SceneTerrain | null | undefined,
+  matLib: MaterialLibrary | null,
+  quality: QualityLevel,
+  createRiverMat?: (colorHex: string, opts: { flowSpeed: number; clarity: number; foam: number; opacity: number }) => THREE.Material,
+  createWaterfallMat?: (colorHex: string, opts: { flowSpeed: number; foam: number }) => THREE.Material,
+): THREE.Group {
+  const p = resolveRiverParams(rawParams);
+  const root = new THREE.Group();
+  root.name = 'smart_river';
+
+  const waterMat = createRiverMat
+    ? createRiverMat(p.waterColor, { flowSpeed: p.flowSpeed, clarity: p.clarity, foam: p.foam, opacity: 0.92 })
+    : createWaterGlbFallbackMaterial(p.waterColor, 0.84);
+  const fallMat = createWaterfallMat
+    ? createWaterfallMat(p.waterColor, { flowSpeed: p.flowSpeed * 1.25, foam: Math.max(0.8, p.foam) })
+    : createWaterGlbFallbackMaterial('#E0F2FE', 0.82);
+
+  const ctrlPts = p.points.map(([x, z]) => new THREE.Vector3(x, 0, z));
+  const curve = new THREE.CatmullRomCurve3(ctrlPts, false, 'catmullrom', 0.45);
+  const totalLen = Math.max(2, curve.getLength());
+  const segs = Math.max(12, Math.min(quality === 'low' ? 48 : 96, Math.round(totalLen / 2.2)));
+  const hw = p.width * 0.5;
+  const rawGrid = terrain && terrain.enabled ? getTerrainHeightGrid(terrain) : null;
+  const rotY = obj.rotation[1] || 0;
+
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  const samples: Array<{ x: number; y: number; z: number; rx: number; rz: number; dist: number }> = [];
+
+  let runningY = Infinity;
+  let accumDist = 0;
+  for (let i = 0; i <= segs; i++) {
+    const t = i / segs;
+    const pt = curve.getPointAt(t);
+    const tan = curve.getTangentAt(t);
+    const rLen = Math.hypot(-tan.z, tan.x) || 1;
+    const nx = -tan.z / rLen;
+    const nz = tan.x / rLen;
+    const groundY = sampleRawTerrainY(rawGrid, pt.x, pt.z, obj.position, rotY);
+    const targetY = rawGrid ? groundY - 0.18 : 0.04;
+    runningY = i === 0 ? targetY : Math.min(runningY, targetY);
+    if (i > 0) {
+      const prev = samples[i - 1];
+      accumDist += Math.hypot(pt.x - prev.x, pt.z - prev.z);
+    }
+    samples.push({ x: pt.x, y: runningY, z: pt.z, rx: nx, rz: nz, dist: accumDist });
+
+    // 3 vertices across river width (left bank, center, right bank) for gentle convex surface
+    positions.push(
+      pt.x - nx * hw, runningY + 0.02, pt.z - nz * hw,
+      pt.x, runningY + 0.06, pt.z,
+      pt.x + nx * hw, runningY + 0.02, pt.z + nz * hw,
+    );
+    const vUv = accumDist * 0.18;
+    uvs.push(0, vUv, 0.5, vUv, 1, vUv);
+
+    if (i > 0) {
+      const a = (i - 1) * 3;
+      const b = i * 3;
+      // +Y upward normals
+      indices.push(a + 0, a + 1, b + 0, a + 1, b + 1, b + 0);
+      indices.push(a + 1, a + 2, b + 1, a + 2, b + 2, b + 1);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  const riverMesh = new THREE.Mesh(geo, waterMat);
+  riverMesh.name = 'river_surface';
+  riverMesh.renderOrder = 10;
+  riverMesh.castShadow = false;
+  riverMesh.receiveShadow = false;
+  riverMesh.userData.isWaterShader = Boolean(createRiverMat);
+  riverMesh.userData.isTransparent = true;
+  root.add(riverMesh);
+
+  // Automatic foam mist & plunging waterfall splash where the river drops steeply down a cliff
+  if (p.hasWaterfall) {
+    const mistMat = new THREE.MeshBasicMaterial({
+      color: '#EAF6FF',
+      transparent: true,
+      opacity: 0.48,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    for (let i = 1; i < samples.length; i++) {
+      const prev = samples[i - 1];
+      const cur = samples[i];
+      const horiz = Math.max(0.1, Math.hypot(cur.x - prev.x, cur.z - prev.z));
+      const drop = prev.y - cur.y;
+      if (drop / horiz >= p.waterfallThreshold && drop >= 0.9) {
+        const ring = createSplashRingMesh(hw * 1.15, mistMat);
+        ring.position.set(cur.x, cur.y + 0.14, cur.z);
+        root.add(ring);
+        const splashCurtain = new THREE.Mesh(new THREE.PlaneGeometry(p.width * 0.96, Math.max(1.2, drop + 0.6)), fallMat);
+        splashCurtain.position.set((prev.x + cur.x) * 0.5, (prev.y + cur.y) * 0.5, (prev.z + cur.z) * 0.5);
+        splashCurtain.rotation.y = Math.atan2(cur.x - prev.x, cur.z - prev.z);
+        splashCurtain.renderOrder = 11;
+        splashCurtain.userData.isWaterShader = Boolean(createWaterfallMat);
+        splashCurtain.userData.isTransparent = true;
+        root.add(splashCurtain);
+      }
+    }
+  }
+
+  return root;
+}
+
+export function buildSmartWaterfallGroup(
+  rawParams: WaterfallBuilderParams | undefined,
+  matLib: MaterialLibrary | null,
+  createWaterfallMat?: (colorHex: string, opts: { flowSpeed: number; foam: number }) => THREE.Material,
+  createWaterMat?: (colorHex: string, opacity: number) => WaterMaterialHandle,
+): { group: THREE.Group; waterHandle?: WaterMaterialHandle } {
+  const p = resolveWaterfallParams(rawParams);
+  const root = new THREE.Group();
+  root.name = 'smart_waterfall';
+
+  const fallMat = createWaterfallMat
+    ? createWaterfallMat(p.waterColor, { flowSpeed: p.flowSpeed, foam: p.foam })
+    : createWaterGlbFallbackMaterial(p.waterColor, 0.8);
+
+  // Curved parabolic plunging sheet facing +Z, resting bottom at y = 0
+  const cols = 12;
+  const rows = 14;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  for (let r = 0; r <= rows; r++) {
+    const v = r / rows; // 0 = bottom pool, 1 = top lip
+    const y = v * p.height;
+    const z = p.curveOut * (1 - v * v);
+    const wMul = 1.0 + (1 - v) * 0.14;
+    for (let c = 0; c <= cols; c++) {
+      const u = c / cols;
+      const x = (u - 0.5) * p.width * wMul;
+      const waveZ = Math.sin(u * Math.PI) * 0.18;
+      positions.push(x, y, z + waveZ);
+      uvs.push(u, v);
+      if (r < rows && c < cols) {
+        const a = r * (cols + 1) + c;
+        const b = a + 1;
+        const d = a + (cols + 1);
+        const e = d + 1;
+        indices.push(a, b, d, b, e, d);
+      }
+    }
+  }
+  const sheetGeo = new THREE.BufferGeometry();
+  sheetGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  sheetGeo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  sheetGeo.setIndex(indices);
+  sheetGeo.computeVertexNormals();
+  const sheet = new THREE.Mesh(sheetGeo, fallMat);
+  sheet.name = 'waterfall_sheet';
+  sheet.renderOrder = 11;
+  sheet.userData.isWaterShader = Boolean(createWaterfallMat);
+  sheet.userData.isTransparent = true;
+  root.add(sheet);
+
+  // Foam splash ring + soft mist cloud at base
+  const mistMat = new THREE.MeshBasicMaterial({
+    color: '#ECF8FF',
+    transparent: true,
+    opacity: 0.44,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const splashRing = createSplashRingMesh(p.width * 0.62, mistMat);
+  splashRing.position.set(0, 0.16, p.curveOut);
+  root.add(splashRing);
+
+  // Optional base plunge pool
+  let waterHandle: WaterMaterialHandle | undefined;
+  if (p.hasPool) {
+    const poolGeo = new THREE.CircleGeometry(p.width * 0.85, 24);
+    poolGeo.rotateX(-Math.PI / 2);
+    if (createWaterMat) {
+      waterHandle = createWaterMat(p.waterColor, 0.88);
+    }
+    const poolMat = waterHandle ? waterHandle.material : createWaterGlbFallbackMaterial(p.waterColor, 0.8);
+    const pool = new THREE.Mesh(poolGeo, poolMat);
+    pool.name = 'waterfall_pool';
+    pool.position.set(0, 0.08, p.curveOut + p.width * 0.15);
+    pool.renderOrder = 10;
+    pool.userData.isWaterShader = Boolean(waterHandle);
+    pool.userData.isTransparent = true;
+    root.add(pool);
+  }
+
+  return { group: root, waterHandle };
+}
+
+/* -------------------------------------------------------------------------- */
 /*  Unified Builder Entry & Editable Mesh Conversion                          */
 /* -------------------------------------------------------------------------- */
 
@@ -2124,6 +2435,8 @@ export function buildSmartBuilderObject(
   terrain?: SceneTerrain | null,
   waterFootprints?: readonly WaterFootprint[],
   createWaterMat?: (colorHex: string, opacity: number) => WaterMaterialHandle,
+  createRiverMat?: (colorHex: string, opts: { flowSpeed: number; clarity: number; foam: number; opacity: number }) => THREE.Material,
+  createWaterfallMat?: (colorHex: string, opts: { flowSpeed: number; foam: number }) => THREE.Material,
 ): { group: THREE.Group; waterHandle?: WaterMaterialHandle } {
   switch (item.type) {
     case 'building':
@@ -2140,6 +2453,12 @@ export function buildSmartBuilderObject(
       return {
         group: buildSmartFenceGroup(item.fenceParams, item, terrain, waterFootprints, matLib),
       };
+    case 'river':
+      return {
+        group: buildSmartRiverGroup(item.riverParams, item, terrain, matLib, quality, createRiverMat, createWaterfallMat),
+      };
+    case 'waterfall':
+      return buildSmartWaterfallGroup(item.waterfallParams, matLib, createWaterfallMat, createWaterMat);
     default:
       return { group: new THREE.Group() };
   }

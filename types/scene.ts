@@ -16,7 +16,14 @@ export type PrimitiveShapeType =
   | 'ground'
   | 'water';
 
-export type SmartBuilderType = 'building' | 'castle' | 'bridge' | 'road' | 'fence';
+export type SmartBuilderType =
+  | 'building'
+  | 'castle'
+  | 'bridge'
+  | 'road'
+  | 'fence'
+  | 'river'
+  | 'waterfall';
 
 export type CustomObjectType =
   | 'text'
@@ -130,9 +137,34 @@ export interface FenceBuilderParams {
   points: [number, number][];
 }
 
+export interface RiverBuilderParams {
+  width?: number; // 2..28 m
+  depth?: number; // 0.6..6 m
+  flowSpeed?: number; // 0..3
+  clarity?: number; // 0..1
+  foam?: number; // 0..1.5
+  waterColor?: string;
+  carveBank?: boolean;
+  bankSlope?: number; // 2..14 m bank width
+  hasWaterfall?: boolean;
+  waterfallThreshold?: number; // drop slope threshold (0.28..0.9)
+  /** Local [x, z] waypoints relative to object position. */
+  points: [number, number][];
+}
+
+export interface WaterfallBuilderParams {
+  width?: number; // 1.5..24 m
+  height?: number; // 2..40 m
+  curveOut?: number; // 0.5..10 m outward arc
+  flowSpeed?: number; // 0.2..3
+  foam?: number; // 0..1.5
+  waterColor?: string;
+  hasPool?: boolean;
+}
+
 export interface PathDrawState {
   active: boolean;
-  kind: 'road' | 'fence';
+  kind: 'road' | 'fence' | 'river';
   targetObjectId: string | null;
   points: [number, number][];
 }
@@ -265,9 +297,34 @@ export const WORLD_MAX_Y = 250;
 
 export type CameraNavMode = 'orbit' | 'walk' | 'fly';
 
-export type TerrainBrushTool = 'raise' | 'lower' | 'hills' | 'valleys' | 'flatten' | 'smooth' | 'paint';
+export type TerrainBrushTool =
+  | 'raise'
+  | 'lower'
+  | 'hills'
+  | 'valleys'
+  | 'flatten'
+  | 'smooth'
+  | 'paint'
+  | 'forest'
+  | 'forestErase';
 
-export type TerrainPaintLayer = 'grass' | 'dirt' | 'rock' | 'snow';
+export type TerrainPaintLayer = 'grass' | 'dirt' | 'sand' | 'mud' | 'rock' | 'snow';
+
+export type ForestSpeciesId = 'oak' | 'pine' | 'ash' | 'aspen' | 'bush' | 'grass';
+
+export interface ForestInstanceItem {
+  /** World X (-250..250) */
+  x: number;
+  /** World Z (-250..250) */
+  z: number;
+  /** Uniform scale multiplier (0.4..2.4) */
+  s: number;
+  /** Yaw rotation in radians */
+  r: number;
+  sp: ForestSpeciesId;
+  /** Subtle deterministic variation seed (0..9999) */
+  seed: number;
+}
 
 export type TerrainPresetId = 'plains' | 'hills' | 'mountains' | 'valley' | 'island' | 'custom';
 
@@ -278,6 +335,9 @@ export interface TerrainBrushState {
   size: number; // radius in meters (2..60)
   strength: number; // 0.05..1.0
   flattenHeight: number | null; // null = sample at stroke start
+  forestDensity?: number; // 0.1..1.0
+  forestSize?: number; // 0.5..2.0
+  forestSpecies?: ForestSpeciesId[];
 }
 
 export interface SceneTerrain {
@@ -292,14 +352,23 @@ export interface SceneTerrain {
   cliffAngle: number; // 20..70 degrees slope threshold for cliff rock
   snowHeight: number; // 10..80 elevation where snow begins
   scatterDensity: number; // 0..1 near-camera instanced grass/rock scatter
+  /** Optional mountain ridge sharpness & hydraulic/thermal erosion (0..1). */
+  ridgeStrength?: number;
+  erosion?: number;
   grassColor: string;
   dirtColor: string;
+  sandColor?: string;
+  mudColor?: string;
   rockColor: string;
   snowColor: string;
   /** Compact Float32 base64 (129x129) of user/AI sculpted elevation grid. */
   heightsB64?: string;
   /** Compact Uint8 RGBA base64 (129x129) of painted surface weights [grass, dirt, rock, snow]. */
   splatB64?: string;
+  /** Compact Uint8 RGBA base64 (129x129) of extended painted weights [sand, mud, wet/shore, reserved]. */
+  splatExtraB64?: string;
+  /** Painted instanced forest/bush/grass items (auto-grounded onto terrain). */
+  forestItems?: ForestInstanceItem[];
 }
 
 export interface SceneCamera {
@@ -364,6 +433,8 @@ export interface SceneObject {
   bridgeParams?: BridgeBuilderParams;
   roadParams?: RoadBuilderParams;
   fenceParams?: FenceBuilderParams;
+  riverParams?: RiverBuilderParams;
+  waterfallParams?: WaterfallBuilderParams;
   name?: string;
   groupId?: string;
   hidden?: boolean;

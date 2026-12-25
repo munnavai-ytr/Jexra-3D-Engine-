@@ -843,3 +843,230 @@ export function createWaterGlbFallbackMaterial(
     side: THREE.DoubleSide,
   });
 }
+
+const RIVER_VERTEX_SHADER = /* glsl */ `
+  varying vec3 vWorldPos;
+  varying vec2 vUv;
+  varying float vViewZ;
+  varying float vSlope;
+
+  void main() {
+    vUv = uv;
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldPos = wp.xyz;
+    vec3 wn = normalize(mat3(modelMatrix) * normal);
+    vSlope = clamp(1.0 - abs(wn.y), 0.0, 1.0);
+    vec4 mvPos = viewMatrix * wp;
+    vViewZ = -mvPos.z;
+    gl_Position = projectionMatrix * mvPos;
+  }
+`;
+
+const RIVER_FRAGMENT_SHADER = /* glsl */ `
+  uniform float uTime;
+  uniform sampler2D uNormalMapA;
+  uniform sampler2D uNormalMapB;
+  uniform vec3 uShallowColor;
+  uniform vec3 uDeepColor;
+  uniform float uBaseOpacity;
+  uniform float uFlowSpeed;
+  uniform float uFoam;
+  uniform float uClarity;
+  uniform vec3 uSkyZenith;
+  uniform vec3 uSkyHorizon;
+  uniform vec3 uSunDir;
+  uniform vec3 uSunColor;
+  uniform float uSunIntensity;
+  uniform vec3 uFogColor;
+  uniform float uFogNear;
+  uniform float uFogFar;
+
+  varying vec3 vWorldPos;
+  varying vec2 vUv;
+  varying float vViewZ;
+  varying float vSlope;
+
+  void main() {
+    float t = uTime * max(0.05, uFlowSpeed);
+    // vUv.x = 0..1 across river width, vUv.y = distance along river flowing downstream
+    vec2 uvA = vec2(vUv.x * 1.8, vUv.y * 0.45 - t * 0.34);
+    vec2 uvB = vec2(vUv.x * 3.1 + 0.37, vUv.y * 0.85 - t * 0.56);
+    vec4 sA = texture2D(uNormalMapA, uvA);
+    vec4 sB = texture2D(uNormalMapB, uvB + (sA.xy - 0.5) * 0.08);
+    vec3 nA = sA.xyz * 2.0 - 1.0;
+    vec3 nB = sB.xyz * 2.0 - 1.0;
+
+    vec3 N = normalize(vec3((nA.x + nB.x) * 0.46, 1.0, (nA.y + nB.y) * 0.46));
+    vec3 V = normalize(cameraPosition - vWorldPos);
+    float NdotV = max(dot(N, V), 0.0);
+    float fresnel = 0.04 + 0.92 * pow(1.0 - NdotV, 3.8);
+
+    // Bank-to-center smooth depth gradient + soft feathering along shoreline
+    float bankDist = min(vUv.x, 1.0 - vUv.x) * 2.0; // 0 at bank, 1 at center
+    float shoreMask = smoothstep(0.0, 0.18, bankDist);
+    float depthT = smoothstep(0.04, 0.72, bankDist);
+    vec3 bodyCol = mix(uShallowColor, uDeepColor, depthT * mix(0.65, 1.0, 1.0 - uClarity * 0.5));
+
+    // Sky reflection + sun sparkle
+    vec3 R = reflect(-V, N);
+    R.y = max(R.y, 0.03);
+    vec3 skyCol = mix(uSkyHorizon, uSkyZenith, pow(clamp(R.y, 0.0, 1.0), 0.55));
+    vec3 col = mix(bodyCol, skyCol, clamp(fresnel * 0.88, 0.0, 0.85));
+
+    vec3 L = normalize(uSunDir);
+    vec3 H = normalize(L + V);
+    float spec = pow(max(dot(N, H), 0.0), 160.0) * 1.15 + pow(max(dot(N, H), 0.0), 24.0) * 0.14;
+    col += uSunColor * spec * max(0.0, uSunIntensity);
+
+    // Soft bank foam + flowing rapids foam on steeper drops
+    float noiseF = (sA.a + sB.a) * 0.5;
+    float bankFoam = (1.0 - smoothstep(0.02, 0.24, bankDist)) * smoothstep(0.28, 0.72, noiseF + 0.18);
+    float rapids = smoothstep(0.08, 0.34, vSlope) * smoothstep(0.32, 0.78, noiseF + 0.25);
+    float streakFoam = smoothstep(0.68, 0.92, sin(vUv.x * 16.0 + nA.x * 2.2) * 0.5 + 0.5)
+      * smoothstep(0.45, 0.85, noiseF) * (0.28 + vSlope * 1.4);
+    float foam = clamp((bankFoam * 0.82 + rapids * 0.9 + streakFoam * 0.4) * uFoam, 0.0, 1.0);
+    vec3 foamCol = mix(vec3(0.86, 0.94, 0.99), vec3(1.0), clamp(uSunIntensity * 0.5, 0.0, 0.8));
+    col = mix(col, foamCol, foam * 0.82);
+
+    float alpha = clamp(max(mix(0.45, 0.9, depthT * mix(0.8, 1.0, 1.0 - uClarity * 0.45)), foam * 0.86) * shoreMask * uBaseOpacity, 0.0, 0.96);
+    if (alpha < 0.01) discard;
+
+    float fogFactor = smoothstep(uFogNear, uFogFar, vViewZ);
+    col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+    gl_FragColor = vec4(col, alpha);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+  }
+`;
+
+export function createRiverFlowMaterial(
+  colorHex: string,
+  shared: WaterSharedUniforms,
+  opts?: { flowSpeed?: number; clarity?: number; foam?: number; opacity?: number },
+): THREE.ShaderMaterial {
+  const clarity = THREE.MathUtils.clamp(opts?.clarity ?? 0.62, 0, 1);
+  const { shallow, deep } = deriveWaterDepthPalette(colorHex || '#1E8FB5', clarity);
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: shared.uTime,
+      uNormalMapA: shared.uNormalMapA,
+      uNormalMapB: shared.uNormalMapB,
+      uShallowColor: { value: shallow },
+      uDeepColor: { value: deep },
+      uBaseOpacity: { value: THREE.MathUtils.clamp(opts?.opacity ?? 0.9, 0.25, 1) },
+      uFlowSpeed: { value: THREE.MathUtils.clamp(opts?.flowSpeed ?? 1.0, 0.05, 3.0) },
+      uFoam: { value: THREE.MathUtils.clamp(opts?.foam ?? 0.9, 0, 1.8) },
+      uClarity: { value: clarity },
+      uSkyZenith: shared.uSkyZenith,
+      uSkyHorizon: shared.uSkyHorizon,
+      uSunDir: shared.uSunDir,
+      uSunColor: shared.uSunColor,
+      uSunIntensity: shared.uSunIntensity,
+      uFogColor: shared.uFogColor,
+      uFogNear: shared.uFogNear,
+      uFogFar: shared.uFogFar,
+    },
+    vertexShader: RIVER_VERTEX_SHADER,
+    fragmentShader: RIVER_FRAGMENT_SHADER,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
+  });
+  mat.userData.isWaterShader = true;
+  mat.userData.waterColorHex = colorHex || '#1E8FB5';
+  mat.userData.waterOpacity = opts?.opacity ?? 0.9;
+  return mat;
+}
+
+const WATERFALL_VERTEX_SHADER = /* glsl */ `
+  varying vec2 vUv;
+  varying float vViewZ;
+  varying vec3 vWorldNormal;
+  varying vec3 vWorldPos;
+  void main() {
+    vUv = uv;
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldPos = wp.xyz;
+    vWorldNormal = normalize(mat3(modelMatrix) * normal);
+    vec4 mvPos = viewMatrix * wp;
+    vViewZ = -mvPos.z;
+    gl_Position = projectionMatrix * mvPos;
+  }
+`;
+
+const WATERFALL_FRAGMENT_SHADER = /* glsl */ `
+  uniform float uTime;
+  uniform sampler2D uNormalMapA;
+  uniform vec3 uBaseColor;
+  uniform float uFlowSpeed;
+  uniform float uFoam;
+  uniform vec3 uSunColor;
+  uniform float uSunIntensity;
+  uniform vec3 uFogColor;
+  uniform float uFogNear;
+  uniform float uFogFar;
+
+  varying vec2 vUv;
+  varying float vViewZ;
+  varying vec3 vWorldNormal;
+  varying vec3 vWorldPos;
+
+  void main() {
+    float t = uTime * max(0.2, uFlowSpeed);
+    // Vertical plunging foam streaks
+    vec2 uv1 = vec2(vUv.x * 2.6, vUv.y * 1.4 - t * 1.25);
+    vec2 uv2 = vec2(vUv.x * 5.2 + 0.31, vUv.y * 2.3 - t * 1.85);
+    float s1 = texture2D(uNormalMapA, uv1).a;
+    float s2 = texture2D(uNormalMapA, uv2).a;
+    float streak = s1 * 0.58 + s2 * 0.42;
+
+    float edgeFade = smoothstep(0.0, 0.14, vUv.x) * smoothstep(1.0, 0.86, vUv.x);
+    float topFoam = smoothstep(0.76, 1.0, vUv.y);
+    float bottomMist = smoothstep(0.32, 0.0, vUv.y);
+    float whiteFoam = clamp((smoothstep(0.3, 0.78, streak) * 0.78 + topFoam * 0.85 + bottomMist * 0.95) * uFoam, 0.0, 1.0);
+
+    vec3 col = mix(uBaseColor * 0.92, vec3(0.95, 0.98, 1.0), whiteFoam);
+    col *= mix(0.62, 1.06, clamp(uSunIntensity * 0.55 + 0.25, 0.0, 1.0));
+    float alpha = clamp(edgeFade * (0.48 + whiteFoam * 0.48) * mix(0.85, 1.0, bottomMist), 0.0, 0.95);
+    if (alpha < 0.015) discard;
+
+    float fogFactor = smoothstep(uFogNear, uFogFar, vViewZ);
+    col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+    gl_FragColor = vec4(col, alpha);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+  }
+`;
+
+export function createWaterfallMaterial(
+  colorHex: string,
+  shared: WaterSharedUniforms,
+  opts?: { flowSpeed?: number; foam?: number },
+): THREE.ShaderMaterial {
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: shared.uTime,
+      uNormalMapA: shared.uNormalMapA,
+      uBaseColor: { value: new THREE.Color(colorHex || '#38BDF8') },
+      uFlowSpeed: { value: THREE.MathUtils.clamp(opts?.flowSpeed ?? 1.25, 0.2, 3.0) },
+      uFoam: { value: THREE.MathUtils.clamp(opts?.foam ?? 1.0, 0.1, 1.8) },
+      uSunColor: shared.uSunColor,
+      uSunIntensity: shared.uSunIntensity,
+      uFogColor: shared.uFogColor,
+      uFogNear: shared.uFogNear,
+      uFogFar: shared.uFogFar,
+    },
+    vertexShader: WATERFALL_VERTEX_SHADER,
+    fragmentShader: WATERFALL_FRAGMENT_SHADER,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  mat.userData.isWaterShader = true;
+  mat.userData.waterColorHex = colorHex || '#38BDF8';
+  mat.userData.waterOpacity = 0.85;
+  return mat;
+}

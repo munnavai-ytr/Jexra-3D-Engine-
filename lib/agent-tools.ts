@@ -1,6 +1,7 @@
 import {
   EditSubMode,
   EnvironmentPresetId,
+  ForestSpeciesId,
   GroupBuildersMap,
   GroupModifiersMap,
   MaterialOverride,
@@ -9,6 +10,7 @@ import {
   ModifierItem,
   NatureClusterKind,
   PrimitiveShapeType,
+  RiverBuilderParams,
   SceneCamera,
   SceneLight,
   SceneLightType,
@@ -21,6 +23,7 @@ import {
   TreeSpeciesId,
   Vec3Tuple,
   VehicleStyleId,
+  WaterfallBuilderParams,
   WORLD_HALF,
   WORLD_MAX_Y,
   WORLD_MIN_Y,
@@ -34,6 +37,11 @@ import {
   sampleTerrainNormalAt,
   sanitizeTerrainPatch,
 } from '@/lib/terrain';
+import {
+  ALL_FOREST_SPECIES,
+  FOREST_MAX_ITEMS,
+  applyForestBrushStroke,
+} from '@/lib/forest-brush';
 import { auditAndFixScene } from '@/lib/scene-audit';
 import {
   clampWaterParams,
@@ -50,7 +58,9 @@ import {
   resolveBuildingParams,
   resolveCastleParams,
   resolveFenceParams,
+  resolveRiverParams,
   resolveRoadParams,
+  resolveWaterfallParams,
 } from '@/lib/smart-builders';
 import {
   VEHICLE_STYLE_SPECS,
@@ -264,6 +274,8 @@ export const TOOL_GROUPS: Record<ToolGroupName, readonly string[]> = {
     'build_bridge',
     'build_road',
     'build_fence',
+    'build_river',
+    'build_waterfall',
     'create_tree',
     'add_nature',
   ],
@@ -271,6 +283,7 @@ export const TOOL_GROUPS: Record<ToolGroupName, readonly string[]> = {
     'set_environment',
     'create_or_update_terrain',
     'sculpt_terrain',
+    'paint_forest',
     'get_terrain_height',
   ],
   editing: [
@@ -318,6 +331,8 @@ export const TOOL_GROUP_RULES: Record<ToolGroupName, string> = {
   * "build_bridge" for bridges (arch, suspension, beam, cable-stayed, real piers, extruded arches, towers, hanging cables/chains — do NOT build from loose boxes!).
   * "build_road" for roads/paths/streets following terrain height along [x, z] waypoints.
   * "build_fence" for fences/walls following terrain height along [x, z] waypoints.
+  * "build_river" for flowing rivers along [x, z] waypoints that automatically carve smooth U-shaped terrain channels, add shore foam, rapids foam, and auto waterfalls on steep drops.
+  * "build_waterfall" for standalone curved plunging waterfalls with foam streaks, mist fade, and optional plunge pool.
 - ALWAYS use the "create_tree" tool for trees (real bark, alpha-tested leaf cards, full green canopies near and far, smooth wind, no shape jump on zoom). You can customize: species (oak, pine, ash, aspen, bush), seed, height (0.8..25), trunkThickness, branchCount (at least 4), leafSize, leafDensity (at least 0.85 for full green foliage), leafColor (#RRGGBB), bark (oak, pine, birch, willow), and wind.
 - NEVER add sphere, cone, or blob shapes on top of a generated tree!
 - Use "add_nature" for GPU-instanced ground cover: dense small thin "grassTuft", "bush", multi-petal "flowerPatch", and sparse shoreline "rockCluster" (spread up to 60m). Nature clusters automatically conform to terrain height/slope and avoid water & buildings.
@@ -326,11 +341,12 @@ export const TOOL_GROUP_RULES: Record<ToolGroupName, string> = {
   world: `Tool group "world" rules:
 - Environments (call set_environment to switch CC0 HDRI sky lighting, matched sun direction, ground texture & fog):
   * "day" (default sunlit pure sky HDRI + grass), "sunset" (golden hour HDRI), "night" (moonlit starry HDRI), "studio" (clean neutral product studio).
-- Seamless 500x500 Open-World Terrain (create_or_update_terrain, sculpt_terrain, get_terrain_height):
-  * For open worlds, hills, mountains, valleys, islands, villages, or natural landscapes, call create_or_update_terrain with preset (plains, hills, mountains, valley, island), seed, hillsHeight (0..60), hillsScale (0.3..3.0), valleyDepth (0..35), flatness (0..0.95), roughness (0..1), cliffAngle (20..70), snowHeight (5..90), scatterDensity (0..1), and colors.
-  * Use sculpt_terrain (tools: raise, lower, hills, valleys, flatten, smooth, paint with grass/dirt/rock/snow) to carve rivers/canyons, flatten village plateaus, raise peaks, or paint dirt roads!
+- Seamless 500x500 Open-World Terrain (create_or_update_terrain, sculpt_terrain, paint_forest, get_terrain_height):
+  * For open worlds, hills, mountains, valleys, islands, villages, or natural landscapes, call create_or_update_terrain with preset (plains, hills, mountains, valley, island), seed, hillsHeight (0..60), hillsScale (0.3..3.0), valleyDepth (0..35), flatness (0..0.95), roughness (0..1), ridgeStrength (0..1 for sharp mountain ridges/cliffs), erosion (0..1 for hydraulic & thermal erosion), cliffAngle (20..70), snowHeight (5..90), scatterDensity (0..1), and colors (grassColor, dirtColor, sandColor, mudColor, rockColor, snowColor).
+  * Use sculpt_terrain (tools: raise, lower, hills, valleys, flatten, smooth, paint with grass/dirt/sand/mud/rock/snow) to carve beds, flatten plateaus, raise peaks, or paint blended surfaces!
+  * Use paint_forest (x, z, radius, density, size, species: oak/pine/ash/aspen/bush/grass, erase?, clear?) to paint large GPU-instanced mixed forests with LOD and wind sway (up to ${FOREST_MAX_ITEMS} instances).
   * Before placing buildings or multi-part landmarks on hills, call get_terrain_height for [x,z] elevation & slopeDeg (or flatten a pad first), OR pass placeOnTerrain: true on add_shapes, create_tree, add_nature, update_objects, and place_uploaded_glb so position[1] automatically sits on top of the terrain height!
-  * For flat studio floors, yards, pools, rivers, or castle moats over ground/terrain, use a SINGLE "ground" or "water" object up to 500x500 scale.`,
+  * For flat studio floors, yards, pools, lakes, or castle moats over ground/terrain, use a SINGLE "ground" or "water" object up to 500x500 scale.`,
 
   editing: `Tool group "editing" rules:
 - Material Editor & Saved Materials: use set_material (color, preset, roughness, metalness, opacity, emissive, emissiveIntensity, textureScale, textureRotation, savedMaterialName, resetOverrides), list_saved_materials, and save_material to craft glowing lamps, tinted glass, brushed metals, or reusable looks.
@@ -1211,7 +1227,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'create_or_update_terrain',
     description:
-      'Create, update, or remove the seamless 500x500 open-world terrain (-250..250 XZ). Uses exact 1:1 parameters matching the Terrain panel: enabled, preset (plains, hills, mountains, valley, island, custom), seed, hillsHeight (0..60), hillsScale (0.3..3.0), valleyDepth (0..35), flatness (0..0.95), roughness (0..1), cliffAngle (20..70), snowHeight (5..90), scatterDensity (0..1), grassColor/dirtColor/rockColor/snowColor (#RRGGBB). Set resetSculpt: true to discard brush sculpts.',
+      'Create, update, or remove the seamless 500x500 open-world terrain (-250..250 XZ). Uses exact 1:1 parameters matching the Terrain panel: enabled, preset (plains, hills, mountains, valley, island, custom), seed, hillsHeight (0..60), hillsScale (0.3..3.0), valleyDepth (0..35), flatness (0..0.95), roughness (0..1), ridgeStrength (0..1), erosion (0..1), cliffAngle (20..70), snowHeight (5..90), scatterDensity (0..1), grassColor/dirtColor/sandColor/mudColor/rockColor/snowColor (#RRGGBB). Set resetSculpt: true to discard brush sculpts & paint layers.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -1223,11 +1239,15 @@ export const AGENT_FUNCTION_DECLARATIONS = [
         valleyDepth: { type: 'NUMBER' },
         flatness: { type: 'NUMBER' },
         roughness: { type: 'NUMBER' },
+        ridgeStrength: { type: 'NUMBER' },
+        erosion: { type: 'NUMBER' },
         cliffAngle: { type: 'NUMBER' },
         snowHeight: { type: 'NUMBER' },
         scatterDensity: { type: 'NUMBER' },
         grassColor: { type: 'STRING' },
         dirtColor: { type: 'STRING' },
+        sandColor: { type: 'STRING' },
+        mudColor: { type: 'STRING' },
         rockColor: { type: 'STRING' },
         snowColor: { type: 'STRING' },
         resetSculpt: { type: 'BOOLEAN' },
@@ -1237,7 +1257,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
   {
     name: 'sculpt_terrain',
     description:
-      'Apply 1 to 40 sculpt or paint brush strokes on the 500x500 terrain to carve river beds, raise hills/ridges, flatten town plateaus, smooth slopes, or paint dirt paths, rock, grass, or snow.',
+      'Apply 1 to 40 sculpt or paint brush strokes on the 500x500 terrain to carve beds, raise hills/ridges, flatten town plateaus, smooth slopes, or softly paint grass, dirt, sand, mud, rock (stone), or snow.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -1252,7 +1272,7 @@ export const AGENT_FUNCTION_DECLARATIONS = [
               },
               paintLayer: {
                 type: 'STRING',
-                enum: ['grass', 'dirt', 'rock', 'snow'],
+                enum: ['grass', 'dirt', 'sand', 'mud', 'rock', 'snow'],
               },
               x: { type: 'NUMBER', description: 'World X (-250..250).' },
               z: { type: 'NUMBER', description: 'World Z (-250..250).' },
@@ -1265,6 +1285,31 @@ export const AGENT_FUNCTION_DECLARATIONS = [
         },
       },
       required: ['strokes'],
+    },
+  },
+  {
+    name: 'paint_forest',
+    description:
+      'Paint or erase a GPU-instanced mixed forest of trees, bushes, and grass on the terrain using the exact same Forest Brush engine as the Customize panel (supports LOD, wind sway, spacing, water/river/building avoidance).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        x: { type: 'NUMBER', description: 'World X center (-250..250).' },
+        z: { type: 'NUMBER', description: 'World Z center (-250..250).' },
+        radius: { type: 'NUMBER', description: 'Brush radius in meters (2..60).' },
+        density: { type: 'NUMBER', description: 'Density multiplier (0.05..1.0).' },
+        size: { type: 'NUMBER', description: 'Size multiplier (0.45..2.2).' },
+        species: {
+          type: 'ARRAY',
+          items: {
+            type: 'STRING',
+            enum: ['oak', 'pine', 'ash', 'aspen', 'bush', 'grass'],
+          },
+          description: 'Mix of species to paint.',
+        },
+        erase: { type: 'BOOLEAN', description: 'When true, erases painted forest instances inside the radius.' },
+        clear: { type: 'BOOLEAN', description: 'When true, clears all painted forest instances.' },
+      },
     },
   },
   {
@@ -1617,6 +1662,55 @@ export const AGENT_FUNCTION_DECLARATIONS = [
     },
   },
   {
+    name: 'build_river',
+    description:
+      'Smart Builder: create or update ONE flowing river along world [x, z] waypoints that automatically carves a smooth U-shaped channel into the terrain with shore foam, rapids foam, flow animation, and optional auto waterfalls on steep drops.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetId: { type: 'STRING' },
+        name: { type: 'STRING' },
+        points: {
+          type: 'ARRAY',
+          description: 'Array of world [x, z] points flowing from upstream to downstream (at least 2).',
+          items: { type: 'ARRAY', items: { type: 'NUMBER' } },
+        },
+        width: { type: 'NUMBER', description: 'River width in meters (2..28).' },
+        depth: { type: 'NUMBER', description: 'Carved channel depth in meters (0.6..6).' },
+        flowSpeed: { type: 'NUMBER', description: 'Flow speed multiplier (0.05..3.0).' },
+        clarity: { type: 'NUMBER', description: 'Water clarity (0..1).' },
+        foam: { type: 'NUMBER', description: 'Shore and rapids foam strength (0..1.5).' },
+        waterColor: { type: 'STRING', description: '#RRGGBB water color.' },
+        carveBank: { type: 'BOOLEAN', description: 'When true (default), carves terrain along the river path.' },
+        bankSlope: { type: 'NUMBER', description: 'Sloping bank blend width in meters (2..14).' },
+        hasWaterfall: { type: 'BOOLEAN', description: 'Auto-add waterfall curtains on steep downhill drops.' },
+        waterfallThreshold: { type: 'NUMBER', description: 'Slope threshold (0.2..0.9).' },
+      },
+    },
+  },
+  {
+    name: 'build_waterfall',
+    description:
+      'Smart Builder: create or update ONE curved plunging waterfall with animated foam streaks, mist fade, and optional plunge pool at its base.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetId: { type: 'STRING' },
+        name: { type: 'STRING' },
+        position: { type: 'ARRAY', items: { type: 'NUMBER' }, description: '[x, y, z] top crest position.' },
+        rotationDegY: { type: 'NUMBER', description: 'Facing yaw in degrees.' },
+        placeOnTerrain: { type: 'BOOLEAN', description: 'Snap base Y to terrain height at [x,z].' },
+        width: { type: 'NUMBER', description: 'Waterfall width (1.5..24).' },
+        height: { type: 'NUMBER', description: 'Fall drop height (2..40).' },
+        curveOut: { type: 'NUMBER', description: 'Forward curve distance (0.4..10).' },
+        flowSpeed: { type: 'NUMBER', description: 'Flow speed (0.2..3.0).' },
+        foam: { type: 'NUMBER', description: 'Foam intensity (0.1..1.8).' },
+        waterColor: { type: 'STRING', description: '#RRGGBB water color.' },
+        hasPool: { type: 'BOOLEAN', description: 'Include animated plunge pool disc at base.' },
+      },
+    },
+  },
+  {
     name: 'report_missing_tool',
     description:
       'Log a missing app capability to the Wishlist page whenever the user asks for something no tool supports (for example custom GLSL shaders, smoke/fire particles, physics fluids, audio/music, importing a web URL directly, skeletal rigging, or un-uploaded logos/GLB files). Note: 500x500 sculpted terrain, realistic animated water, trees, and PBR textures ARE supported. Never pretend an unsupported feature was done.',
@@ -1828,6 +1922,8 @@ export function describeToolCall(name: string, args: Record<string, unknown>): s
       const count = Array.isArray(args.strokes) ? args.strokes.length : 0;
       return `Sculpt terrain (${count} ${count === 1 ? 'stroke' : 'strokes'})`;
     }
+    case 'paint_forest':
+      return args.clear ? 'Clear painted forest' : args.erase ? 'Erase painted forest' : 'Paint instanced forest';
     case 'get_terrain_height':
       return 'Sample terrain height';
     case 'get_parameters':
@@ -1853,6 +1949,10 @@ export function describeToolCall(name: string, args: Record<string, unknown>): s
       return `Build ${String(args.style ?? 'asphalt')} road`;
     case 'build_fence':
       return `Build ${String(args.style ?? 'fence')} fence`;
+    case 'build_river':
+      return 'Build flowing river';
+    case 'build_waterfall':
+      return 'Build waterfall';
     case 'report_missing_tool':
       return `Save to Wishlist: ${String(args.capability ?? 'feature').slice(0, 28)}`;
     default:
@@ -1902,13 +2002,18 @@ export async function executeAgentTool(
                   valleyDepth: terrainState.valleyDepth,
                   flatness: terrainState.flatness,
                   roughness: terrainState.roughness,
+                  ridgeStrength: terrainState.ridgeStrength ?? 0.25,
+                  erosion: terrainState.erosion ?? 0,
                   cliffAngle: terrainState.cliffAngle,
                   snowHeight: terrainState.snowHeight,
                   scatterDensity: terrainState.scatterDensity,
                   grassColor: terrainState.grassColor,
                   dirtColor: terrainState.dirtColor,
+                  sandColor: terrainState.sandColor ?? '#C9B186',
+                  mudColor: terrainState.mudColor ?? '#554333',
                   rockColor: terrainState.rockColor,
                   snowColor: terrainState.snowColor,
+                  forestCount: terrainState.forestItems?.length ?? 0,
                 }
               : { enabled: false },
             objectCount: objects.length,
@@ -4168,6 +4273,8 @@ export async function executeAgentTool(
           args.valleyDepth !== undefined ||
           args.flatness !== undefined ||
           args.roughness !== undefined ||
+          args.ridgeStrength !== undefined ||
+          args.erosion !== undefined ||
           args.resetSculpt === true;
 
         const patch: Partial<SceneTerrain> = {
@@ -4179,14 +4286,18 @@ export async function executeAgentTool(
           ...(typeof args.valleyDepth === 'number' ? { valleyDepth: args.valleyDepth } : {}),
           ...(typeof args.flatness === 'number' ? { flatness: args.flatness } : {}),
           ...(typeof args.roughness === 'number' ? { roughness: args.roughness } : {}),
+          ...(typeof args.ridgeStrength === 'number' ? { ridgeStrength: args.ridgeStrength } : {}),
+          ...(typeof args.erosion === 'number' ? { erosion: args.erosion } : {}),
           ...(typeof args.cliffAngle === 'number' ? { cliffAngle: args.cliffAngle } : {}),
           ...(typeof args.snowHeight === 'number' ? { snowHeight: args.snowHeight } : {}),
           ...(typeof args.scatterDensity === 'number' ? { scatterDensity: args.scatterDensity } : {}),
           ...(normalizeColor(args.grassColor) ? { grassColor: normalizeColor(args.grassColor)! } : {}),
           ...(normalizeColor(args.dirtColor) ? { dirtColor: normalizeColor(args.dirtColor)! } : {}),
+          ...(normalizeColor(args.sandColor) ? { sandColor: normalizeColor(args.sandColor)! } : {}),
+          ...(normalizeColor(args.mudColor) ? { mudColor: normalizeColor(args.mudColor)! } : {}),
           ...(normalizeColor(args.rockColor) ? { rockColor: normalizeColor(args.rockColor)! } : {}),
           ...(normalizeColor(args.snowColor) ? { snowColor: normalizeColor(args.snowColor)! } : {}),
-          ...(args.resetSculpt === true ? { splatB64: undefined } : {}),
+          ...(args.resetSculpt === true ? { splatB64: undefined, splatExtraB64: undefined } : {}),
         };
 
         const nextTerrain = sanitizeTerrainPatch(base, patch, shapeChanged);
@@ -4205,11 +4316,15 @@ export async function executeAgentTool(
             valleyDepth: nextTerrain.valleyDepth,
             flatness: nextTerrain.flatness,
             roughness: nextTerrain.roughness,
+            ridgeStrength: nextTerrain.ridgeStrength,
+            erosion: nextTerrain.erosion,
             cliffAngle: nextTerrain.cliffAngle,
             snowHeight: nextTerrain.snowHeight,
             scatterDensity: nextTerrain.scatterDensity,
             grassColor: nextTerrain.grassColor,
             dirtColor: nextTerrain.dirtColor,
+            sandColor: nextTerrain.sandColor,
+            mudColor: nextTerrain.mudColor,
             rockColor: nextTerrain.rockColor,
             snowColor: nextTerrain.snowColor,
           },
@@ -4232,7 +4347,7 @@ export async function executeAgentTool(
           curr = cloneTerrain(curr)!;
         }
         const allowedTools: TerrainBrushTool[] = ['raise', 'lower', 'hills', 'valleys', 'flatten', 'smooth', 'paint'];
-        const allowedLayers: TerrainPaintLayer[] = ['grass', 'dirt', 'rock', 'snow'];
+        const allowedLayers: TerrainPaintLayer[] = ['grass', 'dirt', 'sand', 'mud', 'rock', 'snow'];
         let appliedCount = 0;
 
         for (const item of capped) {
@@ -4266,6 +4381,60 @@ export async function executeAgentTool(
         };
       }
 
+      case 'paint_forest': {
+        if (!ctx.setTerrain) {
+          return { ok: false, toolName: name, label, response: { error: 'Terrain unavailable.' } };
+        }
+        const existing = ctx.getTerrain?.();
+        let curr = existing?.enabled ? cloneTerrain(existing)! : createDefaultTerrain('hills');
+        if (args.clear === true) {
+          curr = sanitizeTerrainPatch(curr, { forestItems: [] }, false);
+          ctx.setTerrain(curr);
+          return {
+            ok: true,
+            toolName: name,
+            label: 'Clear painted forest',
+            mutated: true,
+            response: { forestCount: 0 },
+          };
+        }
+        const x = typeof args.x === 'number' && Number.isFinite(args.x) ? Math.max(-WORLD_HALF, Math.min(WORLD_HALF, args.x)) : 0;
+        const z = typeof args.z === 'number' && Number.isFinite(args.z) ? Math.max(-WORLD_HALF, Math.min(WORLD_HALF, args.z)) : 0;
+        const radius = typeof args.radius === 'number' && Number.isFinite(args.radius) ? Math.max(2, Math.min(60, args.radius)) : 24;
+        const density = typeof args.density === 'number' && Number.isFinite(args.density) ? Math.max(0.05, Math.min(1, args.density)) : 0.6;
+        const size = typeof args.size === 'number' && Number.isFinite(args.size) ? Math.max(0.45, Math.min(2.2, args.size)) : 1.0;
+        const erase = args.erase === true;
+        const species: ForestSpeciesId[] = Array.isArray(args.species)
+          ? (args.species.filter((s): s is ForestSpeciesId => typeof s === 'string' && ALL_FOREST_SPECIES.includes(s as ForestSpeciesId)))
+          : ['oak', 'pine', 'bush', 'grass'];
+        const prevCount = curr.forestItems?.length ?? 0;
+        const nextItems = applyForestBrushStroke(
+          curr,
+          x,
+          z,
+          radius,
+          density,
+          size,
+          species.length > 0 ? species : ['oak', 'pine', 'bush', 'grass'],
+          erase,
+          ctx.getObjects(),
+        );
+        curr = sanitizeTerrainPatch(curr, { forestItems: nextItems }, false);
+        ctx.setTerrain(curr);
+        return {
+          ok: true,
+          toolName: name,
+          label: erase ? 'Erase painted forest' : 'Paint instanced forest',
+          mutated: true,
+          response: {
+            previousCount: prevCount,
+            forestCount: nextItems.length,
+            delta: nextItems.length - prevCount,
+            maxItems: FOREST_MAX_ITEMS,
+          },
+        };
+      }
+
       case 'get_terrain_height': {
         const points = Array.isArray(args.points) ? args.points.slice(0, 50) : null;
         if (!points || points.length === 0) {
@@ -4277,7 +4446,7 @@ export async function executeAgentTool(
           };
         }
         const curr = ctx.getTerrain?.();
-        const waterBodies = extractWaterFootprints(ctx.getObjects());
+        const sceneObjects = ctx.getObjects();
         const samples = points.map((pt) => {
           const arr = Array.isArray(pt) ? pt : [0, 0];
           const x = typeof arr[0] === 'number' && Number.isFinite(arr[0]) ? Math.max(-WORLD_HALF, Math.min(WORLD_HALF, arr[0])) : 0;
@@ -4285,8 +4454,8 @@ export async function executeAgentTool(
           if (!curr?.enabled) {
             return { x: roundNum(x, 2), z: roundNum(z, 2), y: 0, slopeDeg: 0 };
           }
-          const y = roundNum(sampleTerrainHeightAt(curr, x, z, waterBodies), 3);
-          const n = sampleTerrainNormalAt(curr, x, z, waterBodies);
+          const y = roundNum(sampleTerrainHeightAt(curr, x, z, sceneObjects), 3);
+          const n = sampleTerrainNormalAt(curr, x, z, sceneObjects);
           const slopeDeg = roundNum((Math.acos(Math.max(-1, Math.min(1, n[1]))) * 180) / Math.PI, 1);
           return { x: roundNum(x, 2), z: roundNum(z, 2), y, slopeDeg };
         });
@@ -5050,6 +5219,138 @@ export async function executeAgentTool(
           label,
           mutated: true,
           response: { id: obj.id, type: 'fence', name: obj.name, position: obj.position, params: nextParams },
+        };
+      }
+
+      case 'build_river': {
+        const current = ctx.getObjects();
+        const targetId = sanitizeText(args.targetId, 80);
+        const existing = targetId ? current.find((o) => o.id === targetId && o.type === 'river') : undefined;
+        const rawPts = Array.isArray(args.points) ? args.points : undefined;
+        let cx = existing?.position[0] ?? 0;
+        let cz = existing?.position[2] ?? 0;
+        let localPts: [number, number][] | undefined;
+        if (rawPts && rawPts.length >= 2) {
+          const validPts: [number, number][] = rawPts
+            .filter((p): p is number[] => Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]))
+            .map((p) => [p[0], p[1]]);
+          if (validPts.length >= 2) {
+            cx = roundNum(validPts.reduce((s, p) => s + p[0], 0) / validPts.length, 2);
+            cz = roundNum(validPts.reduce((s, p) => s + p[1], 0) / validPts.length, 2);
+            localPts = validPts.map(([x, z]) => [roundNum(x - cx, 2), roundNum(z - cz, 2)]);
+          }
+        }
+        const patch: Partial<RiverBuilderParams> = {
+          ...(existing?.riverParams ?? {}),
+          ...(typeof args.width === 'number' ? { width: args.width } : {}),
+          ...(typeof args.depth === 'number' ? { depth: args.depth } : {}),
+          ...(typeof args.flowSpeed === 'number' ? { flowSpeed: args.flowSpeed } : {}),
+          ...(typeof args.clarity === 'number' ? { clarity: args.clarity } : {}),
+          ...(typeof args.foam === 'number' ? { foam: args.foam } : {}),
+          ...(normalizeColor(args.waterColor) ? { waterColor: normalizeColor(args.waterColor)! } : {}),
+          ...(typeof args.carveBank === 'boolean' ? { carveBank: args.carveBank } : {}),
+          ...(typeof args.bankSlope === 'number' ? { bankSlope: args.bankSlope } : {}),
+          ...(typeof args.hasWaterfall === 'boolean' ? { hasWaterfall: args.hasWaterfall } : {}),
+          ...(typeof args.waterfallThreshold === 'number' ? { waterfallThreshold: args.waterfallThreshold } : {}),
+          ...(localPts ? { points: localPts } : {}),
+        };
+        const nextParams = resolveRiverParams(patch);
+        const obj: SceneObject = existing
+          ? {
+              ...existing,
+              name: sanitizeText(args.name, 40) ?? existing.name,
+              position: [cx, 0, cz],
+              color: nextParams.waterColor,
+              riverParams: nextParams,
+              editableMesh: undefined,
+            }
+          : {
+              id: createId('river'),
+              type: 'river',
+              name: sanitizeText(args.name, 40) ?? 'River',
+              position: [cx, 0, cz],
+              rotation: [0, 0, 0],
+              scale: [1, 1, 1],
+              color: nextParams.waterColor,
+              riverParams: nextParams,
+              autoGrounded: true,
+            };
+        const nextList = existing
+          ? current.map((o) => (o.id === existing.id ? obj : o))
+          : [...current, obj];
+        ctx.applyObjectsAndAnimation(nextList);
+        ctx.createdObjectIdsInTask.add(obj.id);
+        ctx.setSelectedId(obj.id);
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: { id: obj.id, type: 'river', name: obj.name, position: obj.position, params: nextParams },
+        };
+      }
+
+      case 'build_waterfall': {
+        const current = ctx.getObjects();
+        const targetId = sanitizeText(args.targetId, 80);
+        const existing = targetId ? current.find((o) => o.id === targetId && o.type === 'waterfall') : undefined;
+        const posArr = Array.isArray(args.position) ? args.position : undefined;
+        let pos: Vec3Tuple = existing ? [...existing.position] : [0, 0, 0];
+        if (posArr && posArr.length >= 3 && posArr.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+          pos = [roundNum(posArr[0], 2), roundNum(posArr[1], 2), roundNum(posArr[2], 2)];
+        }
+        const currTerrain = ctx.getTerrain?.();
+        if (args.placeOnTerrain !== false && currTerrain?.enabled && (!posArr || posArr[1] === 0)) {
+          pos[1] = roundNum(sampleTerrainHeightAt(currTerrain, pos[0], pos[2], current), 2);
+        }
+        const rotY =
+          typeof args.rotationDegY === 'number' && Number.isFinite(args.rotationDegY)
+            ? (args.rotationDegY * Math.PI) / 180
+            : existing?.rotation[1] ?? 0;
+        const patch: WaterfallBuilderParams = {
+          ...(existing?.waterfallParams ?? {}),
+          ...(typeof args.width === 'number' ? { width: args.width } : {}),
+          ...(typeof args.height === 'number' ? { height: args.height } : {}),
+          ...(typeof args.curveOut === 'number' ? { curveOut: args.curveOut } : {}),
+          ...(typeof args.flowSpeed === 'number' ? { flowSpeed: args.flowSpeed } : {}),
+          ...(typeof args.foam === 'number' ? { foam: args.foam } : {}),
+          ...(normalizeColor(args.waterColor) ? { waterColor: normalizeColor(args.waterColor)! } : {}),
+          ...(typeof args.hasPool === 'boolean' ? { hasPool: args.hasPool } : {}),
+        };
+        const nextParams = resolveWaterfallParams(patch);
+        const obj: SceneObject = existing
+          ? {
+              ...existing,
+              name: sanitizeText(args.name, 40) ?? existing.name,
+              position: pos,
+              rotation: [0, rotY, 0],
+              color: nextParams.waterColor,
+              waterfallParams: nextParams,
+              editableMesh: undefined,
+            }
+          : {
+              id: createId('waterfall'),
+              type: 'waterfall',
+              name: sanitizeText(args.name, 40) ?? 'Waterfall',
+              position: pos,
+              rotation: [0, rotY, 0],
+              scale: [1, 1, 1],
+              color: nextParams.waterColor,
+              waterfallParams: nextParams,
+              autoGrounded: true,
+            };
+        const nextList = existing
+          ? current.map((o) => (o.id === existing.id ? obj : o))
+          : [...current, obj];
+        ctx.applyObjectsAndAnimation(nextList);
+        ctx.createdObjectIdsInTask.add(obj.id);
+        ctx.setSelectedId(obj.id);
+        return {
+          ok: true,
+          toolName: name,
+          label,
+          mutated: true,
+          response: { id: obj.id, type: 'waterfall', name: obj.name, position: obj.position, params: nextParams },
         };
       }
 

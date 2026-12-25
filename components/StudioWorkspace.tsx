@@ -115,7 +115,9 @@ import {
   DEFAULT_ROAD_PARAMS,
   getBuildingPreset,
   resolveFenceParams,
+  resolveRiverParams,
   resolveRoadParams,
+  resolveWaterfallParams,
 } from '@/lib/smart-builders';
 import {
   buildVehicleGroup,
@@ -1044,7 +1046,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   );
 
   const handleStartDrawPath = useCallback(
-    (kind: 'road' | 'fence', targetObjectId: string | null = null) => {
+    (kind: 'road' | 'fence' | 'river', targetObjectId: string | null = null) => {
       setPathDraw({
         active: true,
         kind,
@@ -1059,11 +1061,48 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
   );
 
   const handleStartRedrawPath = useCallback(
-    (objectId: string, kind: 'road' | 'fence') => {
+    (objectId: string, kind: 'road' | 'fence' | 'river') => {
       handleStartDrawPath(kind, objectId);
     },
     [handleStartDrawPath],
   );
+
+  const handleStartRiverDraw = useCallback(() => {
+    handleStartDrawPath('river', null);
+  }, [handleStartDrawPath]);
+
+  const handleAddWaterfall = useCallback(() => {
+    const wfp = resolveWaterfallParams();
+    const list = objectsRef.current;
+    const t = terrainRef.current;
+    const wx = 0;
+    const wz = 0;
+    const baseY = t?.enabled ? roundNum(sampleTerrainHeightAt(t, wx, wz, list), 2) : 0;
+    const newObj: SceneObject = {
+      id: createId('waterfall'),
+      type: 'waterfall',
+      name: 'Waterfall',
+      position: [wx, baseY, wz],
+      rotation: [0, 0, 0],
+      scale: [1, 1, 1],
+      color: wfp.waterColor,
+      waterfallParams: wfp,
+      autoGrounded: true,
+    };
+    commitObjects([...list, newObj]);
+    setEditPartMode(false);
+    setSelectedLightId(null);
+    setSelectedCameraId(null);
+    setTerrainSelected(false);
+    setSelectedId(newObj.id);
+    setTransformMode('translate');
+    if (isDesktopLayout) {
+      setActiveSheet(null);
+      setDesktopRightTab('properties');
+    } else {
+      setActiveSheet('edit');
+    }
+  }, [commitObjects, isDesktopLayout]);
 
   const handleAppendPathPoint = useCallback((pt: [number, number]) => {
     setPathDraw((prev) => {
@@ -1109,6 +1148,10 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           const rp = resolveRoadParams({ ...(obj.roadParams ?? DEFAULT_ROAD_PARAMS), points: localPts });
           return { ...obj, position: [cx, 0, cz] as Vec3Tuple, roadParams: rp, color: rp.roadColor };
         }
+        if (pathDraw.kind === 'river') {
+          const rvp = resolveRiverParams({ ...obj.riverParams, points: localPts });
+          return { ...obj, position: [cx, 0, cz] as Vec3Tuple, riverParams: rvp, color: rvp.waterColor };
+        }
         const fp = resolveFenceParams({ ...(obj.fenceParams ?? DEFAULT_FENCE_PARAMS), points: localPts });
         return { ...obj, position: [cx, 0, cz] as Vec3Tuple, fenceParams: fp, color: fp.color };
       });
@@ -1124,6 +1167,21 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
         scale: [1, 1, 1],
         color: rp.roadColor,
         roadParams: rp,
+        autoGrounded: true,
+      };
+      selectedTargetId = newObj.id;
+      commitObjects([...list, newObj]);
+    } else if (pathDraw.kind === 'river') {
+      const rvp = resolveRiverParams({ points: localPts });
+      const newObj: SceneObject = {
+        id: createId('river'),
+        type: 'river',
+        name: 'River',
+        position: [cx, 0, cz],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+        color: rvp.waterColor,
+        riverParams: rvp,
         autoGrounded: true,
       };
       selectedTargetId = newObj.id;
@@ -4500,7 +4558,7 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
           >
             <div className="flex flex-wrap items-center justify-center gap-2 rounded-2xl border border-blue-200 bg-white px-3 py-2 shadow-lg shadow-slate-900/12">
               <span className="text-xs font-semibold text-slate-900">
-                Drag to draw {pathDraw.kind === 'road' ? 'road' : 'fence'} ({pathDraw.points.length} pts)
+                Drag to draw {pathDraw.kind === 'road' ? 'road' : pathDraw.kind === 'river' ? 'river' : 'fence'} ({pathDraw.points.length} pts)
               </span>
               <button
                 type="button"
@@ -4685,6 +4743,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                   onCommitTerrainPreview={handleCommitObjectPreview}
                   onCommitTerrain={handleCommitTerrain}
                   onChangeTerrainBrush={handleChangeTerrainBrush}
+                  onStartRiverDraw={handleStartRiverDraw}
+                  onAddWaterfall={handleAddWaterfall}
                   environment={environment}
                   settings={settings}
                   saveStatus={saveStatus}
@@ -4814,6 +4874,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
                   onCommitTerrainPreview={handleCommitObjectPreview}
                   onCommitTerrain={handleCommitTerrain}
                   onChangeTerrainBrush={handleChangeTerrainBrush}
+                  onStartRiverDraw={handleStartRiverDraw}
+                  onAddWaterfall={handleAddWaterfall}
                 />
               )}
             </aside>
@@ -5021,6 +5083,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               onCommitTerrainPreview={handleCommitObjectPreview}
               onCommitTerrain={handleCommitTerrain}
               onChangeTerrainBrush={handleChangeTerrainBrush}
+              onStartRiverDraw={handleStartRiverDraw}
+              onAddWaterfall={handleAddWaterfall}
             />
 
             <SceneSheet
@@ -5047,6 +5111,8 @@ export function StudioWorkspace({ projectId }: StudioWorkspaceProps) {
               onCommitTerrainPreview={handleCommitObjectPreview}
               onCommitTerrain={handleCommitTerrain}
               onChangeTerrainBrush={handleChangeTerrainBrush}
+              onStartRiverDraw={handleStartRiverDraw}
+              onAddWaterfall={handleAddWaterfall}
               environment={environment}
               settings={settings}
               saveStatus={saveStatus}

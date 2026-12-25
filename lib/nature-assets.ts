@@ -358,9 +358,9 @@ function normalizeAndGroundTreeObject(obj: THREE.Object3D, targetHeight: number)
 
 let cachedBushCardTex: THREE.CanvasTexture | null = null;
 
-function getBushLeafTexture(): THREE.CanvasTexture {
+export function getBushLeafTexture(): THREE.CanvasTexture {
   if (cachedBushCardTex) return cachedBushCardTex;
-  const size = 128;
+  const size = 256;
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
@@ -368,26 +368,224 @@ function getBushLeafTexture(): THREE.CanvasTexture {
   const rng = createRng(405);
   ctx.clearRect(0, 0, size, size);
 
-  for (let i = 0; i < 36; i++) {
-    const angle = rng() * Math.PI * 2;
-    const dist = Math.sqrt(rng()) * size * 0.32;
-    const x = size * 0.5 + Math.cos(angle) * dist;
-    const y = size * 0.56 + Math.sin(angle) * dist * 0.8;
-    const rx = 10 + rng() * 11;
-    const ry = 6 + rng() * 8;
-    const bright = 0.74 + rng() * 0.42;
-    ctx.fillStyle = `rgba(${Math.round(128 * bright)},${Math.round(176 * bright)},${Math.round(98 * bright)},0.96)`;
+  // Subtle branching twigs peeking between inner lower leaves
+  ctx.strokeStyle = 'rgba(72, 54, 36, 0.92)';
+  ctx.lineCap = 'round';
+  for (let b = 0; b < 5; b++) {
+    const startX = size * (0.44 + b * 0.03);
+    const endX = size * (0.2 + b * 0.15 + (rng() - 0.5) * 0.06);
+    const endY = size * (0.36 + rng() * 0.18);
+    ctx.lineWidth = 4.5 - Math.abs(b - 2) * 0.6;
     ctx.beginPath();
-    ctx.ellipse(x, y, rx, ry, rng() * Math.PI, 0, Math.PI * 2);
+    ctx.moveTo(startX, size * 0.94);
+    ctx.quadraticCurveTo((startX + endX) * 0.5, size * 0.66, endX, endY);
+    ctx.stroke();
+  }
+
+  // Helper to paint an organic pointed botanical leaf with soft midrib
+  const drawLeaf = (x: number, y: number, len: number, wid: number, angle: number, r: number, g: number, b: number) => {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+    ctx.fillStyle = `rgba(${r},${g},${b},0.98)`;
+    ctx.beginPath();
+    ctx.moveTo(-len * 0.48, 0);
+    ctx.quadraticCurveTo(-len * 0.05, -wid * 0.95, len * 0.52, 0);
+    ctx.quadraticCurveTo(-len * 0.05, wid * 0.95, -len * 0.48, 0);
+    ctx.closePath();
     ctx.fill();
+    // Soft highlight midrib
+    ctx.strokeStyle = `rgba(${Math.min(255, r + 28)},${Math.min(255, g + 34)},${Math.min(255, b + 16)},0.45)`;
+    ctx.lineWidth = Math.max(1, wid * 0.12);
+    ctx.beginPath();
+    ctx.moveTo(-len * 0.35, 0);
+    ctx.lineTo(len * 0.35, 0);
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  // Back/lower darker shadow leaves create lush volume and silhouette density
+  for (let i = 0; i < 62; i++) {
+    const t = rng();
+    const angle = Math.PI * (0.04 + t * 0.92);
+    const rad = Math.pow(rng(), 0.62) * size * 0.42;
+    const x = size * 0.5 + Math.cos(angle) * rad * 1.05 * (rng() > 0.5 ? 1 : -1);
+    const y = size * 0.86 - Math.sin(angle) * rad * 1.48;
+    const heightFrac = Math.max(0, Math.min(1, 1 - y / size));
+    const shade = 0.56 + heightFrac * 0.28 + rng() * 0.18;
+    drawLeaf(
+      x,
+      Math.max(size * 0.09, Math.min(size * 0.92, y)),
+      22 + rng() * 20,
+      11 + rng() * 9,
+      (rng() - 0.5) * Math.PI * 1.3,
+      Math.round(78 * shade),
+      Math.round(126 * shade),
+      Math.round(58 * shade),
+    );
+  }
+
+  // Front/upper sunlit leaf clusters with varied botanical greens
+  for (let i = 0; i < 68; i++) {
+    const a = rng() * Math.PI * 2;
+    const rad = Math.pow(rng(), 0.72) * size * 0.36;
+    const x = size * 0.5 + Math.cos(a) * rad * 1.08;
+    const y = size * 0.54 + Math.sin(a) * rad * 0.92;
+    const heightFrac = Math.max(0, Math.min(1, 1 - y / size));
+    const sun = 0.82 + heightFrac * 0.34 + rng() * 0.16;
+    drawLeaf(
+      x,
+      Math.max(size * 0.08, Math.min(size * 0.9, y)),
+      18 + rng() * 18,
+      9 + rng() * 8,
+      Math.atan2(y - size * 0.72, x - size * 0.5) + (rng() - 0.5) * 0.9,
+      Math.min(255, Math.round(108 * sun)),
+      Math.min(255, Math.round(162 * sun)),
+      Math.min(255, Math.round(76 * sun)),
+    );
+  }
+
+  // Bright tip highlights along crown rim
+  for (let i = 0; i < 24; i++) {
+    const a = Math.PI * (0.1 + rng() * 0.8);
+    const rad = size * (0.22 + rng() * 0.16);
+    const x = size * 0.5 + Math.cos(a) * rad * (rng() > 0.5 ? 1 : -1) * 1.05;
+    const y = size * 0.62 - Math.sin(a) * rad * 1.15;
+    drawLeaf(
+      x,
+      y,
+      14 + rng() * 12,
+      7 + rng() * 6,
+      (rng() - 0.5) * 2.1,
+      Math.min(255, Math.round(140 + rng() * 34)),
+      Math.min(255, Math.round(192 + rng() * 28)),
+      Math.min(255, Math.round(98 + rng() * 22)),
+    );
   }
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
   tex.userData.isShared = true;
   tex.needsUpdate = true;
   cachedBushCardTex = tex;
   return tex;
+}
+
+/**
+ * Builds a single-draw-call volumetric grounded shrub clump geometry combining
+ * spreading skirt fronds, tilted mid-crown sprays, and an arched upper cap with
+ * baked vertical + radial ambient occlusion so bushes look lush from every angle.
+ */
+export function createBushClumpGeometry(): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const colors: number[] = [];
+  const indices: number[] = [];
+
+  let vOffset = 0;
+  const pushCard = (
+    cx: number,
+    cy: number,
+    cz: number,
+    w: number,
+    h: number,
+    yaw: number,
+    tiltX: number,
+    aoBottom: number,
+    aoTop: number,
+    bow: number,
+  ) => {
+    const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(tiltX, yaw, 0, 'YXZ'));
+    const p = new THREE.Vector3();
+    const n = new THREE.Vector3();
+    const localPts: Array<[number, number, number, number, number, number]> = [
+      // 3x2 curved arched card grid (slightly bowed outward for organic softness)
+      [-w * 0.5, 0, -bow * 0.4, 0, 0, aoBottom],
+      [0, 0, bow * 0.15, 0.5, 0, aoBottom * 0.92],
+      [w * 0.5, 0, -bow * 0.4, 1, 0, aoBottom],
+      [-w * 0.5, h * 0.52, bow * 0.35, 0, 0.52, (aoBottom + aoTop) * 0.52],
+      [0, h * 0.56, bow, 0.5, 0.56, aoTop * 0.96],
+      [w * 0.5, h * 0.52, bow * 0.35, 1, 0.52, (aoBottom + aoTop) * 0.52],
+      [-w * 0.44, h, -bow * 0.15, 0.05, 1, aoTop],
+      [0, h * 1.06, bow * 0.3, 0.5, 1, Math.min(1.0, aoTop * 1.06)],
+      [w * 0.44, h, -bow * 0.15, 0.95, 1, aoTop],
+    ];
+
+    for (let i = 0; i < localPts.length; i++) {
+      const [lx, ly, lz, u, v, ao] = localPts[i];
+      p.set(lx, ly, lz).applyQuaternion(q);
+      positions.push(cx + p.x, cy + p.y, cz + p.z);
+      // Outward hemispherical normal keeps foliage softly lit from sky instead of harsh flat quads
+      n.set(cx + p.x, (cy + p.y) * 1.15 + 0.18, cz + p.z).normalize();
+      normals.push(n.x, n.y, n.z);
+      uvs.push(u, v);
+      colors.push(ao, ao, ao);
+    }
+
+    // 2 rows x 2 cols = 4 quads (8 triangles)
+    const row = 3;
+    for (let r = 0; r < 2; r++) {
+      for (let c = 0; c < 2; c++) {
+        const a = vOffset + r * row + c;
+        const b = a + 1;
+        const d = a + row;
+        const e = d + 1;
+        indices.push(a, b, d, b, e, d);
+      }
+    }
+    vOffset += 9;
+  };
+
+  // Lower skirt ring hugging the ground (slight sink at y = -0.05)
+  const skirtCount = 5;
+  for (let i = 0; i < skirtCount; i++) {
+    const yaw = (i / skirtCount) * Math.PI * 2 + 0.22;
+    const dist = 0.2;
+    pushCard(
+      Math.sin(yaw) * dist,
+      -0.05,
+      Math.cos(yaw) * dist,
+      0.78 + (i % 2) * 0.1,
+      0.56 + (i % 3) * 0.06,
+      yaw,
+      0.46,
+      0.66,
+      0.98,
+      0.09,
+    );
+  }
+
+  // Mid-canopy intersecting fronds creating rounded density
+  const midCount = 4;
+  for (let i = 0; i < midCount; i++) {
+    const yaw = (i / midCount) * Math.PI + 0.4;
+    pushCard(
+      Math.sin(yaw + 0.6) * 0.06,
+      0.02,
+      Math.cos(yaw + 0.6) * 0.06,
+      0.92,
+      0.76 + (i % 2) * 0.09,
+      yaw,
+      0.18 * (i % 2 === 0 ? 1 : -1),
+      0.7,
+      1.0,
+      0.1,
+    );
+  }
+
+  // Domed top crown spray softening top-down view
+  pushCard(0, 0.24, 0, 0.84, 0.66, 0.65, -0.78, 0.88, 1.0, 0.11);
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setIndex(indices);
+  geo.computeBoundingSphere();
+  return geo;
 }
 
 interface TreeAnimHandle {
@@ -799,47 +997,46 @@ export function buildNatureClusterGroup(
     const mat = new THREE.MeshStandardMaterial({
       color: new THREE.Color('#ffffff'),
       map: cardTex,
-      alphaTest: 0.3,
+      vertexColors: true,
+      alphaTest: 0.34,
       roughness: 0.84,
       metalness: 0.0,
       side: THREE.DoubleSide,
     });
-    attachWindSwayShader(mat, 'shapebox-bush-sway-v1', swayHandles, 0.9);
-    attachFoliageTranslucencyShader(mat, 'shapebox-bush-wrap-v1');
+    attachWindSwayShader(mat, 'shapebox-bush-sway-v2', swayHandles, 0.72);
+    attachFoliageTranslucencyShader(mat, 'shapebox-bush-wrap-v2');
 
     // Prevent dark greens from crushing the already-green bush card texture
     const bushColor = baseColor.clone();
     const bushPeak = Math.max(bushColor.r, bushColor.g, bushColor.b, 0.01);
     if (bushColor.g >= bushColor.r * 0.85 && bushColor.g >= bushColor.b * 0.9) {
-      bushColor.multiplyScalar(Math.max(1, 0.9 / bushPeak)).lerp(new THREE.Color('#ffffff'), 0.28);
+      bushColor.multiplyScalar(Math.max(1, 0.92 / bushPeak)).lerp(new THREE.Color('#ffffff'), 0.32);
     }
 
-    const cardCount = requestedCount * 3;
-    const geo = new THREE.PlaneGeometry(0.95, 0.82);
-    geo.translate(0, 0.36, 0);
-    const inst = new THREE.InstancedMesh(geo, mat, cardCount);
+    const geo = createBushClumpGeometry();
+    const inst = new THREE.InstancedMesh(geo, mat, requestedCount);
 
     let idx = 0;
     for (let i = 0; i < requestedCount; i++) {
-      const spot = pickValidSpot(requestedCount === 1, 0.75);
+      const spot = pickValidSpot(requestedCount === 1, 0.65);
       if (!spot) continue;
-      const s = 0.72 + rng() * 0.65;
-      tmpColor.copy(bushColor).offsetHSL((rng() - 0.5) * 0.03, (rng() - 0.5) * 0.08, (rng() - 0.5) * 0.08);
-
-      for (let c = 0; c < 3; c++) {
-        dummy.position.set(spot.lx, spot.localY - 0.03, spot.lz);
-        yawQuat.setFromAxisAngle(upAxis, (c * Math.PI) / 3 + rng() * 0.4);
-        tiltEuler.set(0.12 * (c - 1), 0, 0);
-        tiltQuat.setFromEuler(tiltEuler);
-        dummy.quaternion.copy(spot.surfQuat).multiply(yawQuat).multiply(tiltQuat);
-        dummy.scale.set(s * (0.9 + rng() * 0.2), s * (0.85 + rng() * 0.25), s);
-        dummy.updateMatrix();
-        inst.setMatrixAt(idx, dummy.matrix);
-        inst.setColorAt(idx, tmpColor);
-        idx++;
-      }
+      const s = 0.72 + rng() * 0.68;
+      tmpColor.copy(bushColor).offsetHSL((rng() - 0.5) * 0.03, (rng() - 0.5) * 0.08, (rng() - 0.5) * 0.07);
+      // Sink slightly into terrain so curved skirt never floats on hillsides
+      dummy.position.set(spot.lx, spot.localY - 0.06 * s, spot.lz);
+      yawQuat.setFromAxisAngle(upAxis, rng() * Math.PI * 2);
+      tiltEuler.set((rng() - 0.5) * 0.1, 0, (rng() - 0.5) * 0.1);
+      tiltQuat.setFromEuler(tiltEuler);
+      dummy.quaternion.copy(spot.surfQuat).multiply(yawQuat).multiply(tiltQuat);
+      dummy.scale.set(s * (0.9 + rng() * 0.28), s * (0.76 + rng() * 0.28), s * (0.9 + rng() * 0.28));
+      dummy.updateMatrix();
+      inst.setMatrixAt(idx, dummy.matrix);
+      inst.setColorAt(idx, tmpColor);
+      idx++;
     }
     inst.count = idx;
+    inst.castShadow = true;
+    inst.receiveShadow = true;
     inst.instanceMatrix.needsUpdate = true;
     if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
     inst.computeBoundingSphere();

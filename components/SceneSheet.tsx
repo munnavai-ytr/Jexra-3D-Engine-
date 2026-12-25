@@ -69,6 +69,8 @@ interface SceneSheetProps {
   onCommitTerrainPreview?: () => void;
   onCommitTerrain?: (next: SceneTerrain) => void;
   onChangeTerrainBrush?: (patch: Partial<TerrainBrushState>) => void;
+  onStartRiverDraw?: () => void;
+  onAddWaterfall?: () => void;
   environment: EnvironmentPresetId;
   settings: StudioSettings;
   saveStatus: 'idle' | 'saving' | 'saved' | 'error';
@@ -129,6 +131,8 @@ export function SceneSheet({
   onCommitTerrainPreview,
   onCommitTerrain,
   onChangeTerrainBrush,
+  onStartRiverDraw,
+  onAddWaterfall,
   environment,
   settings,
   saveStatus,
@@ -532,6 +536,8 @@ export function SceneSheet({
                   onCommitTerrainPreview={onCommitTerrainPreview}
                   onCommitTerrain={onCommitTerrain}
                   onChangeBrush={onChangeTerrainBrush}
+                  onStartRiverDraw={onStartRiverDraw}
+                  onAddWaterfall={onAddWaterfall}
                 />
               )}
 

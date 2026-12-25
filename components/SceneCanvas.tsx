@@ -115,10 +115,19 @@ import {
   WaterNormalSet,
   WaterSharedUniforms,
   createRealisticWaterMaterial,
+  createRiverFlowMaterial,
   createWaterGlbFallbackMaterial,
   createWaterNormalSet,
+  createWaterfallMaterial,
   getWaterSkyColorsForEnv,
 } from '@/lib/water-shader';
+import {
+  applyForestBrushStroke,
+  ForestInstancedManager,
+} from '@/lib/forest-brush';
+import {
+  extractRiverFootprints,
+} from '@/lib/terrain';
 import {
   buildBanglaTextSignGroup,
   buildEnglishTextGroup,
@@ -381,6 +390,13 @@ function createPrimitiveMesh(
       groundMat.userData = { ...(stdMat.userData ?? {}), isShared: false };
       applyGroundAntiTiling(groundMat, getMaterialTileSize(matPreset), matPreset);
       mat = groundMat;
+    } else if (item.type === 'plane' && matPreset === 'road') {
+      const roadPlaneMat = stdMat.clone();
+      roadPlaneMat.userData = { ...(stdMat.userData ?? {}), isShared: false };
+      roadPlaneMat.polygonOffset = true;
+      roadPlaneMat.polygonOffsetFactor = -3;
+      roadPlaneMat.polygonOffsetUnits = -3;
+      mat = roadPlaneMat;
     } else if (isHorizontalMarkingPlane) {
       const markingMat = stdMat.clone();
       markingMat.userData = { ...(stdMat.userData ?? {}), isShared: false };
@@ -1150,6 +1166,11 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
       const terrainManager = new TerrainChunkManager();
       terrainManager.group.visible = Boolean(terrainRef.current?.enabled);
       scene.add(terrainManager.group);
+
+      // Painted multi-species instanced forest/bush/grass with 2-tier LOD
+      const forestManager = new ForestInstancedManager();
+      forestManager.group.visible = Boolean(terrainRef.current?.enabled && (terrainRef.current?.forestItems?.length ?? 0) > 0);
+      scene.add(forestManager.group);
 
       // Interactive 3D Terrain Brush ring cursor (hidden during depth/export passes)
       const brushCursorGroup = new THREE.Group();
@@ -2234,7 +2255,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             lastWalkFlyMs = frameStartMs;
           }
 
-          if ((hasWaterObjects || hasNatureObjects) && !videoExportBackup && !isExportingPng) {
+          if ((hasWaterObjects || hasNatureObjects || Boolean(terrainRef.current?.forestItems?.length)) && !videoExportBackup && !isExportingPng) {
             const t = animateModeRef.current
               ? playheadTimeRef.current
               : (frameStartMs - waterStartMs) / 1000;
@@ -2247,6 +2268,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
                 updateNatureWind(obj, t);
               }
             }
+            if (terrainRef.current?.forestItems?.length) {
+              forestManager.updateTime(t);
+            }
             if (!animateModeRef.current || isPlayingRef.current) {
               renderDirty = true;
             }
@@ -2257,6 +2281,12 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           }
           if (terrainRef.current?.enabled) {
             terrainManager.updateLodAndScatter(
+              terrainRef.current,
+              activeQuality,
+              camera.position,
+              objectsRef.current,
+            );
+            forestManager.update(
               terrainRef.current,
               activeQuality,
               camera.position,
@@ -3124,14 +3154,17 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
 
         const activeTerrainForNature = terrainRef.current;
         const needsTerrainSig = list.some(
-          (o) => o.type === 'nature' || o.type === 'road' || o.type === 'fence',
+          (o) => o.type === 'nature' || o.type === 'road' || o.type === 'fence' || o.type === 'river',
         );
         const natureContextSig = (() => {
           if (!needsTerrainSig) return '';
           const tPart = activeTerrainForNature?.enabled
             ? `${activeTerrainForNature.preset}:${activeTerrainForNature.seed}:${activeTerrainForNature.heightsB64?.length ?? 0}:${activeTerrainForNature.heightsB64?.slice(0, 16) ?? ''}`
             : 'noterr';
-          const wPart = computeWaterCarveSignature(extractWaterFootprints(list));
+          const wPart = computeWaterCarveSignature(
+            extractWaterFootprints(list),
+            extractRiverFootprints(list, activeTerrainForNature),
+          );
           const bPart = extractBuildingFootprints(list)
             .slice(0, 16)
             .map((b) => `${Math.round(b.x * 2)}_${Math.round(b.z * 2)}_${Math.round(b.halfW * 2)}`)
@@ -3143,6 +3176,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           aliveIds.add(item.id);
           const isWaterItem =
             item.type === 'water' ||
+            item.type === 'river' ||
+            item.type === 'waterfall' ||
             item.material === 'water' ||
             (item.type === 'castle' && item.castleParams?.hasMoat !== false);
           if (isWaterItem) sawWater = true;
@@ -3236,6 +3271,14 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
                     sawWater = true;
                     return wh;
                   },
+                  (colorHex, opts) => {
+                    sawWater = true;
+                    return createRiverFlowMaterial(colorHex, waterSharedUniforms, opts);
+                  },
+                  (colorHex, opts) => {
+                    sawWater = true;
+                    return createWaterfallMaterial(colorHex, waterSharedUniforms, opts);
+                  },
                 );
                 res.group.traverse((node) => {
                   node.userData.id = item.id;
@@ -3321,7 +3364,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
 
         if (terrainRef.current?.enabled) {
-          const nextWaterSig = computeWaterCarveSignature(extractWaterFootprints(list));
+          const nextWaterSig = computeWaterCarveSignature(
+            extractWaterFootprints(list),
+            extractRiverFootprints(list, terrainRef.current),
+          );
           const nextScatterBlockSig = extractBuildingFootprints(list)
             .slice(0, 20)
             .map((b) => `${Math.round(b.x)}_${Math.round(b.z)}_${Math.round(b.halfW)}_${Math.round(b.halfD)}`)
@@ -3330,11 +3376,13 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
             lastSyncedWaterCarveSig = nextWaterSig;
             lastSyncedScatterBlockSig = nextScatterBlockSig;
             terrainManager.update(terrainRef.current, activeQuality, camera.position, undefined, list);
+            forestManager.update(terrainRef.current, activeQuality, camera.position, list, true);
             updateContactShadows();
             fitShadowCameraNow();
           } else if (nextScatterBlockSig !== lastSyncedScatterBlockSig) {
             lastSyncedScatterBlockSig = nextScatterBlockSig;
             terrainManager.updateLodAndScatter(terrainRef.current, activeQuality, camera.position, list);
+            forestManager.update(terrainRef.current, activeQuality, camera.position, list);
           }
         }
 
@@ -3952,12 +4000,15 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           return;
         }
         pathPreviewGroup.visible = true;
+        const previewColor = pd.kind === 'river' ? 0x0ea5e9 : 0x2563eb;
+        pathPreviewLineMat.color.setHex(previewColor);
+        pathPreviewDotMat.color.setHex(previewColor);
         const pts3: THREE.Vector3[] = [];
         const activeTerr = terrainRef.current;
-        const wFps = extractWaterFootprints(objectsRef.current);
+        const listForHeight = objectsRef.current;
         for (const [x, z] of pd.points) {
           const y = activeTerr?.enabled
-            ? sampleTerrainHeightAt(activeTerr, x, z, wFps) + 0.25
+            ? sampleTerrainHeightAt(activeTerr, x, z, listForHeight) + 0.25
             : 0.25;
           pts3.push(new THREE.Vector3(x, y, z));
           const dot = new THREE.Mesh(pathPreviewDotGeo, pathPreviewDotMat);
@@ -3977,12 +4028,16 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const enabled = Boolean(t?.enabled);
         groundMesh.visible = !enabled;
         const list = objectsRef.current;
-        lastSyncedWaterCarveSig = computeWaterCarveSignature(extractWaterFootprints(list));
+        lastSyncedWaterCarveSig = computeWaterCarveSignature(
+          extractWaterFootprints(list),
+          extractRiverFootprints(list, t),
+        );
         lastSyncedScatterBlockSig = extractBuildingFootprints(list)
           .slice(0, 20)
           .map((b) => `${Math.round(b.x)}_${Math.round(b.z)}_${Math.round(b.halfW)}_${Math.round(b.halfD)}`)
           .join(';');
         terrainManager.update(t, activeQuality, camera.position, undefined, list);
+        forestManager.update(t, activeQuality, camera.position, list, true);
         if (!enabled || !terrainBrushRef.current?.active) {
           brushCursorGroup.visible = false;
         }
@@ -4196,7 +4251,7 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           updateContactShadows();
           fitShadowCameraNow();
 
-          if (hasWaterObjects || hasNatureObjects) {
+          if (hasWaterObjects || hasNatureObjects || Boolean(terrainRef.current?.forestItems?.length)) {
             const t = animateModeRef.current
               ? playheadTimeRef.current
               : (performance.now() - waterStartMs) / 1000;
@@ -4208,6 +4263,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
               for (const obj of objectMap.values()) {
                 updateNatureWind(obj, t);
               }
+            }
+            if (terrainRef.current?.forestItems?.length) {
+              forestManager.updateTime(t);
+              forestManager.update(terrainRef.current, activeQuality, camera.position, objectsRef.current, true);
             }
           }
 
@@ -4491,6 +4550,10 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           for (const obj of objectMap.values()) {
             updateNatureWind(obj, timeSeconds);
           }
+        }
+        if (terrainRef.current?.forestItems?.length) {
+          forestManager.updateTime(timeSeconds);
+          forestManager.update(terrainRef.current, activeQuality, camera.position, objectsRef.current, true);
         }
         renderActiveFrame();
         return renderer.domElement;
@@ -4930,6 +4993,32 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         const working = terrainLatestWorking ?? terrainRef.current;
         const brush = terrainBrushRef.current;
         if (!working || !working.enabled) return;
+
+        if (brush.tool === 'forest' || brush.tool === 'forestErase') {
+          const nextForest = applyForestBrushStroke(
+            working,
+            pt.x,
+            pt.z,
+            brush.size,
+            brush.forestDensity ?? 0.55,
+            brush.forestSize ?? 1.0,
+            brush.forestSpecies ?? ['oak', 'pine', 'bush', 'grass'],
+            brush.tool === 'forestErase',
+            objectsRef.current,
+          );
+          const nextTerrain = { ...working, forestItems: nextForest };
+          terrainLatestWorking = nextTerrain;
+          terrainRef.current = nextTerrain;
+          forestManager.update(nextTerrain, activeQuality, camera.position, objectsRef.current, true);
+          onTerrainPreviewRef.current?.(nextTerrain);
+          const yAtPt = sampleTerrainHeightAt(nextTerrain, pt.x, pt.z, objectsRef.current);
+          brushCursorGroup.visible = true;
+          brushCursorGroup.position.set(pt.x, yAtPt + 0.14, pt.z);
+          brushRingMesh.scale.setScalar(brush.size);
+          requestRender();
+          return;
+        }
+
         const strokeRes = applyTerrainBrushStroke(
           working,
           brush.tool,
@@ -4952,6 +5041,9 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
           strokeRes.dirtyChunkCoords,
           objectsRef.current,
         );
+        if (strokeRes.terrain.forestItems?.length) {
+          forestManager.update(strokeRes.terrain, activeQuality, camera.position, objectsRef.current, true);
+        }
         onTerrainPreviewRef.current?.(strokeRes.terrain);
 
         const yAtPt = sampleTerrainHeightAt(
@@ -5369,6 +5461,8 @@ export const SceneCanvas = forwardRef<SceneCanvasHandle, SceneCanvasProps>(
         }
         waterHandles.clear();
         waterNormalSet.dispose();
+        terrainManager.dispose();
+        forestManager.dispose();
         pathPreviewLineMat.dispose();
         pathPreviewDotGeo.dispose();
         pathPreviewDotMat.dispose();

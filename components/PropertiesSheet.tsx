@@ -33,9 +33,11 @@ import {
   Trees,
   Unlock,
   Video,
+  Waves,
   X,
 } from 'lucide-react';
 import {
+  ForestSpeciesId,
   MaterialOverride,
   MaterialPresetId,
   ModifierItem,
@@ -79,6 +81,11 @@ import {
   MAX_SHADOW_LIGHTS,
   countActiveShadowLights,
 } from '@/lib/lights-cameras';
+import {
+  ALL_FOREST_SPECIES,
+  FOREST_MAX_ITEMS,
+  FOREST_SPECIES_META,
+} from '@/lib/forest-brush';
 import {
   TERRAIN_PRESETS,
   createDefaultTerrain,
@@ -142,7 +149,7 @@ export interface PropertiesSheetProps {
   onCommitObjectPatch: (id: string, patch: Partial<SceneObject>) => void;
   onOpenDepth: (obj: SceneObject) => void;
   onEnterEditMode?: (obj: SceneObject) => void;
-  onStartRedrawPath?: (objectId: string, kind: 'road' | 'fence') => void;
+  onStartRedrawPath?: (objectId: string, kind: 'road' | 'fence' | 'river') => void;
 
   // Extended unified Customize props
   onSelectGroupPart?: (id: string) => void;
@@ -187,6 +194,8 @@ export interface PropertiesSheetProps {
   onCommitTerrainPreview?: () => void;
   onCommitTerrain?: (next: SceneTerrain) => void;
   onChangeTerrainBrush?: (patch: Partial<TerrainBrushState>) => void;
+  onStartRiverDraw?: () => void;
+  onAddWaterfall?: () => void;
 }
 
 const RAD_TO_DEG = 180 / Math.PI;
@@ -397,6 +406,8 @@ const TERRAIN_BRUSH_TOOLS: readonly { id: TerrainBrushTool; label: string }[] = 
   { id: 'flatten', label: 'Flatten' },
   { id: 'smooth', label: 'Smooth' },
   { id: 'paint', label: 'Paint' },
+  { id: 'forest', label: 'Forest' },
+  { id: 'forestErase', label: 'Erase Tree' },
 ];
 
 const TERRAIN_PAINT_LAYERS: readonly {
@@ -406,9 +417,20 @@ const TERRAIN_PAINT_LAYERS: readonly {
 }[] = [
   { id: 'grass', label: 'Grass', colorKey: 'grassColor' },
   { id: 'dirt', label: 'Dirt', colorKey: 'dirtColor' },
-  { id: 'rock', label: 'Rock', colorKey: 'rockColor' },
+  { id: 'sand', label: 'Sand', colorKey: 'sandColor' },
+  { id: 'mud', label: 'Mud', colorKey: 'mudColor' },
+  { id: 'rock', label: 'Stone', colorKey: 'rockColor' },
   { id: 'snow', label: 'Snow', colorKey: 'snowColor' },
 ];
+
+const TERRAIN_COLOR_FALLBACKS: Record<string, string> = {
+  grassColor: '#5A8441',
+  dirtColor: '#7C6245',
+  sandColor: '#C9B186',
+  mudColor: '#554333',
+  rockColor: '#6B7280',
+  snowColor: '#F1F5F9',
+};
 
 export function CustomizeSheet({
   open,
@@ -483,6 +505,8 @@ export function CustomizeSheet({
   onCommitTerrainPreview,
   onCommitTerrain,
   onChangeTerrainBrush,
+  onStartRiverDraw,
+  onAddWaterfall,
 }: PropertiesSheetProps) {
   const [moreState, setMoreState] = useState<{ key: string; open: boolean }>({ key: '', open: false });
   const [editingForId, setEditingForId] = useState<string | null>(null);
@@ -1210,7 +1234,7 @@ export function CustomizeSheet({
                   </button>
                 </div>
 
-                <div className="grid grid-cols-4 gap-1">
+                <div className="grid grid-cols-3 gap-1">
                   {TERRAIN_BRUSH_TOOLS.map((tool) => {
                     const active = terrainBrush.tool === tool.id;
                     return (
@@ -1231,10 +1255,12 @@ export function CustomizeSheet({
                 </div>
 
                 {terrainBrush.tool === 'paint' && (
-                  <div className="grid grid-cols-4 gap-1">
+                  <div className="grid grid-cols-3 gap-1">
                     {TERRAIN_PAINT_LAYERS.map((layer) => {
                       const active = terrainBrush.paintLayer === layer.id;
-                      const hex = String(terrain[layer.colorKey] ?? '#5A8441');
+                      const hex = String(
+                        terrain[layer.colorKey] ?? TERRAIN_COLOR_FALLBACKS[layer.colorKey] ?? '#5A8441',
+                      );
                       return (
                         <button
                           key={layer.id}
@@ -1257,6 +1283,83 @@ export function CustomizeSheet({
                   </div>
                 )}
 
+                {(terrainBrush.tool === 'forest' || terrainBrush.tool === 'forestErase') && (() => {
+                  const activeSpecies: ForestSpeciesId[] =
+                    terrainBrush.forestSpecies && terrainBrush.forestSpecies.length > 0
+                      ? terrainBrush.forestSpecies
+                      : ['oak', 'pine', 'bush', 'grass'];
+                  const forestCount = terrain.forestItems?.length ?? 0;
+                  return (
+                    <div className="space-y-2 rounded-xl border border-emerald-200/80 bg-emerald-50/60 p-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-900">
+                          <Trees className="h-3.5 w-3.5 text-emerald-600" />
+                          <span>Forest ({forestCount}/{FOREST_MAX_ITEMS})</span>
+                        </span>
+                        {forestCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onCommitTerrain(sanitizeTerrainPatch(terrain, { forestItems: [] }, false))
+                            }
+                            className="text-[11px] font-semibold text-red-600 cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                      {terrainBrush.tool === 'forest' && (
+                        <>
+                          <LiveSliderRow
+                            label="Density"
+                            value={terrainBrush.forestDensity ?? 0.55}
+                            min={0.05}
+                            max={1}
+                            step={0.05}
+                            format={(v) => `${Math.round(v * 100)}%`}
+                            onPreview={(v) => onChangeTerrainBrush({ forestDensity: v })}
+                            onCommit={() => {}}
+                          />
+                          <LiveSliderRow
+                            label="Size"
+                            value={terrainBrush.forestSize ?? 1.0}
+                            min={0.45}
+                            max={2.2}
+                            step={0.05}
+                            format={(v) => `${v.toFixed(2)}×`}
+                            onPreview={(v) => onChangeTerrainBrush({ forestSize: v })}
+                            onCommit={() => {}}
+                          />
+                          <div className="grid grid-cols-3 gap-1">
+                            {ALL_FOREST_SPECIES.map((sp) => {
+                              const active = activeSpecies.includes(sp);
+                              return (
+                                <button
+                                  key={sp}
+                                  type="button"
+                                  onClick={() => {
+                                    const next = active
+                                      ? activeSpecies.filter((x) => x !== sp)
+                                      : [...activeSpecies, sp];
+                                    if (next.length > 0) onChangeTerrainBrush({ forestSpecies: next });
+                                  }}
+                                  className={`h-8 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                                    active
+                                      ? 'border-emerald-600 bg-emerald-600 text-white'
+                                      : 'border-emerald-200 bg-white text-slate-700'
+                                  }`}
+                                >
+                                  {FOREST_SPECIES_META[sp].label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 <LiveSliderRow
                   label="Brush Size"
                   value={terrainBrush.size}
@@ -1267,17 +1370,48 @@ export function CustomizeSheet({
                   onPreview={(v) => onChangeTerrainBrush({ size: v })}
                   onCommit={() => {}}
                 />
-                <LiveSliderRow
-                  label="Brush Strength"
-                  value={terrainBrush.strength}
-                  min={0.05}
-                  max={1}
-                  step={0.05}
-                  format={(v) => `${Math.round(v * 100)}%`}
-                  onPreview={(v) => onChangeTerrainBrush({ strength: v })}
-                  onCommit={() => {}}
-                />
+                {terrainBrush.tool !== 'forest' && terrainBrush.tool !== 'forestErase' && (
+                  <LiveSliderRow
+                    label="Brush Strength"
+                    value={terrainBrush.strength}
+                    min={0.05}
+                    max={1}
+                    step={0.05}
+                    format={(v) => `${Math.round(v * 100)}%`}
+                    onPreview={(v) => onChangeTerrainBrush({ strength: v })}
+                    onCommit={() => {}}
+                  />
+                )}
               </div>
+
+              {(onStartRiverDraw || onAddWaterfall) && (
+                <div className="space-y-2 rounded-2xl border border-sky-200/80 bg-sky-50/60 p-2.5">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-950">
+                    <Waves className="h-3.5 w-3.5 text-sky-600" />
+                    <span>Rivers &amp; Waterfalls</span>
+                  </span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {onStartRiverDraw && (
+                      <button
+                        type="button"
+                        onClick={onStartRiverDraw}
+                        className="h-9 rounded-xl bg-sky-600 px-2 text-xs font-semibold text-white hover:bg-sky-700 cursor-pointer"
+                      >
+                        Draw River
+                      </button>
+                    )}
+                    {onAddWaterfall && (
+                      <button
+                        type="button"
+                        onClick={onAddWaterfall}
+                        className="h-9 rounded-xl border border-sky-300 bg-white px-2 text-xs font-semibold text-sky-700 hover:bg-sky-100 cursor-pointer"
+                      >
+                        Add Waterfall
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Simple Biome & Shape Sliders */}
               <div className="space-y-2">
@@ -1289,7 +1423,11 @@ export function CustomizeSheet({
                       onCommitTerrain(
                         sanitizeTerrainPatch(
                           terrain,
-                          { seed: Math.floor(Math.random() * 9000) + 10, splatB64: undefined },
+                          {
+                            seed: Math.floor(Math.random() * 9000) + 10,
+                            splatB64: undefined,
+                            splatExtraB64: undefined,
+                          },
                           true,
                         ),
                       )
@@ -1319,14 +1457,19 @@ export function CustomizeSheet({
                                 valleyDepth: spec.valleyDepth,
                                 flatness: spec.flatness,
                                 roughness: spec.roughness,
+                                ridgeStrength: spec.ridgeStrength,
+                                erosion: spec.erosion,
                                 cliffAngle: spec.cliffAngle,
                                 snowHeight: spec.snowHeight,
                                 scatterDensity: spec.scatterDensity,
                                 grassColor: spec.grassColor,
                                 dirtColor: spec.dirtColor,
+                                sandColor: spec.sandColor,
+                                mudColor: spec.mudColor,
                                 rockColor: spec.rockColor,
                                 snowColor: spec.snowColor,
                                 splatB64: undefined,
+                                splatExtraB64: undefined,
                               },
                               true,
                             ),
@@ -1426,6 +1569,30 @@ export function CustomizeSheet({
                     onCommit={onCommitTerrainPreview}
                   />
                   <LiveSliderRow
+                    label="Ridge Sharpness"
+                    value={terrain.ridgeStrength ?? 0.25}
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    format={(v) => `${Math.round(v * 100)}%`}
+                    onPreview={(v) =>
+                      onPreviewTerrain(sanitizeTerrainPatch(terrain, { ridgeStrength: v }, true))
+                    }
+                    onCommit={onCommitTerrainPreview}
+                  />
+                  <LiveSliderRow
+                    label="Erosion"
+                    value={terrain.erosion ?? 0}
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    format={(v) => `${Math.round(v * 100)}%`}
+                    onPreview={(v) =>
+                      onPreviewTerrain(sanitizeTerrainPatch(terrain, { erosion: v }, true))
+                    }
+                    onCommit={onCommitTerrainPreview}
+                  />
+                  <LiveSliderRow
                     label="Cliff Slope"
                     value={terrain.cliffAngle}
                     min={20}
@@ -1461,35 +1628,40 @@ export function CustomizeSheet({
                     }
                     onCommit={onCommitTerrainPreview}
                   />
-                  <div className="grid grid-cols-4 gap-2 pt-1">
+                  <div className="grid grid-cols-3 gap-2 pt-1">
                     {(
                       [
                         { key: 'grassColor', label: 'Grass' },
                         { key: 'dirtColor', label: 'Dirt' },
-                        { key: 'rockColor', label: 'Rock' },
+                        { key: 'sandColor', label: 'Sand' },
+                        { key: 'mudColor', label: 'Mud' },
+                        { key: 'rockColor', label: 'Stone' },
                         { key: 'snowColor', label: 'Snow' },
                       ] as const
-                    ).map((c) => (
-                      <label key={c.key} className="flex flex-col items-center gap-1 cursor-pointer">
-                        <span
-                          className="relative flex h-9 w-full items-center justify-center overflow-hidden rounded-xl border border-slate-300"
-                          style={{ backgroundColor: terrain[c.key] }}
-                        >
-                          <input
-                            type="color"
-                            value={terrain[c.key]}
-                            onChange={(e) =>
-                              onPreviewTerrain(
-                                sanitizeTerrainPatch(terrain, { [c.key]: e.target.value }, false),
-                              )
-                            }
-                            onBlur={onCommitTerrainPreview}
-                            className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
-                          />
-                        </span>
-                        <span className="text-[10px] font-medium text-slate-600">{c.label}</span>
-                      </label>
-                    ))}
+                    ).map((c) => {
+                      const val = terrain[c.key] ?? TERRAIN_COLOR_FALLBACKS[c.key];
+                      return (
+                        <label key={c.key} className="flex flex-col items-center gap-1 cursor-pointer">
+                          <span
+                            className="relative flex h-9 w-full items-center justify-center overflow-hidden rounded-xl border border-slate-300"
+                            style={{ backgroundColor: val }}
+                          >
+                            <input
+                              type="color"
+                              value={val}
+                              onChange={(e) =>
+                                onPreviewTerrain(
+                                  sanitizeTerrainPatch(terrain, { [c.key]: e.target.value }, false),
+                                )
+                              }
+                              onBlur={onCommitTerrainPreview}
+                              className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+                            />
+                          </span>
+                          <span className="text-[10px] font-medium text-slate-600">{c.label}</span>
+                        </label>
+                      );
+                    })}
                   </div>
                   {onDisableTerrain && (
                     <button
